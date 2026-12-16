@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ai-factory.local/schemas/review.schema.json",
+  "title": "AI Factory review decision",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["commit", "verdict", "summary", "riskNotes"],
+  "properties": {
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{40}$"
+    },
+    "verdict": {
+      "enum": ["approved", "changes-required", "blocked"]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "riskNotes": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "humanCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required", "reason"],
+      "properties": {
+        "required": { "type": "boolean" },
+        "reason": { "type": "string" }
+      },
+      "if": { "properties": { "required": { "const": true } } },
+      "then": { "properties": { "reason": { "minLength": 1 } } },
+      "else": { "properties": { "reason": { "maxLength": 0 } } }
+    },
+    "integrationTestCommands": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "releaseTestCommands": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  },
+  "if": { "properties": { "verdict": { "const": "approved" } } },
+  "then": { "required": ["humanCall"] }
+}

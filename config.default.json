@@ -1,0 +1,185 @@
+{
+  "version": 12,
+  "repo": "",
+  "defaultRepo": "",
+  "stallHours": 2,
+  "metricsTaskGid": "",
+  "metricsSeeds": {},
+  "metricsReporterNames": [],
+  "archiveSeed": { "recoveryFiles": [], "excludedCommits": [] },
+  "blankEnvKeys": ["ASANA_ACCESS_TOKEN", "GITHUB_APP_*", "*_KEY_FILE", "*_TOKEN", "*_SECRET", "*_API_KEY"],
+  "repos": {},
+  "remote": "origin",
+  "developmentBranch": "develop",
+  "productionBranch": "",
+  "codingConcurrency": 8,
+  "maxConcurrency": 20,
+  "maxAttempts": 2,
+  "workerLaunchTimeoutSeconds": 300,
+  "commitSize": {
+    "target": 250,
+    "limit": 300,
+    "enforce": true,
+    "excludeGlobs": []
+  },
+  "blockedSessionTimeoutMinutes": 30,
+  "defaultStartMode": "interactive",
+  "conversationLanguage": "English",
+  "nativeScheduler": {
+    "enabled": true,
+    "startWithOrchestrator": true,
+    "intervalSeconds": 15,
+    "maximumBackoffSeconds": 300
+  },
+  "orchestrator": {
+    "runtime": "",
+    "model": "",
+    "attentionBridge": true,
+    "attentionClaimTimeoutSeconds": 300,
+    "autoGoApprovedReviews": false
+  },
+  "allowedProviders": ["claude", "codex", "google"],
+  "reviewer": { "runtime": "", "model": "" },
+  "googleWorker": {
+    "files": [],
+    "readRoots": [],
+    "writeRoots": [],
+    "phpStormPort": 0,
+    "autoResolvePhpConflicts": false,
+    "autoSyncStaleBranches": false,
+    "maxTurns": 18,
+    "maxProposals": 3,
+    "maxHistoryBytes": 480000,
+    "laravel": { "enabled": false, "artisanChecks": [], "pint": false, "phpStanLevel": -1 },
+    "nodeTests": false,
+    "phpUnit": { "php": "php.exe", "runner": "", "target": "tests", "timeoutSeconds": 120 }
+  },
+  "googleCloud": { "projectId": "", "location": "global", "authMode": "gcloud-cli" },
+  "ciMonitoring": {
+    "enabled": true,
+    "apiTimeoutSeconds": 15,
+    "requireSuccessfulRunOn": null,
+    "pollBudgetSeconds": 20,
+    "maxObservationAttempts": 5
+  },
+  "preview": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "appPortStart": 18000,
+    "appPortEnd": 18999,
+    "assetPortStart": 19000,
+    "assetPortEnd": 19999,
+    "startupTimeoutSeconds": 30,
+    "openBrowser": true,
+    "urlTemplate": "http://{host}:{appPort}",
+    "dependencyLinks": [
+      "vendor",
+      "node_modules"
+    ],
+    "app": {
+      "command": "php",
+      "arguments": [
+        "artisan",
+        "serve",
+        "--host={host}",
+        "--port={appPort}"
+      ]
+    },
+    "assets": {
+      "command": "npm",
+      "arguments": [
+        "run",
+        "dev",
+        "--",
+        "--host={host}",
+        "--port={assetPort}",
+        "--strictPort"
+      ]
+    }
+  },
+  "workerPermissionMode": "auto",
+  "workerAgent": "claude",
+  "workerModel": "inherit",
+  "workerEffort": "high",
+  "codexCommand": "codex",
+  "codexModel": "inherit",
+  "codexReasoningEffort": "inherit",
+  "ide": { "phpstormWorktreeProject": true },
+  "autoPushDevelopment": false,
+  "autoPromoteToProduction": false,
+  "publication": {
+    "mode": "direct",
+    "developmentChecks": [],
+    "developmentPostMergeChecks": [],
+    "productionChecks": []
+  },
+  "productionMode": "merge-develop",
+  "allowUnrelatedDevelopCommitsToProduction": true,
+  "integrationTestCommands": [],
+  "releaseTestCommands": [],
+  "testLease": {
+    "ttlMinutes": 30,
+    "heartbeatSeconds": 15,
+    "pollMilliseconds": 250
+  },
+  "testDatabaseIsolation": {
+    "enabled": false,
+    "provider": "postgresql",
+    "databasePrefix": "",
+    "connectionEnvironmentFile": ".env",
+    "maintenanceEnvironmentFile": "",
+    "databaseEnvironmentVariable": "DB_DATABASE",
+    "hostEnvironmentVariable": "DB_HOST",
+    "portEnvironmentVariable": "DB_PORT",
+    "usernameEnvironmentVariable": "DB_USERNAME",
+    "passwordEnvironmentVariable": "DB_PASSWORD",
+    "maintenanceDatabase": "postgres",
+    "clientCommand": "psql"
+  },
+  "isolatedTestSetup": {
+    "enabled": false,
+    "command": "",
+    "arguments": []
+  },
+  "copyIgnoredFiles": [
+    ".env",
+    ".env.local",
+    ".env.testing"
+  ],
+  "workerRequiredChecks": [
+    "Run tests directly relevant to the changed behavior",
+    "Run the nearest available lint or static-analysis command",
+    "Add or update regression tests when practical"
+  ],
+  "asana": {
+    "enabled": false,
+    "operatorGid": "",
+    "postStartComment": false,
+    "postCompletionComment": false,
+    "markCompleteAfterProduction": false,
+    "tokenEnv": "FACTORY_ASANA_TOKEN",
+    "workspace": "",
+    "project": "",
+    "fields": {
+      "factory": "",
+      "type": "",
+      "reporter": "",
+      "priority": "",
+      "ready": "",
+      "taken": "",
+      "question": "",
+      "done": "",
+      "failed": "",
+      "resolution": "",
+      "resolutionFixed": ""
+    },
+    "sections": {
+      "inProgress": "",
+      "done": ""
+    }
+  },
+  "poll": { "intervalMinutes": 5, "maxParallelWorkers": 2 },
+  "questions": { "answerPollMinutes": 5, "timeoutHours": 24 },
+  "launcher": { "path": "" },
+  "rocks": { "enabled": false, "configPath": "" }
+}

@@ -1,0 +1,8 @@
+.idea/
+# Legacy runtime only. Fresh and migrated runtime lives under LocalAppData.
+runtime/
+/rock-cycle.json
+/dist/
+*.tmp
+# Local Factory incident reports; historical reports remain in Git history.
+/docs/tasks/TASK-*.md

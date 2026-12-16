@@ -1,0 +1,44 @@
+#requires -Version 7.6
+[CmdletBinding()]
+param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
+
+$ErrorActionPreference = 'Stop'
+function Assert-Distribution { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
+$builder = Join-Path $PluginRoot 'scripts/build-distribution.ps1'
+$firstPath = Join-Path ([IO.Path]::GetTempPath()) "ai-factory-distribution-$([Guid]::NewGuid().ToString('N')).zip"
+$secondPath = Join-Path ([IO.Path]::GetTempPath()) "ai-factory-distribution-$([Guid]::NewGuid().ToString('N')).zip"
+
+try {
+    $first = & $builder -PluginRoot $PluginRoot -OutputPath $firstPath
+    Assert-Distribution ($first.path -ceq $firstPath) 'Builder returned the wrong output path.'
+    $archive = [IO.Compression.ZipFile]::OpenRead($firstPath)
+    try {
+        $names = @($archive.Entries | ForEach-Object FullName)
+        Assert-Distribution ($names.Count -gt 100) 'Runtime package is unexpectedly small.'
+        Assert-Distribution (@($names | Where-Object { $_ -notlike 'ai-factory-plugin/*' }).Count -eq 0) 'Archive root differs from the package name.'
+        Assert-Distribution (@($names | Where-Object { $_ -match '(^|/)(runtime|tests|tasks|\.git)(/|$)|(^|/)rock-cycle\.json$|build-distribution\.ps1$' }).Count -eq 0) 'Archive contains state, tests, history, or build tooling.'
+
+        $manifestEntry = $archive.GetEntry('ai-factory-plugin/MANIFEST.json')
+        Assert-Distribution ($null -ne $manifestEntry) 'Package manifest is missing.'
+        $reader = [IO.StreamReader]::new($manifestEntry.Open())
+        try { $packageManifest = $reader.ReadToEnd() | ConvertFrom-Json -DateKind String } finally { $reader.Dispose() }
+        Assert-Distribution ($packageManifest.name -ceq 'ai-factory-plugin') 'Package identity differs from public plugin identity.'
+        Assert-Distribution (@($packageManifest.files).Count -eq $names.Count) 'Package manifest file count differs from archive.'
+        foreach ($relative in @($packageManifest.files)) {
+            Assert-Distribution ("ai-factory-plugin/$relative" -cin $names) "Manifest lists a missing file: $relative"
+        }
+        foreach ($entry in $archive.Entries) {
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { $content = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            Assert-Distribution ($content -notmatch '(?i)[a-z]:[\\/]Users[\\/]|claude-factory-plugin|(?<!\d)1\d{15}(?!\d)') "Private path or identifier in $($entry.FullName)."
+        }
+    } finally { $archive.Dispose() }
+
+    $second = & $builder -PluginRoot $PluginRoot -OutputPath $secondPath
+    Assert-Distribution ($first.sha256 -ceq $second.sha256) 'Identical source produced different ZIP bytes.'
+    Write-Output "Distribution archive checks passed ($($first.fileCount) files, reproducible SHA-256)."
+} finally {
+    foreach ($path in @($firstPath, $secondPath)) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    }
+}

@@ -1,0 +1,33 @@
+<div id="factory-notice-__BATCH__" lang="ru" style="display:grid;gap:12px">
+  <h3 style="padding-inline-end:80px">Продолжать работу по этим уведомлениям?</h3>
+  <div class="viz-row" role="group" aria-label="Ответ по уведомлениям Factory">
+    <button class="btn btn-primary" type="button">Да</button>
+    <button class="btn" type="button">Нет</button>
+    <button class="btn" type="button">По форме</button>
+  </div>
+  <p class="text-small" role="status" aria-live="polite"></p>
+</div>
+<script>
+(() => {
+  const root = document.getElementById("factory-notice-__BATCH__");
+  const status = root.querySelector('[role="status"]');
+  const buttons = Array.from(root.querySelectorAll("button"));
+  const titles = ["Проверить состояние без перезапуска", "Отказаться от продолжения", "Описать решение своими словами"];
+  buttons.forEach((button, index) => {
+    button.addEventListener("click", async () => {
+      const answer = button.textContent.trim();
+      const prompt = "Уведомления Factory #__BATCH__ — " + answer;
+      buttons.forEach(b => b.disabled = true);
+      status.textContent = titles[index];
+      try {
+        await window.openai.sendFollowUpMessage({prompt, title: titles[index]});
+        status.textContent = "Ваш выбор — «" + answer + "». Если ответ не появился в чате, напишите его сообщением.";
+      } catch {
+        status.textContent = "Можно ответить в чате сообщением «" + prompt + "».";
+      } finally {
+        buttons.forEach(b => b.disabled = false);
+      }
+    });
+  });
+})();
+</script>

@@ -1,0 +1,19 @@
+{
+  "name": "ai-factory-plugin",
+  "version": "4.0.0",
+  "description": "Native task-factory orchestration for Claude Code and Codex",
+  "author": {
+    "name": "Igor Gergel",
+    "url": "https://kagg.eu"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "AI Factory Plugin",
+    "shortDescription": "Operate the local task factory from Codex.",
+    "longDescription": "Runs the same deterministic local factory with a Codex orchestrator and Codex workers, without adding factory files to the target repository.",
+    "developerName": "Igor Gergel",
+    "category": "Developer Tools",
+    "capabilities": [],
+    "defaultPrompt": "Show the current factory status."
+  }
+}

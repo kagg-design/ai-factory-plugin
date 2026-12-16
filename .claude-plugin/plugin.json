@@ -1,0 +1,19 @@
+{
+  "name": "factory",
+  "version": "4.0.0",
+  "description": "AI Factory task orchestration for Claude Code and Codex, using isolated Git worktrees and human-reviewed integration.",
+  "author": {
+    "name": "Igor Gergel",
+    "url": "https://kagg.eu"
+  },
+  "keywords": [
+    "factory",
+    "orchestration",
+    "background-agents",
+    "worktree",
+    "queue",
+    "automation",
+    "git"
+  ],
+  "license": "MIT"
+}

@@ -1,0 +1,3635 @@
+#requires -Version 7.6
+Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'orchestrator-name.ps1')
+
+# Keep ownership across repeated dot-sourcing; nested acquisitions are counted.
+if (-not (Get-Variable -Name FactoryStateMutexOwnership -Scope Global -ErrorAction SilentlyContinue)) {
+    $global:FactoryStateMutexOwnership = @{}
+}
+
+$script:FactoryUtf8NoBom = New-Object Text.UTF8Encoding($false)
+
+function Get-FactoryFileVersion {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # Metadata only: the large state file stays closed while nothing changes.
+    $file = [IO.FileInfo]::new($Path)
+    $file.Refresh()
+    if (-not $file.Exists) { return 'missing' }
+    return "$($file.LastWriteTimeUtc.Ticks):$($file.Length)"
+}
+
+function Get-FactoryPowerShellCommand {
+    if ($PSVersionTable.PSVersion -lt [version]'7.6') {
+        throw 'Factory requires PowerShell 7.6 or newer. Run it with pwsh; Windows PowerShell is not supported.'
+    }
+    $name = if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }
+    $path = Join-Path $PSHOME $name
+    if (-not [IO.File]::Exists($path)) { throw "Factory cannot find its PowerShell 7 executable: $path" }
+    return $path
+}
+try {
+    # Claude Code and Git emit UTF-8. Keep native output decoding explicit.
+    [Console]::InputEncoding = $script:FactoryUtf8NoBom
+    [Console]::OutputEncoding = $script:FactoryUtf8NoBom
+    $OutputEncoding = $script:FactoryUtf8NoBom
+} catch {
+    # Explicit ProcessStartInfo encodings below still protect captured output.
+}
+
+function ConvertTo-FactoryWindowsArgument {
+    param([AllowEmptyString()][string]$Value)
+
+    if ($Value -and $Value -notmatch '[\s"]') { return $Value }
+
+    $builder = New-Object Text.StringBuilder
+    [void]$builder.Append('"')
+    $backslashes = 0
+    foreach ($character in $Value.ToCharArray()) {
+        if ($character -eq '\') {
+            $backslashes++
+            continue
+        }
+        if ($character -eq '"') {
+            [void]$builder.Append(('\' * (($backslashes * 2) + 1)))
+            [void]$builder.Append('"')
+            $backslashes = 0
+            continue
+        }
+        if ($backslashes -gt 0) {
+            [void]$builder.Append(('\' * $backslashes))
+            $backslashes = 0
+        }
+        [void]$builder.Append($character)
+    }
+    if ($backslashes -gt 0) {
+        [void]$builder.Append(('\' * ($backslashes * 2)))
+    }
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+function Invoke-FactoryNativeProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$Command,
+        [string[]]$Arguments = @(),
+        [string]$WorkingDirectory = "",
+        [hashtable]$Environment = @{},
+        [ValidateRange(0, 3600)][int]$TimeoutSeconds = 0,
+        [switch]$KillProcessTreeOnTimeout,
+        [switch]$ReturnOnTimeout,
+        [string]$StandardInputText
+    )
+
+    if ($Command -in @('pwsh', 'pwsh.exe')) { $Command = Get-FactoryPowerShellCommand }
+    $resolvedCommand = Get-Command $Command -ErrorAction Stop
+    $executable = if ([string]$resolvedCommand.Source) {
+        [string]$resolvedCommand.Source
+    } else {
+        [string]$resolvedCommand.Path
+    }
+    if (-not $executable) { throw "Could not resolve executable '$Command'." }
+
+    $startInfo = New-Object Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $executable
+    $startInfo.Arguments = (@($Arguments | ForEach-Object {
+        ConvertTo-FactoryWindowsArgument -Value ([string]$_)
+    }) -join ' ')
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    if ($StandardInputText) { $startInfo.StandardInputEncoding = $script:FactoryUtf8NoBom }
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    if ($null -ne $startInfo.PSObject.Properties["StandardOutputEncoding"]) {
+        $startInfo.StandardOutputEncoding = $script:FactoryUtf8NoBom
+    }
+    if ($null -ne $startInfo.PSObject.Properties["StandardErrorEncoding"]) {
+        $startInfo.StandardErrorEncoding = $script:FactoryUtf8NoBom
+    }
+    if ($WorkingDirectory) {
+        $startInfo.WorkingDirectory = [IO.Path]::GetFullPath($WorkingDirectory)
+    }
+    foreach ($entry in $Environment.GetEnumerator()) {
+        if ($null -eq $entry.Value) {
+            $startInfo.EnvironmentVariables.Remove([string]$entry.Key)
+        } else {
+            $startInfo.EnvironmentVariables[[string]$entry.Key] = [string]$entry.Value
+        }
+    }
+
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo = $startInfo
+    try {
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        if (-not $process.Start()) { throw "Failed to start '$executable'." }
+        if (-not $StandardInputText) { $process.StandardInput.Close() }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        # Never put review material in argv. Drain both streams while writing.
+        if ($StandardInputText) {
+            $write = $process.StandardInput.WriteAsync($StandardInputText)
+            if (-not $write.Wait([Math]::Max(1, $TimeoutSeconds) * 1000)) {
+                try { $process.Kill([bool]$KillProcessTreeOnTimeout) } catch {}
+                throw 'Native command timed out while reading input.'
+            }
+            $process.StandardInput.Close()
+        }
+        $timeoutStage = ''
+        $outputCaptureIncomplete = $false
+        if ($TimeoutSeconds -gt 0) {
+            if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+                try { $process.Kill([bool]$KillProcessTreeOnTimeout) } catch { }
+                if (-not $ReturnOnTimeout) { throw "Native command '$Command' timed out after $TimeoutSeconds seconds." }
+                $timeoutStage = 'process-exit'
+                $null = $process.WaitForExit(5000)
+            }
+        } else { $process.WaitForExit() }
+        if (-not $timeoutStage -and $KillProcessTreeOnTimeout -and $TimeoutSeconds -gt 0) {
+            $remaining = [Math]::Max(1,($TimeoutSeconds * 1000)-[int]$elapsed.ElapsedMilliseconds)
+            # A completed process can leave a descendant holding its redirected
+            # streams open. Do not spend the entire command deadline waiting for
+            # that descendant when callers explicitly accept a partial capture.
+            $captureWait = if ($ReturnOnTimeout) { [Math]::Min($remaining,5000) } else { $remaining }
+            $capture = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($stdoutTask,$stderrTask))
+            if (-not $capture.Wait($captureWait)) {
+                if ($ReturnOnTimeout) { $outputCaptureIncomplete = $true }
+                else {
+                    try { $process.Kill($true) } catch { }
+                    throw "Native command '$Command' output capture timed out; inspect the retained isolated job."
+                }
+            }
+        }
+        $stdout = if ((-not $timeoutStage -and -not $outputCaptureIncomplete) -or $stdoutTask.IsCompletedSuccessfully) { $stdoutTask.Result.TrimEnd("`r", "`n") } else { '' }
+        $stderr = if ((-not $timeoutStage -and -not $outputCaptureIncomplete) -or $stderrTask.IsCompletedSuccessfully) { $stderrTask.Result.TrimEnd("`r", "`n") } else { '' }
+        $combined = @($stdout, $stderr) | Where-Object { $_ } | ForEach-Object { [string]$_ }
+        return [pscustomobject]@{
+            exitCode = $(if ($timeoutStage) { $null } else { $process.ExitCode })
+            timedOut = [bool]$timeoutStage
+            timeoutStage = $timeoutStage
+            outputCaptureIncomplete = $outputCaptureIncomplete
+            timeoutSeconds = $TimeoutSeconds
+            stdout = $stdout
+            stderr = $stderr
+            output = ($combined -join [Environment]::NewLine)
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Remove-FactoryAnsiSequences {
+    param([AllowNull()][string]$Value)
+
+    if (-not $Value) { return "" }
+    $withoutOsc = [regex]::Replace($Value, '\x1B\][^\x07]*(?:\x07|\x1B\\)', "")
+    $withoutCsi = [regex]::Replace($withoutOsc, '\x1B\[[0-?]*[ -/]*[@-~]', "")
+    return [regex]::Replace($withoutCsi, '\x1B[@-_]', "")
+}
+
+function ConvertFrom-FactoryProjectContextOutput {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline = $true)][AllowNull()]$InputObject)
+
+    begin { $lines = [Collections.Generic.List[string]]::new() }
+    process { if ($null -ne $InputObject) { $lines.Add([string]$InputObject) } }
+    end {
+        $output = (Remove-FactoryAnsiSequences -Value ($lines -join [Environment]::NewLine)).Trim()
+        if (-not $output) { throw 'Factory project context returned no data.' }
+        foreach ($match in [regex]::Matches($output, '(?m)^[ \t]*\{')) {
+            $candidate = $output.Substring($match.Index).Trim()
+            try { $context = $candidate | ConvertFrom-Json -DateKind String -ErrorAction Stop }
+            catch { continue }
+            if (-not $context -or
+                $null -eq $context.PSObject.Properties['repositoryRoot'] -or
+                $null -eq $context.PSObject.Properties['projectKey'] -or
+                $null -eq $context.PSObject.Properties['configPath']) { continue }
+            $prefix = $output.Substring(0, $match.Index).Trim()
+            if ($prefix) {
+                $diagnostic = $prefix -replace '[\x00-\x08\x0B\x0C\x0E-\x1F]', '?'
+                if ($diagnostic.Length -gt 1024) { $diagnostic = $diagnostic.Substring(0, 1024) + ' [truncated]' }
+                [Console]::Error.WriteLine("Factory project context discarded prefix: $diagnostic")
+            }
+            return $context
+        }
+        throw 'Factory project context returned no valid JSON object.'
+    }
+}
+
+function Get-FactoryBoundedTextTail {
+    param(
+        [AllowNull()][string]$Value,
+        [int]$MaximumLength = 8192,
+        [string]$OmissionMarker = '[... earlier output omitted; full output is in outputPath ...]'
+    )
+
+    if ($MaximumLength -lt 128) { throw "MaximumLength must be at least 128 characters." }
+    $text = [string]$Value
+    if ($text.Length -le $MaximumLength) { return $text }
+    $marker = $OmissionMarker + [Environment]::NewLine
+    $tailLength = $MaximumLength - $marker.Length
+    if ($tailLength -lt 1) { return $text.Substring($text.Length - $MaximumLength) }
+    return $marker + $text.Substring($text.Length - $tailLength)
+}
+
+function Get-FactoryBoundedAttentionReason {
+    param([AllowNull()][string]$Value)
+
+    $text = [string]$Value
+    if ($text.Length -le 4096) { return $text }
+    $headLength = 768
+    $marker = [Environment]::NewLine + '[... middle of reason omitted ...]' + [Environment]::NewLine
+    return $text.Substring(0, $headLength) + $marker + $text.Substring($text.Length - (4096 - $headLength - $marker.Length))
+}
+
+function Test-FactoryProjectConfigPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if ([IO.Path]::GetFileName($Path) -ine 'config.json') { return $false }
+    $projectDirectory = Split-Path -Parent $Path
+    return (Split-Path -Leaf (Split-Path -Parent $projectDirectory)) -ieq 'projects'
+}
+
+function Get-FactoryProjectConfigDefaults {
+    $path = Join-Path (Split-Path -Parent $PSScriptRoot) 'config.default.json'
+    return [IO.File]::ReadAllText($path, $script:FactoryUtf8NoBom) | ConvertFrom-Json -DateKind String
+}
+
+function Expand-FactoryProjectConfig {
+    param([Parameter(Mandatory = $true)]$Config)
+
+    # Preserve the pre-v9 concurrency setting before filling in newer defaults.
+    if ($null -eq $Config.PSObject.Properties['codingConcurrency'] -and
+        $null -ne $Config.PSObject.Properties['concurrency']) {
+        Set-FactoryProperty -Target $Config -Name 'codingConcurrency' -Value ([int]$Config.concurrency)
+    }
+    if ($null -eq $Config.PSObject.Properties['metricsReporterNames'] -or $null -eq $Config.metricsReporterNames) {
+        Set-FactoryProperty -Target $Config -Name 'metricsReporterNames' -Value @()
+    }
+    Add-MissingFactoryProperties -Target $Config -Defaults (Get-FactoryProjectConfigDefaults)
+    return $Config
+}
+
+function Remove-FactoryDefaultConfigValues {
+    param($Target, $Defaults, [string]$Prefix = '', [bool]$ProductionEnabled = $false)
+
+    foreach ($property in @($Target.PSObject.Properties)) {
+        $path = if ($Prefix) { "$Prefix.$($property.Name)" } else { $property.Name }
+        if ($path -eq 'version' -or ($ProductionEnabled -and $path -in @(
+            'developmentBranch', 'productionMode', 'allowUnrelatedDevelopCommitsToProduction', 'publication.mode'
+        ))) { continue }
+        $default = $Defaults.PSObject.Properties[$property.Name]
+        if ($null -eq $default) { continue }
+        if ($property.Value -is [pscustomobject] -and $default.Value -is [pscustomobject]) {
+            Remove-FactoryDefaultConfigValues -Target $property.Value -Defaults $default.Value -Prefix $path -ProductionEnabled $ProductionEnabled
+            if (@($property.Value.PSObject.Properties).Count -eq 0) {
+                [void]$Target.PSObject.Properties.Remove($property.Name)
+            }
+        } elseif (($property.Value | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100 -Compress) -ceq
+                  ($default.Value | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100 -Compress)) {
+            [void]$Target.PSObject.Properties.Remove($property.Name)
+        }
+    }
+}
+
+function Get-FactoryProjectConfigOverrides {
+    param([Parameter(Mandatory = $true)]$Config)
+
+    $compact = $Config | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100 | ConvertFrom-Json -DateKind String
+    foreach ($name in @('concurrency', 'pollCron')) { [void]$compact.PSObject.Properties.Remove($name) }
+    if ($null -ne $compact.PSObject.Properties['launcher'] -and $null -ne $compact.launcher) {
+        foreach ($name in @('configPaths', 'epicGids')) { [void]$compact.launcher.PSObject.Properties.Remove($name) }
+    }
+    if ($null -eq $compact.PSObject.Properties['metricsReporterNames'] -or $null -eq $compact.metricsReporterNames) {
+        Set-FactoryProperty -Target $compact -Name 'metricsReporterNames' -Value @()
+    }
+    $ownRepo = (([string](Get-FactoryNestedValue -Target $compact -Name 'repo' -Default '') -split '/')[-1] -replace '\.git$', '').ToLowerInvariant()
+    if ($ownRepo -and $null -ne $compact.PSObject.Properties['repos'] -and $null -ne $compact.repos) {
+        foreach ($profile in @($compact.repos.PSObject.Properties)) {
+            if ($profile.Name -ine $ownRepo -or $null -eq $profile.Value -or
+                -not [string](Get-FactoryNestedValue -Target $profile.Value -Name 'securityCommand' -Default '')) {
+                [void]$compact.repos.PSObject.Properties.Remove($profile.Name)
+            }
+        }
+    }
+    $defaults = Get-FactoryProjectConfigDefaults
+    Remove-FactoryDefaultConfigValues -Target $compact -Defaults $defaults -ProductionEnabled ([bool](Get-FactoryNestedValue -Target $compact -Name 'productionBranch' -Default ''))
+    return $compact
+}
+
+function Read-FactoryJson {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$RetryCount = 6,
+        [int]$RetryDelayMilliseconds = 25
+    )
+
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    for ($attempt = 1; $attempt -le $RetryCount; $attempt++) {
+        try {
+            $value = [IO.File]::ReadAllText($fullPath, $utf8) | ConvertFrom-Json -DateKind String
+            if (Test-FactoryProjectConfigPath -Path $fullPath) {
+                return Expand-FactoryProjectConfig -Config $value
+            }
+            return $value
+        } catch {
+            if ($attempt -ge $RetryCount) {
+                throw "Could not read valid JSON from '$fullPath' after $RetryCount attempt(s): $($_.Exception.Message)"
+            }
+            Start-Sleep -Milliseconds $RetryDelayMilliseconds
+        }
+    }
+}
+
+function Compact-FactoryLegacyDependencyErrors {
+    param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][string]$StatePath)
+
+    foreach ($task in @((Get-FactoryNestedValue $State 'tasks' @()))) {
+        $errorText = [string](Get-FactoryNestedValue $task 'error' '')
+        if ($errorText.Length -le 8192 -or -not $errorText.StartsWith('Dependency command failed in ', [StringComparison]::Ordinal)) { continue }
+        $logPath = ''
+        try {
+            $logDirectory = Join-Path (Split-Path -Parent $StatePath) 'sessions/dependency-logs'
+            New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
+            $logPath = Join-Path $logDirectory ("dependency-legacy-$([Guid]::NewGuid().ToString('N')).log")
+            [IO.File]::WriteAllText($logPath, $errorText, $script:FactoryUtf8NoBom)
+        } catch { continue }
+        $head = $errorText.Substring(0, [Math]::Min(512, $errorText.Length))
+        $tail = $errorText.Substring($errorText.Length - 4096)
+        Set-FactoryProperty $task 'error' "$head`n[... middle omitted; full legacy failure: $logPath ...]`n$tail"
+    }
+}
+
+function Write-FactoryJsonAtomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)]$Value,
+        [string[]]$RemovedTaskIds = @()
+    )
+
+    $directory = Split-Path -Parent $Path
+    if ($directory) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $isState = [IO.Path]::GetFileName($fullPath) -ieq "state.json"
+    if ($isState) {
+        $ownershipKey = "$([Threading.Thread]::CurrentThread.ManagedThreadId):$fullPath"
+        if (-not $global:FactoryStateMutexOwnership.ContainsKey($ownershipKey)) {
+            Stop-FactoryStateWrite -Path $fullPath -Reason "The project mutex is not held by this thread."
+        }
+        Compact-FactoryLegacyDependencyErrors -State $Value -StatePath $fullPath
+    }
+    $temporaryPath = "$fullPath.$([Guid]::NewGuid().ToString('N')).tmp"
+    $backupPath = if ($isState) { "$fullPath.previous.bak" } else { "$fullPath.$([Guid]::NewGuid().ToString('N')).bak" }
+    $persistedValue = if (Test-FactoryProjectConfigPath -Path $fullPath) {
+        Get-FactoryProjectConfigOverrides -Config $Value
+    } else { $Value }
+    $json = $persistedValue | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($temporaryPath, $json + [Environment]::NewLine, $utf8)
+
+    try {
+        $validated = Read-FactoryJson -Path $temporaryPath
+        if ($isState) {
+            if ($null -eq $validated -or $null -eq $validated.PSObject.Properties["tasks"]) {
+                Stop-FactoryStateWrite -Path $fullPath -Reason "The replacement is not a task ledger."
+            }
+            if ([IO.File]::Exists($fullPath)) {
+                $previous = Read-FactoryJson -Path $fullPath
+                $newIds = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+                foreach ($task in @($validated.tasks)) { [void]$newIds.Add([string]$task.id) }
+                $declaredIds = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+                foreach ($id in $RemovedTaskIds) { [void]$declaredIds.Add($id) }
+                $missingIds = @($previous.tasks | ForEach-Object {
+                    $id = [string]$_.id
+                    if (-not $newIds.Contains($id) -and -not $declaredIds.Contains($id)) { $id }
+                })
+                if ($missingIds.Count -gt 0) {
+                    Stop-FactoryStateWrite -Path $fullPath -Reason "Undeclared removal of task IDs: $($missingIds -join ', ')."
+                }
+            } elseif ([IO.File]::Exists($backupPath)) {
+                Stop-FactoryStateWrite -Path $fullPath -Reason "The ledger is missing but a recovery copy exists at '$backupPath'; restore it before initializing."
+            }
+        }
+        $replaced = $false
+        # Readers and backup scanners can briefly deny Windows replacement.
+        # Allow a few seconds for the handle to close before failing the write.
+        $replacementAttempts = 16
+        for ($attempt = 1; $attempt -le $replacementAttempts -and -not $replaced; $attempt++) {
+            try {
+                if ([IO.File]::Exists($fullPath)) {
+                    [IO.File]::Replace($temporaryPath, $fullPath, $backupPath, $true)
+                } else {
+                    [IO.File]::Move($temporaryPath, $fullPath)
+                    # The initial version is its own recovery copy. Subsequent
+                    # replacements retain exactly the preceding on-disk version.
+                    if ($isState) { [IO.File]::Copy($fullPath, $backupPath, $false) }
+                }
+                $replaced = $true
+            } catch [IO.IOException] {
+                if ($attempt -ge $replacementAttempts) { throw }
+                Start-Sleep -Milliseconds (25 * $attempt)
+            } catch [UnauthorizedAccessException] {
+                if ($attempt -ge $replacementAttempts) { throw }
+                Start-Sleep -Milliseconds (25 * $attempt)
+            }
+        }
+        if (-not $replaced) { throw "Could not atomically replace '$fullPath'." }
+    } finally {
+        if (Test-Path -LiteralPath $temporaryPath) {
+            Remove-Item -LiteralPath $temporaryPath -Force
+        }
+        if (-not $isState -and (Test-Path -LiteralPath $backupPath)) {
+            Remove-Item -LiteralPath $backupPath -Force
+        }
+    }
+}
+
+function Stop-FactoryStateWrite {
+    param([string]$Path, [string]$Reason)
+
+    $message = "Refused factory state write to '$Path': $Reason"
+    $entry = [ordered]@{
+        timestamp = Get-FactoryUtcTimestamp; event = "state-write-refused"
+        pid = $PID; caller = Get-FactoryMutexCaller; error = $message
+    }
+    $logPath = Join-Path (Split-Path -Parent $Path) "scheduler.stderr.log"
+    try {
+        [IO.File]::AppendAllText($logPath, ($entry | ConvertTo-Json -EscapeHandling EscapeHtml -Compress) + [Environment]::NewLine, $script:FactoryUtf8NoBom)
+    } catch {
+        [Console]::Error.WriteLine("Could not log state-write refusal: $($_.Exception.Message)")
+    }
+    throw $message
+}
+
+function Add-MissingFactoryProperties {
+    param(
+        [Parameter(Mandatory = $true)]$Target,
+        [Parameter(Mandatory = $true)]$Defaults
+    )
+
+    foreach ($defaultProperty in $Defaults.PSObject.Properties) {
+        $existingProperty = $Target.PSObject.Properties[$defaultProperty.Name]
+        if ($null -eq $existingProperty) {
+            $copy = ConvertTo-Json -InputObject $defaultProperty.Value -EscapeHandling EscapeHtml -Depth 100 |
+                ConvertFrom-Json -DateKind String -NoEnumerate
+            if ($copy -is [Array]) {
+                # Windows PowerShell 5.1 can attach collection-adapter metadata
+                # to a JSON array returned from the pipeline. If that wrapped
+                # value is added directly as a note property, ConvertTo-Json
+                # later emits { value, Count } instead of the JSON array.
+                $copy = @($copy | ForEach-Object { $_ })
+            }
+            $Target | Add-Member -NotePropertyName $defaultProperty.Name -NotePropertyValue $copy
+            continue
+        }
+
+        $existingValue = $existingProperty.Value
+        $defaultValue = $defaultProperty.Value
+        if ($null -eq $existingValue -and $defaultValue -is [Array]) {
+            Set-FactoryProperty -Target $Target -Name $defaultProperty.Name -Value @()
+            continue
+        }
+        if (
+            $null -ne $existingValue -and
+            $null -ne $defaultValue -and
+            $existingValue -is [PSCustomObject] -and
+            $defaultValue -is [PSCustomObject]
+        ) {
+            Add-MissingFactoryProperties -Target $existingValue -Defaults $defaultValue
+        }
+    }
+}
+
+function Set-FactoryProperty {
+    param(
+        [Parameter(Mandatory = $true)]$Target,
+        [Parameter(Mandatory = $true)][string]$Name,
+        $Value
+    )
+
+    if ($null -eq $Target.PSObject.Properties[$Name]) {
+        $Target | Add-Member -NotePropertyName $Name -NotePropertyValue $Value
+    } else {
+        $Target.$Name = $Value
+    }
+}
+
+function Get-FactoryCodingConcurrency {
+    param([Parameter(Mandatory = $true)]$Config)
+
+    if ($null -ne $Config.PSObject.Properties["codingConcurrency"]) {
+        return [int]$Config.codingConcurrency
+    }
+    if ($null -ne $Config.PSObject.Properties["concurrency"]) {
+        return [int]$Config.concurrency
+    }
+    return 8
+}
+
+function Get-FactoryCodingConcurrencySource {
+    param([Parameter(Mandatory = $true)]$Config)
+
+    if ($null -ne $Config.PSObject.Properties["codingConcurrency"]) {
+        if ($null -ne $Config.PSObject.Properties["concurrency"]) {
+            return "codingConcurrency (deprecated concurrency is present but ignored)"
+        }
+        return "codingConcurrency"
+    }
+    if ($null -ne $Config.PSObject.Properties["concurrency"]) {
+        return "deprecated concurrency alias"
+    }
+    return "default"
+}
+
+function Get-FactoryLaunchedWorkerCount {
+    param([Parameter(Mandatory = $true)]$State)
+
+    # A task state is not proof that a worker exists. In particular, a launcher
+    # can be terminated after writing `starting` but before recording a session.
+    # Count only recorded, non-terminal sessions so an orphaned launch cannot
+    # permanently consume capacity. A validated worker result releases its slot
+    # even when the runtime keeps the completed conversation resident.
+    return @(
+        $State.tasks | Where-Object {
+            [string]$_.status -in @("starting", "planning", "awaiting-input", "running", "awaiting-review") -and
+            (Test-FactoryTaskHasActiveSession -Task $_)
+        }
+    ).Count
+}
+
+function Test-FactoryTaskHasRecordedSession {
+    param([Parameter(Mandatory = $true)]$Task)
+
+    $session = Get-FactoryNestedValue -Target $Task -Name "backgroundSession"
+    return $null -ne $session -and [string](Get-FactoryNestedValue -Target $session -Name "id" -Default "")
+}
+
+function Test-FactoryTaskHasValidatedResult {
+    param([Parameter(Mandatory = $true)]$Task)
+
+    $commit = [string](Get-FactoryNestedValue -Target $Task -Name "commit" -Default "")
+    $workerResult = Get-FactoryNestedValue -Target $Task -Name "workerResult"
+    return (
+        [bool]$commit -and
+        $null -ne $workerResult -and
+        [string](Get-FactoryNestedValue -Target $workerResult -Name "commit" -Default "") -eq $commit
+    )
+}
+
+function Test-FactoryTaskHasCurrentWorkerResult {
+    param([Parameter(Mandatory = $true)]$Task)
+
+    # Rework retains the validated Git result from the previous delivery.
+    # Reconciliation clears reworkRequestedAt when it accepts the new one.
+    if (Get-FactoryNestedValue $Task 'reworkRequestedAt') { return $false }
+    return Test-FactoryTaskHasValidatedResult $Task
+}
+
+function Test-FactoryWorkerReplyCanContinue {
+    param($Reply, $Task)
+
+    if ([int](Get-FactoryNestedValue -Target $Reply -Name "version" -Default 0) -ne 2 -or
+        [string](Get-FactoryNestedValue -Target $Reply -Name "origin") -ne "operator" -or
+        -not [string](Get-FactoryNestedValue -Target $Reply -Name "messageId") -or
+        [int](Get-FactoryNestedValue -Target $Reply -Name "attempt" -Default -1) -ne
+            [int](Get-FactoryNestedValue -Target $Task -Name "attempts" -Default 1)) { return $false }
+    $consumed = Get-FactoryNestedValue -Target $Task -Name "inSessionReply"
+    if ([string](Get-FactoryNestedValue -Target $consumed -Name "messageId") -eq [string]$Reply.messageId) { return $false }
+    $runtime = [string](Get-FactoryNestedValue -Target $Task.backgroundSession -Name "runtime" -Default "claude")
+    $source = [string](Get-FactoryNestedValue -Target $Reply -Name "source")
+    $inputSource = [string](Get-FactoryNestedValue -Target $Reply -Name "inputSource")
+    switch ([string](Get-FactoryNestedValue -Target $Reply -Name "authorization")) {
+        "runtime-user-source" { return $runtime -eq "claude" -and $source -eq "UserPromptSubmit" -and $inputSource -ceq "user" }
+        "explicit-worker-command" {
+            return $runtime -eq "claude" -and $source -eq "UserPromptExpansion" -and $inputSource -in @("", "user") -and
+                [string](Get-FactoryNestedValue -Target $Reply -Name "commandName") -in @("factory", "factory:factory")
+        }
+        "factory-codex-resume" { return $runtime -eq "codex" -and $source -eq "codex-resume" }
+        default { return $false }
+    }
+}
+
+function Resume-FactoryTaskFromInSessionReply {
+    # Caller owns the project state mutex. A runtime row alone is never input.
+    param(
+        [Parameter(Mandatory = $true)]$Context,
+        [Parameter(Mandatory = $true)]$Task,
+        $SessionRow = $null,
+        [switch]$LookupSession
+    )
+
+    $fromStatus = [string]$Task.status
+    if ($fromStatus -notin @("awaiting-input", "blocked") -or
+        (Test-FactoryTaskHasValidatedResult -Task $Task) -or
+        [string](Get-FactoryNestedValue -Target $Task -Name "pendingInstructions") -or
+        $null -ne (Get-FactoryNestedValue -Target $Task -Name "asanaQuestion")) { return $false }
+    $session = Get-FactoryNestedValue -Target $Task -Name "backgroundSession"
+    $sessionId = [string](Get-FactoryNestedValue -Target $session -Name "sessionId")
+    if (-not $sessionId) { return $false }
+    $directory = Join-Path ([string]$Context.eventsPath) (ConvertTo-FactoryTaskArtifactName -TaskId ([string]$Task.id))
+    $replyPath = Join-Path $directory "latest-reply.json"
+    if (-not (Test-Path -LiteralPath $replyPath -PathType Leaf)) { return $false }
+    $reply = Read-FactoryJson -Path $replyPath
+    if ([string]$reply.kind -ne "reply" -or [string]$reply.sessionId -ne $sessionId -or [string]$reply.taskId -ne [string]$Task.id) { return $false }
+    if (-not (Test-FactoryWorkerReplyCanContinue -Reply $reply -Task $Task)) { return $false }
+    $replyTime = ConvertFrom-FactoryRoundtripTimestamp -Value $reply.capturedAt
+    if (-not $replyTime.success) { return $false }
+    $sessionStarted = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-FactoryNestedValue -Target $session -Name "startedAt")
+    if (-not $sessionStarted.success -or $replyTime.value -le $sessionStarted.value) { return $false }
+    foreach ($boundary in @((Get-FactoryNestedValue -Target $session -Name "startedAt"), (Get-FactoryNestedValue -Target $Task -Name "reworkRequestedAt"))) {
+        if (-not $boundary) { continue }
+        $parsed = ConvertFrom-FactoryRoundtripTimestamp -Value $boundary
+        if (-not $parsed.success -or $replyTime.value -le $parsed.value) { return $false }
+    }
+
+    $waiting = Get-FactoryNestedValue -Target $Task -Name "inSessionWaiting"
+    if ($null -eq $waiting) {
+        # Older tasks predate inSessionWaiting; require a matching captured marker.
+        $file = if ($fromStatus -eq "blocked") { "latest-result.json" } else { "latest.json" }
+        $path = Join-Path $directory $file
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $candidate = Read-FactoryJson -Path $path
+            $kind = [string](Get-FactoryNestedValue -Target $candidate -Name "kind")
+            if (($fromStatus -eq "awaiting-input" -and $kind -in @("plan", "invalid-marker")) -or
+                ($fromStatus -eq "blocked" -and $kind -eq "result" -and [string]$candidate.payload.status -eq "blocked")) {
+                $waiting = $candidate
+            }
+        }
+    }
+    if ($null -eq $waiting -and $fromStatus -eq "blocked" -and
+        [string](Get-FactoryNestedValue -Target $Task -Name "holdReason") -like "Worker session remained blocked for at least *") {
+        $waiting = [pscustomobject]@{ sessionId = $sessionId; capturedAt = $Task.updatedAt; kind = "blocked-timeout" }
+    }
+    if ($null -eq $waiting -or [string]$waiting.sessionId -ne $sessionId) { return $false }
+    $waitingKind = [string](Get-FactoryNestedValue -Target $waiting -Name "kind")
+    if (($fromStatus -eq "awaiting-input" -and $waitingKind -notin @("plan", "invalid-marker", "message")) -or
+        ($fromStatus -eq "blocked" -and $waitingKind -notin @("result", "blocked-timeout"))) { return $false }
+    $waitingTime = ConvertFrom-FactoryRoundtripTimestamp -Value $waiting.capturedAt
+    if (-not $waitingTime.success -or $replyTime.value -le $waitingTime.value) { return $false }
+    foreach ($name in @("planRecordedAt", "markerErrorRecordedAt", "resultRecordedAt")) {
+        $boundary = Get-FactoryNestedValue -Target $Task -Name $name
+        if (-not $boundary) { continue }
+        $parsed = ConvertFrom-FactoryRoundtripTimestamp -Value $boundary
+        if (-not $parsed.success -or $replyTime.value -le $parsed.value) { return $false }
+    }
+    # Do not resurrect a reply already followed by another Stop.
+    $latestPath = Join-Path $directory "latest.json"
+    if (Test-Path -LiteralPath $latestPath -PathType Leaf) {
+        $latest = Read-FactoryJson -Path $latestPath
+        $latestTime = ConvertFrom-FactoryRoundtripTimestamp -Value $latest.capturedAt
+        if ([string]$latest.sessionId -eq $sessionId -and $latestTime.success -and $latestTime.value -gt $replyTime.value) { return $false }
+    }
+    if ($LookupSession) {
+        $policyPath = Get-FactoryNestedValue $Context 'configPath'
+        if ($policyPath -and -not (Test-FactoryProviderAllowed (Read-FactoryJson $policyPath) (Get-FactoryNestedValue $session 'runtime' 'claude'))) {
+            return $false
+        }
+        if ([string](Get-FactoryNestedValue -Target $session -Name "runtime") -eq "codex") {
+            if ($null -eq (Get-Command Get-FactoryCodexSessionSnapshot -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot "codex-runtime.ps1") }
+            $SessionRow = Get-FactoryCodexSessionSnapshot -Session $session
+        } elseif ((Get-FactoryNestedValue $session 'runtime') -eq 'google') {
+            $SessionRow = Get-FactoryGoogleSessionSnapshot $session
+        } else {
+            $claudeCommand = if ($env:CLAUDE_FACTORY_CLAUDE_COMMAND) { $env:CLAUDE_FACTORY_CLAUDE_COMMAND } else { "claude" }
+            try {
+                $SessionRow = @(Get-FactoryClaudeAgentRows -ClaudeCommand $claudeCommand | Where-Object {
+                    [string](Get-FactoryNestedValue -Target $_ -Name "id") -eq [string]$session.id -or
+                    [string](Get-FactoryNestedValue -Target $_ -Name "sessionId") -eq $sessionId
+                } | Select-Object -First 1) | Select-Object -First 1
+            } catch { return $false }
+        }
+    }
+    if ($null -eq $SessionRow) { return $false }
+    $rowId = [string](Get-FactoryNestedValue -Target $SessionRow -Name "id")
+    $rowSessionId = [string](Get-FactoryNestedValue -Target $SessionRow -Name "sessionId")
+    if (($rowId -ne [string]$session.id -and $rowSessionId -ne $sessionId) -or
+        ($rowSessionId -and $rowSessionId -ne $sessionId)) { return $false }
+    Set-FactoryProperty -Target $Task -Name "status" -Value "running"
+    Set-FactoryProperty -Target $Task -Name "inSessionReply" -Value ([pscustomobject]@{
+        sessionId = $sessionId; capturedAt = ConvertTo-FactoryRoundtripTimestamp -Value $reply.capturedAt; fromStatus = $fromStatus
+        messageId = $reply.messageId; attempt = $reply.attempt; origin = $reply.origin; authorization = $reply.authorization
+    })
+    Set-FactoryProperty -Target $Task -Name "error" -Value $null
+    Set-FactoryProperty -Target $Task -Name "holdReason" -Value $null
+    if ([string](Get-FactoryNestedValue -Target $session -Name "state") -eq "blocked") {
+        Set-FactoryProperty -Target $session -Name "blockedAt" -Value (ConvertTo-FactoryRoundtripTimestamp -Value $reply.capturedAt)
+    }
+    if ([string](Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $Task -Name "workerResult") -Name "status") -eq "blocked") {
+        Set-FactoryProperty -Target $Task -Name "workerResult" -Value $null
+    }
+    Set-FactoryProperty -Target $Task -Name "updatedAt" -Value (Get-FactoryUtcTimestamp)
+    return $true
+}
+
+function Test-FactoryTaskHasActiveSession {
+    param([Parameter(Mandatory = $true)]$Task)
+
+    if (Test-FactoryTaskHasCurrentWorkerResult -Task $Task) { return $false }
+    if (-not (Test-FactoryTaskHasRecordedSession -Task $Task)) { return $false }
+    $session = Get-FactoryNestedValue -Target $Task -Name "backgroundSession"
+    $sessionState = [string](Get-FactoryNestedValue -Target $session -Name "state" -Default (
+        Get-FactoryNestedValue -Target $session -Name "status" -Default ""
+    ))
+    # Claude may retain an idle "blocked" Agent View row after Factory has
+    # captured the blocked result for a ROCK question. That turn has finished;
+    # a later, genuinely working turn must still count as active.
+    $question = Get-FactoryNestedValue -Target $Task -Name 'asanaQuestion'
+    $resultAt = [string](Get-FactoryNestedValue -Target $Task -Name 'resultRecordedAt' -Default '')
+    $startedAt = [string](Get-FactoryNestedValue -Target $session -Name 'startedAt' -Default '')
+    if ($sessionState -eq 'blocked' -and [string]$Task.status -eq 'blocked' -and
+        [string](Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $Task -Name 'workerResult') -Name 'status') -eq 'blocked' -and
+        [string](Get-FactoryNestedValue -Target $question -Name 'channel') -eq 'rock' -and
+        [int](Get-FactoryNestedValue -Target $question -Name 'attempt' -Default -1) -eq [int]$Task.attempts -and
+        $resultAt -and $startedAt) {
+        try {
+            if ((ConvertTo-FactoryUtcDateTime -Value $resultAt) -ge (ConvertTo-FactoryUtcDateTime -Value $startedAt)) { return $false }
+        } catch { }
+    }
+    return $sessionState -notin @("done", "stopped", "failed")
+}
+
+function Test-FactoryTaskHasCurrentApprovedReview {
+    param([Parameter(Mandatory = $true)]$Task)
+
+    $commit = [string](Get-FactoryNestedValue -Target $Task -Name "commit" -Default "")
+    $review = Get-FactoryNestedValue -Target $Task -Name "review"
+    $approval = Get-FactoryNestedValue -Target $Task -Name "approval"
+    if (-not $commit -or $null -eq $review -or $null -ne $approval) { return $false }
+    return (
+        [string](Get-FactoryNestedValue -Target $review -Name "commit" -Default "") -eq $commit -and
+        [string](Get-FactoryNestedValue -Target $review -Name "verdict" -Default "") -eq "approved"
+    )
+}
+
+function Get-FactoryHumanCallReason {
+    param($Review)
+
+    $humanCall = Get-FactoryNestedValue -Target $Review -Name "humanCall"
+    $required = Get-FactoryNestedValue -Target $humanCall -Name "required"
+    $reason = ([string](Get-FactoryNestedValue -Target $humanCall -Name "reason" -Default "")).Trim()
+    if ($required -is [bool] -and -not $required -and -not $reason) { return "" }
+    if ($reason) { return $reason }
+    return "This review has no explicit My Call classification; the operator must decide before publication."
+}
+
+function Test-FactoryRecoverableFailedReworkLaunch {
+    param([Parameter(Mandatory = $true)]$Task)
+
+    $commit = [string](Get-FactoryNestedValue -Target $Task -Name "commit" -Default "")
+    $result = Get-FactoryNestedValue -Target $Task -Name "workerResult"
+    return (
+        [string](Get-FactoryNestedValue -Target $Task -Name "status" -Default "") -eq "failed" -and
+        -not (Test-FactoryTaskHasRecordedSession -Task $Task) -and
+        [bool]$commit -and
+        $null -ne $result -and
+        [string](Get-FactoryNestedValue -Target $result -Name "commit" -Default "") -eq $commit -and
+        [bool][string](Get-FactoryNestedValue -Target $Task -Name "reworkRequestedAt" -Default "") -and
+        [bool][string](Get-FactoryNestedValue -Target $Task -Name "pendingInstructions" -Default "") -and
+        [bool][string](Get-FactoryNestedValue -Target $Task -Name "launchFailedAt" -Default "")
+    )
+}
+
+function Get-FactoryLaunchStallInfo {
+    param(
+        [Parameter(Mandatory = $true)]$Task,
+        [int]$TimeoutSeconds = 300,
+        [DateTime]$NowUtc = [DateTime]::UtcNow
+    )
+
+    $status = [string](Get-FactoryNestedValue -Target $Task -Name "status" -Default "")
+    $eligible = $status -in @("starting", "planning") -and -not (Test-FactoryTaskHasRecordedSession -Task $Task)
+    $startedAt = Get-FactoryNestedValue -Target $Task -Name "launchStartedAt"
+    if ($null -eq $startedAt) { $startedAt = Get-FactoryNestedValue -Target $Task -Name "updatedAt" }
+    $parsed = ConvertFrom-FactoryRoundtripTimestamp -Value $startedAt
+    $ageSeconds = if ([bool]$parsed.success) {
+        [Math]::Max(0, [int]($NowUtc.ToUniversalTime() - ([DateTime]$parsed.value)).TotalSeconds)
+    } else { 0 }
+    return [pscustomobject][ordered]@{
+        eligible = $eligible
+        stalled = $eligible -and [bool]$parsed.success -and $ageSeconds -ge [Math]::Max(1, $TimeoutSeconds)
+        ageSeconds = $ageSeconds
+        timeoutSeconds = [Math]::Max(1, $TimeoutSeconds)
+        startedAt = if ([bool]$parsed.success) { ConvertTo-FactoryRoundtripTimestamp -Value $parsed.value } else { $null }
+        timestampReadable = [bool]$parsed.success
+        timestampError = if ([bool]$parsed.success) { $null } else { [string]$parsed.error }
+    }
+}
+
+function Test-FactoryRecordedProcess {
+    param($ProcessRecord)
+
+    if ($null -eq $ProcessRecord) { return $false }
+    $processId = [int](Get-FactoryNestedValue -Target $ProcessRecord -Name "pid" -Default 0)
+    if ($processId -le 0) { return $false }
+    try {
+        $process = Get-Process -Id $processId -ErrorAction Stop
+        $expectedStart = Get-FactoryNestedValue -Target $ProcessRecord -Name "processStartTimeUtc"
+        if ($null -eq $expectedStart -or -not [string]$expectedStart) { return $true }
+        $parsed = ConvertFrom-FactoryRoundtripTimestamp -Value $expectedStart
+        if (-not [bool]$parsed.success) { return $false }
+        return [Math]::Abs(($process.StartTime.ToUniversalTime() - ([DateTime]$parsed.value)).TotalSeconds) -lt 1
+    } catch {
+        return $false
+    }
+}
+
+function Test-FactoryTaskMergeGatePending {
+    param($Task)
+    $gate = Get-FactoryNestedValue -Target $Task -Name 'mergeGate'
+    return $null -ne $gate -and [string](Get-FactoryNestedValue $gate 'commit') -eq [string](Get-FactoryNestedValue $Task 'commit') -and
+        -not (Get-FactoryNestedValue $gate 'confirmedAt') -and [string](Get-FactoryNestedValue $Task 'status') -eq 'approved'
+}
+
+function Get-FactoryPendingSourceCompletion {
+    param($Task, $Config)
+    if ([string](Get-FactoryNestedValue $Task 'status') -cne 'done' -or [bool](Get-FactoryNestedValue $Task 'asanaMode' $false) -or [string](Get-FactoryNestedValue $Task 'rockId') -or (Test-FactoryTaskHasLiveSession $Task)) { return $null }
+    $source = Get-FactoryNestedValue $Task 'source'
+    $id = [string](Get-FactoryNestedValue $Task 'id')
+    if ([string](Get-FactoryNestedValue $source 'adapter') -cne 'asana' -or $id -cnotmatch '^\d+$' -or [string](Get-FactoryNestedValue $source 'id') -cne $id) { return $null }
+    try { $resolved = Resolve-FactoryAsanaTaskUrl -Url ([string](Get-FactoryNestedValue $Task 'url' (Get-FactoryNestedValue $source 'url'))); if ([string]$resolved.taskId -cne $id) { return $null } } catch { return $null }
+    $commit = [string](Get-FactoryNestedValue $Task 'commit')
+    $integration = Get-FactoryNestedValue $Task 'integration'
+    if ($commit -cnotmatch '^[0-9a-f]{40}$' -or [string](Get-FactoryNestedValue $integration 'status') -cne 'published' -or [string](Get-FactoryNestedValue $integration 'taskCommit') -cne $commit) { return $null }
+    $runId = [string](Get-FactoryNestedValue $Task 'runId')
+    $attempts = [int](Get-FactoryNestedValue $Task 'attempts' 0)
+    $fingerprint = Get-FactoryTextSha256 "$id/$runId/$attempts/$commit/$($resolved.canonicalUrl)"
+    $receipt = Get-FactoryNestedValue $Task 'sourceCompletion'
+    if ([string](Get-FactoryNestedValue $receipt 'fingerprint') -ceq $fingerprint) { return $null }
+    if ($null -eq $receipt -and [string](Get-FactoryNestedValue $Task 'asanaSyncedState') -ieq 'Done') { return $null }
+    if ([bool](Get-FactoryNestedValue (Get-FactoryNestedValue $Config 'rocks') 'enabled' $false)) {
+        . (Join-Path $PSScriptRoot 'rock-common.ps1')
+        $rock = Get-FactoryRockConfiguration -Config $Config
+        if ($null -ne $rock) { foreach ($goal in @($rock.orchestrators)) { if (@((Get-FactoryNestedValue $goal 'ownedTasks' @()) | Where-Object { [string]$_.taskId -ceq $id }).Count) { return $null } } }
+    }
+    return [pscustomobject]@{ taskId=$id; title=[string](Get-FactoryNestedValue $Task 'title'); url=[string]$resolved.canonicalUrl; commit=$commit; runId=$runId; attempts=$attempts; fingerprint=$fingerprint }
+}
+
+function Get-FactoryOperatorActionEvents {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)]$Config,
+        [DateTime]$NowUtc = [DateTime]::UtcNow,
+        $Context = $null,
+        [string]$StatePath = ''
+    )
+
+    $events = New-Object Collections.Generic.List[object]
+    if (-not [bool](Get-FactoryNestedValue $State 'paused' $false)) {
+        foreach ($sourceTask in @($State.tasks)) {
+            $completion = Get-FactoryPendingSourceCompletion $sourceTask $Config
+            if ($null -ne $completion) {
+                $events.Add([pscustomobject]@{kind='source-completion';taskId=$completion.taskId;title=$completion.title;status='awaiting-source-completion';identity=$completion.fingerprint;audience='orchestrator';aiActionable=$true;humanDecision=$false;includeInDefaultWait=$true;reason='Native work is successfully done. Use this orchestrator existing authorized Asana access to complete the exact source, then record freshly observed completion with factory source confirm. Codex uses the browser; do not add a connector or API/token fallback. Do not enable Asana worker mode. No machine comment is required.';occurredAt=[string](Get-FactoryNestedValue $sourceTask 'updatedAt');command='factory source list'})
+            }
+        }
+    }
+    $launchTimeout = [Math]::Max(1, [int](Get-FactoryNestedValue -Target $Config -Name "workerLaunchTimeoutSeconds" -Default 300))
+    foreach ($task in @($State.tasks)) {
+        $status = [string](Get-FactoryNestedValue -Target $task -Name "status" -Default "")
+        $taskId = [string](Get-FactoryNestedValue -Target $task -Name "id" -Default "")
+        $title = [string](Get-FactoryNestedValue -Target $task -Name "title" -Default "Untitled task")
+        $occurredAt = [string](Get-FactoryNestedValue -Target $task -Name "updatedAt" -Default "")
+        if ($status -eq 'awaiting-review' -and (Get-FactoryPublicationMode -Config $Config -Task $task) -eq 'pr' -and
+            -not (Test-FactoryTaskRequiresFreshReview -Task $task) -and
+            (Test-FactoryTaskHasCurrentApprovedReview -Task $task)) {
+            $pr = Get-FactoryNestedValue $task 'pr'
+            if ([string](Get-FactoryNestedValue $pr 'status') -ne 'open' -or [string](Get-FactoryNestedValue $pr 'commit') -cne [string]$task.commit) {
+                $events.Add([pscustomobject][ordered]@{
+                    kind='pr-opening';taskId=$taskId;title=$title;status=$status;identity=[string]$task.commit
+                    audience='orchestrator';aiActionable=$true;humanDecision=$false;includeInDefaultWait=$true
+                    reason='The approved review is recorded; the scheduler will open or update its worker PR.'
+                    occurredAt=$occurredAt;command="factory tick"
+                })
+                continue
+            }
+        }
+        if (Test-FactoryTaskMergeGatePending -Task $task) {
+            $gate = Get-FactoryNestedValue $task 'mergeGate'
+            $events.Add([pscustomobject][ordered]@{
+                kind = 'merge-gate'; taskId = $taskId; title = $title; status = $status; identity = [string]$gate.commit
+                audience = 'human'; aiActionable = $false; humanDecision = $true; includeInDefaultWait = $true
+                reason = if ([string](Get-FactoryNestedValue $task 'rockId')) { 'Merge gate waits for the operator: confirm with factory merge in the terminal.' } else { 'Merge gate waits for the operator: confirm in the terminal or comment /merge on Asana.' }
+                occurredAt = [string]$gate.requestedAt; command = "factory merge $taskId --yes"
+            })
+            continue
+        }
+        $stall = Get-FactoryLaunchStallInfo -Task $task -TimeoutSeconds $launchTimeout -NowUtc $NowUtc
+        if ([bool]$stall.stalled) {
+            $events.Add([pscustomobject][ordered]@{
+                kind = "stalled-launch"; taskId = $taskId; title = $title; status = $status
+                audience = "orchestrator"; aiActionable = $true; humanDecision = $false; includeInDefaultWait = $true
+                reason = "Worker launch has no recorded session after $([int]$stall.ageSeconds) second(s)."
+                occurredAt = [string]$stall.startedAt; command = "factory retry $taskId"
+            })
+            continue
+        }
+        $asanaQuestion = Get-FactoryNestedValue -Target $task -Name "asanaQuestion"
+        if (([bool](Get-FactoryNestedValue -Target $task -Name "asanaMode" -Default $false) -or
+            [string](Get-FactoryNestedValue $asanaQuestion 'channel') -eq 'rock') -and
+            $null -ne $asanaQuestion -and $status -in @("blocked", "held", "awaiting-input")) {
+            if ([string](Get-FactoryNestedValue $asanaQuestion 'channel') -eq 'rock' -and
+                -not [bool](Get-FactoryNestedValue $asanaQuestion 'requiresHuman' $false)) { continue }
+            $events.Add([pscustomobject][ordered]@{
+                kind = "asana-question"; taskId = $taskId; title = $title; status = $status
+                identity = [string](Get-FactoryNestedValue -Target $asanaQuestion -Name "storyGid" -Default "")
+                audience = "human"; aiActionable = $false; humanDecision = $true; includeInDefaultWait = $true
+                reason = [string](Get-FactoryNestedValue -Target $asanaQuestion -Name "text" -Default "Worker needs an answer.")
+                occurredAt = [string](Get-FactoryNestedValue -Target $asanaQuestion -Name "askedAt" -Default $occurredAt)
+                command = "factory answer $taskId --text `"YOUR ANSWER`""
+            })
+            continue
+        }
+        if ($status -in @('starting', 'planning', 'running')) {
+            $session = Get-FactoryNestedValue $task 'backgroundSession'
+            $sessionState = [string](Get-FactoryNestedValue $session 'state' (Get-FactoryNestedValue $session 'status'))
+            $sessionId = [string](Get-FactoryNestedValue $session 'id' (Get-FactoryNestedValue $session 'sessionId'))
+            if ($sessionId -and $sessionState -eq 'blocked') {
+                $blockedReason = [string](Get-FactoryNestedValue $session 'blockedReason' 'The runtime did not report a reason.')
+                # Older state may only have the reason recorded from the runtime's waitingFor field.
+                $permissionPrompt = [bool](Get-FactoryNestedValue $session 'blockedOnPermission' ($blockedReason -match '^waitingFor:.*\bpermission prompt\b'))
+                $events.Add([pscustomobject][ordered]@{
+                    kind = 'worker-session-blocked'; taskId = $taskId; title = $title; status = 'blocked'; identity = $sessionId
+                    audience = if ($permissionPrompt) { 'human' } else { 'orchestrator' }
+                    aiActionable = -not $permissionPrompt; humanDecision = $permissionPrompt; includeInDefaultWait = $true
+                    reason = if ($permissionPrompt) { "Worker session $sessionId is waiting for operator approval. $blockedReason" } else { "Worker session $sessionId is blocked. $blockedReason" }
+                    occurredAt = Get-FactoryNestedValue $session 'blockedAt' $occurredAt
+                    command = if ($permissionPrompt) { "factory chat $taskId" } else { "factory inspect $taskId" }
+                })
+                continue
+            }
+        }
+        if ($status -eq "awaiting-input") {
+            $events.Add([pscustomobject][ordered]@{
+                kind = "awaiting-input"; taskId = $taskId; title = $title; status = $status
+                audience = "human"; aiActionable = $false; humanDecision = $true; includeInDefaultWait = $true
+                reason = "Worker needs operator input."; occurredAt = $occurredAt; command = "factory chat $taskId"
+            })
+        } elseif ($status -eq "awaiting-review" -and -not (Test-FactoryTaskHasActiveSession -Task $task)) {
+            if (Test-FactoryPendingReview $task) { continue }
+            $review = Get-FactoryNestedValue $task 'review'
+            $reviewFailure = Get-FactoryNestedValue $task 'reviewFailure'
+            $hasReviewer = [bool](Get-FactoryNestedValue $review 'runtime') -and $review.commit -ceq $task.commit
+            if (($reviewFailure -and $reviewFailure.commit -ceq $task.commit) -or
+                ($hasReviewer -and $review.verdict -in @('blocked','changes-required'))) {
+                $events.Add([pscustomobject]@{
+                    kind = if ($reviewFailure) { 'review-failed' } else { "review-$($review.verdict)" }
+                    taskId = $taskId; title = $title; status = $status; identity = $task.commit
+                    audience = 'human'; aiActionable = $false; humanDecision = $true; includeInDefaultWait = $true
+                    reason = if ($reviewFailure) { $reviewFailure.message } else { Get-FactoryBoundedAttentionReason "$($review.model): $($review.summary)" }
+                    occurredAt = $occurredAt
+                    command = if ($reviewFailure) { "factory review $taskId" } else { "factory inspect $taskId" }
+                })
+                continue
+            }
+            if (Test-FactoryTaskRequiresFreshReview -Task $task) {
+                $events.Add([pscustomobject][ordered]@{
+                    kind = 'awaiting-review'; taskId = $taskId; title = $title; status = $status
+                    identity = [string]$task.commit
+                    audience = 'orchestrator'; aiActionable = $true; humanDecision = $false; includeInDefaultWait = $true
+                    reason = 'The previous publication attempt failed. Record a fresh review before go.'
+                    occurredAt = $occurredAt; command = "factory review $taskId"
+                })
+                continue
+            }
+            if (Test-FactoryTaskHasCurrentApprovedReview -Task $task) {
+                $humanCallReason = Get-FactoryHumanCallReason -Review (Get-FactoryNestedValue -Target $task -Name "review")
+                $myCall = [bool]$humanCallReason
+                $autoGo = -not $myCall -and [bool](Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $Config -Name "orchestrator") -Name "autoGoApprovedReviews" -Default $false)
+                $credit = if ($hasReviewer) { "Reviewer $($review.runtime)/$($review.model) approved $($task.commit). " } else { '' }
+                $events.Add([pscustomobject][ordered]@{
+                    kind = if ($myCall) { "my-call" } elseif ($autoGo) { "auto-go" } else { "awaiting-approval" }; taskId = $taskId; title = $title; status = $status
+                    identity = if ($autoGo) { "$([string]$task.commit)/$([string](Get-FactoryNestedValue (Get-FactoryNestedValue $review 'integrationPlan') 'planHash'))" } else { '' }
+                    audience = if ($autoGo) { "orchestrator" } else { "human" }
+                    aiActionable = $autoGo; humanDecision = -not $autoGo; includeInDefaultWait = $myCall
+                    reason = if ($myCall) { "${credit}My Call: $humanCallReason" } elseif ($autoGo) { "${credit}The current approved review is covered by the explicit persisted auto-go policy." } else { "${credit}The current commit has an approved review and is waiting for the operator's go decision." }
+                    occurredAt = $occurredAt; command = "factory go $taskId"
+                })
+            } else {
+                $events.Add([pscustomobject][ordered]@{
+                    kind = "awaiting-review"; taskId = $taskId; title = $title; status = $status
+                    audience = "orchestrator"; aiActionable = $true; humanDecision = $false; includeInDefaultWait = $true
+                    reason = "Validated result is ready and the worker session is closed."; occurredAt = $occurredAt; command = "factory inspect $taskId"
+                })
+            }
+        } elseif ($status -eq 'held' -and [string](Get-FactoryNestedValue $task 'holdReason') -ne 'held by operator') {
+            if ([string](Get-FactoryNestedValue $task 'holdReason') -ceq 'background session stopped without a FACTORY_RESULT' -and
+                (Get-FactoryRuntimeSelection $Config).orchestrator -eq 'google') {
+                $events.Add([pscustomobject]@{
+                    kind = 'worker-stopped'; taskId = $taskId; title = $title; status = $status
+                    audience = 'orchestrator'; aiActionable = $true; humanDecision = $false; includeInDefaultWait = $true
+                    reason = $task.holdReason; occurredAt = $occurredAt; command = "factory inspect $taskId"
+                })
+                continue
+            }
+            # PR publication records the observed remote tip in the hold error.
+            # The local tracking ref may still point to the reviewed base.
+            $reason = [string](Get-FactoryNestedValue $task 'error')
+            $command = "factory sync $taskId"
+            $pattern = '\A(?:Development|Production) moved from reviewed base (?<reviewed>[0-9a-f]{40}) to (?<current>[0-9a-f]{40})\. Run ' +
+                [regex]::Escape($command) + ' and review again\.\z'
+            if ($reason -cmatch $pattern -and $Matches.current -cne $Matches.reviewed) {
+                $events.Add([pscustomobject][ordered]@{
+                    kind = 'sync-required'; taskId = $taskId; title = $title; status = $status; identity = $Matches.current
+                    audience = 'orchestrator'; aiActionable = $true; humanDecision = $false; includeInDefaultWait = $true
+                    reason = $reason; occurredAt = $occurredAt; command = $command
+                })
+            }
+        } elseif ($status -in @("blocked", "failed")) {
+            $reason = Get-FactoryBoundedAttentionReason ([string](Get-FactoryNestedValue -Target $task -Name "error" -Default (
+                Get-FactoryNestedValue -Target $task -Name "holdReason" -Default "Operator inspection is required."
+            )))
+            $permissionRecovery = Get-FactoryNestedValue -Target $task -Name 'permissionPromptRecovery'
+            $permissionExhausted = $status -eq 'blocked' -and
+                [string](Get-FactoryNestedValue -Target $permissionRecovery -Name 'state' -Default '') -eq 'exhausted'
+            $events.Add([pscustomobject][ordered]@{
+                kind = $(if ($permissionExhausted) { 'permission-prompt-exhausted' } else { $status }); taskId = $taskId; title = $title; status = $status
+                audience = $(if ($permissionExhausted) { 'human' } else { 'orchestrator' })
+                aiActionable = -not $permissionExhausted; humanDecision = $permissionExhausted; includeInDefaultWait = $true
+                reason = $reason; occurredAt = $occurredAt
+                command = if (Test-FactoryRecoverableFailedReworkLaunch -Task $task) { "factory retry $taskId" } else { "factory inspect $taskId" }
+            })
+        } elseif ($status -eq "cleaning") {
+            $cleanup = Get-FactoryNestedValue -Target $task -Name "cleanup"
+            if (-not (Test-FactoryRecordedProcess -ProcessRecord $cleanup)) {
+                # The owner may finish after the caller read State and before
+                # this liveness check. Confirm the task is still cleaning from
+                # the persisted state before publishing an interrupted edge.
+                $statePath = if ($StatePath) { $StatePath } else {
+                    [string](Get-FactoryNestedValue -Target $Context -Name 'statePath' -Default '')
+                }
+                if ($statePath) {
+                    $freshState = Read-FactoryJson -Path $statePath
+                    $freshTask = @($freshState.tasks | Where-Object {
+                        [string](Get-FactoryNestedValue -Target $_ -Name 'id' -Default '') -eq $taskId
+                    } | Select-Object -First 1)
+                    if ($freshTask.Count -eq 0 -or [string]$freshTask[0].status -ne 'cleaning') { continue }
+                    $cleanup = Get-FactoryNestedValue -Target $freshTask[0] -Name 'cleanup'
+                    if ([string](Get-FactoryNestedValue -Target $cleanup -Name 'status' -Default '') -eq 'completed') { continue }
+                    if (Test-FactoryRecordedProcess -ProcessRecord $cleanup) { continue }
+                }
+                $events.Add([pscustomobject][ordered]@{
+                    kind = "cleanup-interrupted"; taskId = $taskId; title = $title; status = $status
+                    audience = "orchestrator"; aiActionable = $true; humanDecision = $false; includeInDefaultWait = $true
+                    reason = "Cleanup has no live owner and must be resumed."
+                    occurredAt = [string](Get-FactoryNestedValue -Target $cleanup -Name "startedAt" -Default $occurredAt)
+                    command = "factory cleanup $taskId"
+                })
+            }
+        }
+    }
+
+    $scheduler = Get-FactoryNestedValue -Target $State -Name "scheduler"
+    $schedulerStatus = [string](Get-FactoryNestedValue -Target $scheduler -Name "status" -Default "stopped")
+    $runnable = @($State.tasks | Where-Object {
+        [string](Get-FactoryNestedValue -Target $_ -Name "status" -Default "") -in
+            @("queued", "starting", "planning", "running", "approved", "integrating", "production") -or (Test-FactoryPendingReview $_) -or
+        ([string](Get-FactoryNestedValue -Target $_ -Name "status" -Default "") -eq "awaiting-review" -and
+            (Test-FactoryTaskHasActiveSession -Task $_))
+    }).Count
+    $schedulerAlive = Test-FactoryRecordedProcess -ProcessRecord $scheduler
+    $paused = [bool](Get-FactoryNestedValue -Target $State -Name "paused" -Default $false)
+    if ($schedulerAlive -and -not $paused -and (Test-FactoryPersistentSchedulerFailure -Scheduler $scheduler -NowUtc $NowUtc)) {
+        $events.Add([pscustomobject][ordered]@{
+            kind = "scheduler-tick"; taskId = $null; title = "Native scheduler"; status = "failed"
+            identity = "consecutive-tick-failure"
+            audience = "orchestrator"; aiActionable = $true; humanDecision = $false; includeInDefaultWait = $true
+            reason = "Native scheduler ticks keep failing: $([string](Get-FactoryNestedValue -Target $scheduler -Name 'lastError' -Default 'unknown error'))"
+            occurredAt = [string](Get-FactoryNestedValue -Target $scheduler -Name "lastFailureAt" -Default "")
+            command = "factory scheduler status"
+        })
+    }
+    if ($runnable -gt 0 -and ($paused -or -not $schedulerAlive)) {
+        $reason = [string](Get-FactoryNestedValue -Target $scheduler -Name "lastError" -Default "")
+        if (-not $reason) { $reason = "Runnable work exists, but the native scheduler process is not running." }
+        $events.Add([pscustomobject][ordered]@{
+            kind = "scheduler"; taskId = $null; title = "Native scheduler"; status = if ($paused) { "paused" } elseif ($schedulerAlive) { $schedulerStatus } else { "stopped" }
+            audience = "orchestrator"; aiActionable = $true; humanDecision = $false; includeInDefaultWait = $true
+            reason = $reason
+            occurredAt = [string](Get-FactoryNestedValue -Target $scheduler -Name "lastFailureAt" -Default (
+                Get-FactoryNestedValue -Target $scheduler -Name "heartbeatAt" -Default ""
+            ))
+            command = if ($paused) { "factory resume" } else { "factory scheduler start" }
+        })
+    }
+    if ($null -ne $Context) {
+        $health = Get-FactoryClaudeAttentionHealth -Context $Context -Config $Config -NowUtc $NowUtc
+        if ($health.needsAction) {
+            $events.Add([pscustomobject][ordered]@{
+                kind = "orchestrator-attention"; taskId = $null; title = "Claude attention consumer"; status = "stopped"
+                audience = "human"; aiActionable = $false; humanDecision = $true; includeInDefaultWait = $true
+                reason = $health.reason
+                occurredAt = $health.oldestPendingAt; command = "factory restart"
+            })
+        }
+    }
+    return @($events.ToArray())
+}
+
+function Test-FactoryProviderAllowed {
+    param($Config, [string]$Provider)
+    if ($null -eq $Config) { throw 'Missing project config for provider policy.' }
+    $known = @('claude','codex','google')
+    $property = $Config.PSObject.Properties['allowedProviders']
+    if ($null -eq $property) { return $Provider -in $known }
+    $allowed = $property.Value
+    if ($allowed -isnot [array] -or -not $allowed.Count) { throw 'allowedProviders must be a non-empty array.' }
+    foreach ($entry in $allowed) {
+        if ($entry -isnot [string] -or $entry -cnotin $known) { throw 'Invalid allowedProviders entry. Use google, claude or codex.' }
+    }
+    return $Provider -in $allowed
+}
+
+function Assert-FactoryProviderAllowed {
+    param($Config, [string]$Provider, [string]$Role = 'runtime')
+    if (-not (Test-FactoryProviderAllowed $Config $Provider)) {
+        throw "Project allowedProviders forbids '$Provider' for $Role."
+    }
+}
+
+function Get-FactoryGoogleSessionSnapshot {
+    param($Session)
+    $record = [pscustomobject]@{pid=$Session.processId; processStartTimeUtc=$Session.processStartTimeUtc}
+    $alive = $record.processStartTimeUtc -and (Test-FactoryRecordedProcess $record)
+    return [pscustomobject]@{
+        id=$Session.id; sessionId=$Session.sessionId; name=$Session.name; processAlive=$alive
+        state=if ($alive) { 'working' } else { 'done' }
+    }
+}
+
+function Get-FactoryReviewerSelection {
+    param($Config)
+    $role = Get-FactoryNestedValue $Config 'reviewer'
+    $runtime = [string](Get-FactoryNestedValue $role 'runtime')
+    $model = [string](Get-FactoryNestedValue $role 'model')
+    if (-not $runtime -and -not $model) { return $null }
+    if ($runtime -cnotin @('google','claude','codex') -or $model -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$' -or $model -eq 'inherit') {
+        throw 'Set both reviewer.runtime (google, claude or codex) and an explicit reviewer.model, or leave both empty.'
+    }
+    Assert-FactoryProviderAllowed $Config $runtime 'reviewer'
+    $selection = [ordered]@{ runtime = $runtime; model = $model }
+    if ($runtime -eq 'google') {
+        . (Join-Path $PSScriptRoot 'google-model.ps1')
+        $settings = Get-FactoryGoogleSettings $Config $model
+        $selection.projectId = $settings.projectId
+        $selection.location = [string](Get-FactoryNestedValue $Config.googleCloud 'location' 'global')
+        $selection.authMode = $settings.authMode
+    }
+    return [pscustomobject]$selection
+}
+
+function Test-FactoryPendingReview {
+    param($Task)
+    if (-not (Get-FactoryNestedValue $Task 'reviewer') -or $Task.status -ne 'awaiting-review') { return $false }
+    return (Test-FactoryTaskHasCurrentWorkerResult $Task) -and
+        -not (Get-FactoryNestedValue $Task 'approval') -and
+        (Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'review') 'commit') -cne $Task.commit -and
+        (Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'reviewFailure') 'commit') -cne $Task.commit
+}
+
+function Test-FactoryReviewWorkerClosed {
+    param($Task)
+    if (-not (Test-FactoryTaskHasRecordedSession $Task)) { return $true }
+    return (Get-FactoryNestedValue $Task.backgroundSession 'state' (Get-FactoryNestedValue $Task.backgroundSession 'status')) -in @('done','stopped','failed')
+}
+
+function Get-FactoryRuntimeSelection {
+    param($Config, [switch]$ForStart, [string]$Agent = "")
+    $pair = Resolve-FactoryRuntimePair @PSBoundParameters
+    Assert-FactoryProviderAllowed $Config $pair.orchestrator 'orchestrator'
+    Assert-FactoryProviderAllowed $Config $pair.worker 'worker'
+    return $pair
+}
+
+function Resolve-FactoryRuntimePair {
+    param($Config, [switch]$ForStart, [string]$Agent = "")
+
+    $worker = [string](Get-FactoryNestedValue -Target $Config -Name "workerAgent" -Default "claude")
+    if (-not $worker) { $worker = "claude" }
+    if ($ForStart) {
+        if ($Agent) { return [pscustomobject]@{ orchestrator = $Agent; worker = $Agent } }
+        $settings = Get-FactoryNestedValue -Target $Config -Name "orchestrator"
+        $configured = [string](Get-FactoryNestedValue -Target $settings -Name "runtime")
+        if ($configured) { return [pscustomobject]@{ orchestrator = $configured; worker = $worker } }
+        return [pscustomobject]@{ orchestrator = "claude"; worker = "claude" }
+    }
+
+    $active = Get-FactoryNestedValue -Target $Config -Name "activeRuntimes"
+    $orchestrator = [string](Get-FactoryNestedValue -Target $active -Name "orchestrator")
+    $activeWorker = [string](Get-FactoryNestedValue -Target $active -Name "worker")
+    if ($orchestrator -and $activeWorker) {
+        return [pscustomobject]@{ orchestrator = $orchestrator; worker = $activeWorker }
+    }
+    # Before the first split launch, legacy config is still the active pair.
+    return [pscustomobject]@{ orchestrator = $worker; worker = $worker }
+}
+
+function Get-FactoryClaudeAttentionHealth {
+    param($Context, $Config, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    $health = [pscustomobject]@{ enabled = $false; alive = $false; consumer = $null; needsAction = $false; oldestPendingAt = $null; staleClaim = $false; reason = '' }
+    if ((Get-FactoryRuntimeSelection -Config $Config).orchestrator -ne "claude" -or
+        -not [bool](Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $Config -Name "orchestrator") -Name "attentionBridge" -Default $true)) { return $health }
+    $health.enabled = $true
+    $path = Join-Path ([string]$Context.projectData) "orchestrator-attention.json"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $health }
+    $attention = Read-FactoryJson -Path $path
+    $health.consumer = Get-FactoryNestedValue -Target $attention -Name "claudeConsumer"
+    $health.alive = Test-FactoryClaudeAttentionConsumer -Consumer $health.consumer -NowUtc $NowUtc
+    $cursor = [long](Get-FactoryNestedValue -Target $attention -Name "orchestratorAcknowledgedRevision" -Default 0)
+    $active = @(Get-FactoryNestedValue -Target $attention -Name "activeKeys" -Default @())
+    $pending = @($attention.events | Where-Object {
+        [long]$_.revision -gt $cursor -and $active -contains [string]$_.key -and
+        ([bool]$_.aiActionable -or ([bool]$_.humanDecision -and [bool]$_.includeInDefaultWait))
+    })
+    $claim = Get-FactoryNestedValue -Target $attention -Name "claudeClaim"
+    if ($null -ne $claim -and [string]$claim.status -eq "delivered") {
+        $pending += @($claim.events)
+        $delivered = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-FactoryNestedValue $claim 'deliveredAt')
+        $timeout = [Math]::Max(60, [int](Get-FactoryNestedValue (Get-FactoryNestedValue $Config 'orchestrator') 'attentionClaimTimeoutSeconds' 300))
+        if (-not $delivered.success -or ($NowUtc.ToUniversalTime() - $delivered.value).TotalSeconds -ge $timeout) {
+            $health.staleClaim = $true
+            $health.needsAction = $true
+            $health.reason = "Claude attention claim has remained delivered beyond $timeout seconds without acknowledgement. Exit the orchestrator TUI, then run factory restart in PowerShell to redeliver it."
+        }
+    }
+    foreach ($event in $pending) {
+        $detected = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-FactoryNestedValue -Target $event -Name "detectedAt")
+        if (-not $detected.success) { continue }
+        if (-not $health.oldestPendingAt -or $detected.value -lt (ConvertTo-FactoryUtcDateTime $health.oldestPendingAt)) {
+            $health.oldestPendingAt = ConvertTo-FactoryRoundtripTimestamp -Value $detected.value
+        }
+        if (-not $health.alive -and ($NowUtc.ToUniversalTime() - $detected.value).TotalSeconds -ge 60) {
+            $health.needsAction = $true
+            if (-not $health.reason) { $health.reason = 'Deliverable attention is older than 60 seconds and no live Claude consumer exists. Exit the orchestrator TUI, then run factory restart in PowerShell.' }
+        }
+    }
+    return $health
+}
+
+function Test-FactoryClaudeAttentionConsumer {
+    param($Consumer, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    if (-not (Test-FactoryRecordedProcess -ProcessRecord $Consumer)) { return $false }
+    $heartbeat = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-FactoryNestedValue -Target $Consumer -Name "heartbeatAt")
+    if (-not $heartbeat.success -or ($NowUtc.ToUniversalTime() - $heartbeat.value).TotalSeconds -gt 60) { return $false }
+    $hostProcess = Get-FactoryNestedValue -Target $Consumer -Name "hostProcess"
+    return $null -eq $hostProcess -or (Test-FactoryRecordedProcess -ProcessRecord $hostProcess)
+}
+
+function Get-FactoryClaudeHookHostProcess {
+    # A rewake child can survive Claude's stop/respawn. Bind the lease to the
+    # owning Claude process as well as the child, without querying other chats.
+    try {
+        $ancestors = @{}
+        foreach ($row in @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name -ErrorAction Stop)) {
+            $ancestors[[int]$row.ProcessId] = $row
+        }
+    } catch { return $null }
+    $ancestorId = $PID
+    for ($depth = 0; $depth -lt 12 -and $ancestorId -gt 0; $depth++) {
+        try {
+            $ancestor = $ancestors[$ancestorId]
+            if ($null -eq $ancestor) { return $null }
+            if ([string]$ancestor.Name -ieq "claude.exe") {
+                $process = Get-Process -Id $ancestorId -ErrorAction Stop
+                return [pscustomobject]@{ pid = $ancestorId; processStartTimeUtc = $process.StartTime.ToUniversalTime().ToString("o") }
+            }
+            $ancestorId = [int]$ancestor.ParentProcessId
+        } catch { return $null }
+    }
+    return $null
+}
+
+function Test-FactoryPersistentSchedulerFailure {
+    param($Scheduler, [DateTime]$NowUtc = [DateTime]::UtcNow)
+
+    # A retry changes status to busy/running before it can clear the prior failure.
+    # The error remains current until a successful tick resets it and the count.
+    if (-not [string](Get-FactoryNestedValue -Target $Scheduler -Name "lastError" -Default "")) { return $false }
+    if ([int](Get-FactoryNestedValue -Target $Scheduler -Name "failureCount" -Default 0) -ge 3) { return $true }
+    $failedAt = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-FactoryNestedValue -Target $Scheduler -Name "lastFailureAt")
+    return [bool]$failedAt.success -and ($NowUtc.ToUniversalTime() - ([DateTime]$failedAt.value)).TotalMinutes -ge 5
+}
+
+function Get-FactoryMutexDiagnosticPaths {
+    param([Parameter(Mandatory = $true)][string]$ProjectKey)
+
+    try {
+        $pluginRoot = Split-Path -Parent $PSScriptRoot
+        $runtimeHome = if ($env:CLAUDE_FACTORY_HOME) {
+            [IO.Path]::GetFullPath($env:CLAUDE_FACTORY_HOME)
+        } else {
+            $legacyRuntimeHome = [IO.Path]::GetFullPath((Join-Path $pluginRoot "runtime"))
+            $recommendedRuntimeHome = if ($env:LOCALAPPDATA) {
+                [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "ClaudeFactory"))
+            } elseif ($env:USERPROFILE) {
+                [IO.Path]::GetFullPath((Join-Path $env:USERPROFILE "AppData\Local\ClaudeFactory"))
+            } else {
+                $legacyRuntimeHome
+            }
+            $recommendedProjectData = Join-Path (Join-Path $recommendedRuntimeHome "projects") $ProjectKey
+            $legacyProjectData = Join-Path (Join-Path $legacyRuntimeHome "projects") $ProjectKey
+            if (Test-Path -LiteralPath $recommendedProjectData -PathType Container) {
+                $recommendedRuntimeHome
+            } elseif (Test-Path -LiteralPath $legacyProjectData -PathType Container) {
+                $legacyRuntimeHome
+            } else {
+                $recommendedRuntimeHome
+            }
+        }
+        $projectData = Join-Path (Join-Path $runtimeHome "projects") $ProjectKey
+        if (-not (Test-Path -LiteralPath $projectData -PathType Container)) { return $null }
+        return [pscustomobject]@{
+            owner = Join-Path $projectData "factory-lock-owner.json"
+            events = Join-Path $projectData "factory-locks.jsonl"
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Get-FactoryMutexCaller {
+    try {
+        $frames = @(Get-PSCallStack)
+        $frame = @($frames | Where-Object { [string]$_.ScriptName -and -not ([string]$_.ScriptName).EndsWith("factory-common.ps1", [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1)
+        if ($frame.Count -eq 0) { return "process:$PID" }
+        return "$([IO.Path]::GetFileName([string]$frame[0].ScriptName)):$([int]$frame[0].ScriptLineNumber)"
+    } catch {
+        return "process:$PID"
+    }
+}
+
+function Write-FactoryMutexDiagnosticEvent {
+    param($Paths, [Parameter(Mandatory = $true)]$Event)
+
+    if ($null -eq $Paths) { return }
+    try {
+        $line = ($Event | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10 -Compress) + [Environment]::NewLine
+        [IO.File]::AppendAllText([string]$Paths.events, $line, (New-Object Text.UTF8Encoding($false)))
+    } catch {
+        # Lock diagnostics must never become a new factory failure mode.
+    }
+}
+
+function Enter-FactoryMutex {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectKey,
+        [int]$TimeoutMilliseconds = 30000
+    )
+
+    $safeKey = $ProjectKey -replace '[^A-Za-z0-9_.-]', '-'
+    $mutex = New-Object System.Threading.Mutex($false, "Local\ClaudeFactory-$safeKey")
+    $waitStartedAt = [DateTime]::UtcNow
+    $ownsMutex = $false
+    try {
+        try {
+            $ownsMutex = $mutex.WaitOne($TimeoutMilliseconds)
+        } catch [System.Threading.AbandonedMutexException] {
+            # Ownership is granted when the previous process abandoned the mutex.
+            $ownsMutex = $true
+        }
+    } catch {
+        $mutex.Dispose()
+        throw
+    }
+    $paths = Get-FactoryMutexDiagnosticPaths -ProjectKey $ProjectKey
+    $waitMilliseconds = [int]([DateTime]::UtcNow - $waitStartedAt).TotalMilliseconds
+    $caller = Get-FactoryMutexCaller
+    if (-not $ownsMutex) {
+        $ownerDetail = ""
+        if ($null -ne $paths -and (Test-Path -LiteralPath ([string]$paths.owner) -PathType Leaf)) {
+            try {
+                $owner = Read-FactoryJson -Path ([string]$paths.owner)
+                $ownerDetail = " Current holder: PID $([int]$owner.pid), $([string]$owner.caller), acquired $([string]$owner.acquiredAt)."
+            } catch {}
+        }
+        Write-FactoryMutexDiagnosticEvent -Paths $paths -Event ([ordered]@{
+            event = "timeout"; timestamp = Get-FactoryUtcTimestamp; pid = $PID; caller = $caller
+            waitedMilliseconds = $waitMilliseconds; timeoutMilliseconds = $TimeoutMilliseconds
+        })
+        $mutex.Dispose()
+        $timeout = [TimeoutException]::new("Timed out waiting for the factory state lock for '$ProjectKey'.$ownerDetail")
+        $timeout.Data["FactoryMutexProjectKey"] = $ProjectKey
+        throw $timeout
+    }
+
+    $acquiredAt = Get-FactoryUtcTimestamp
+    $token = [Guid]::NewGuid().ToString("N")
+    $mutex | Add-Member -NotePropertyName FactoryDiagnosticPaths -NotePropertyValue $paths -Force
+    $mutex | Add-Member -NotePropertyName FactoryDiagnosticToken -NotePropertyValue $token -Force
+    $mutex | Add-Member -NotePropertyName FactoryAcquiredAtUtc -NotePropertyValue ([DateTime]::UtcNow) -Force
+    $mutex | Add-Member -NotePropertyName FactoryWaitMilliseconds -NotePropertyValue $waitMilliseconds -Force
+    $mutex | Add-Member -NotePropertyName FactoryCaller -NotePropertyValue $caller -Force
+    if ($null -ne $paths) {
+        $statePath = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([string]$paths.owner)) "state.json"))
+        $ownershipKey = "$([Threading.Thread]::CurrentThread.ManagedThreadId):$statePath"
+        $global:FactoryStateMutexOwnership[$ownershipKey] = 1 + [int]$global:FactoryStateMutexOwnership[$ownershipKey]
+        $mutex | Add-Member -NotePropertyName FactoryOwnershipKey -NotePropertyValue $ownershipKey -Force
+    }
+    if ($null -ne $paths) {
+        try {
+            Write-FactoryJsonAtomic -Path ([string]$paths.owner) -Value ([ordered]@{
+                token = $token; projectKey = $ProjectKey; pid = $PID
+                processStartTimeUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString("o", [Globalization.CultureInfo]::InvariantCulture)
+                caller = $caller; acquiredAt = $acquiredAt; waitMilliseconds = $waitMilliseconds
+            })
+        } catch {
+            # Lock diagnostics must never become a new factory failure mode.
+        }
+    }
+    return $mutex
+}
+
+function Exit-FactoryMutex {
+    param($Mutex)
+
+    if ($null -eq $Mutex) { return }
+    $paths = Get-FactoryNestedValue -Target $Mutex -Name "FactoryDiagnosticPaths"
+    $token = [string](Get-FactoryNestedValue -Target $Mutex -Name "FactoryDiagnosticToken" -Default "")
+    $acquiredAtUtc = Get-FactoryNestedValue -Target $Mutex -Name "FactoryAcquiredAtUtc"
+    $caller = [string](Get-FactoryNestedValue -Target $Mutex -Name "FactoryCaller" -Default "process:$PID")
+    $waitMilliseconds = [int](Get-FactoryNestedValue -Target $Mutex -Name "FactoryWaitMilliseconds" -Default 0)
+    $holdMilliseconds = if ($null -ne $acquiredAtUtc) { [int]([DateTime]::UtcNow - ([DateTime]$acquiredAtUtc)).TotalMilliseconds } else { 0 }
+    if ($null -ne $paths -and $token -and (Test-Path -LiteralPath ([string]$paths.owner) -PathType Leaf)) {
+        try {
+            $owner = Read-FactoryJson -Path ([string]$paths.owner)
+            if ([string]$owner.token -eq $token) { Remove-Item -LiteralPath ([string]$paths.owner) -Force }
+        } catch {}
+    }
+    try {
+        $Mutex.ReleaseMutex()
+    } catch {
+        # The caller may be unwinding before it acquired ownership.
+    } finally {
+        $ownershipKey = [string](Get-FactoryNestedValue -Target $Mutex -Name "FactoryOwnershipKey" -Default "")
+        if ($ownershipKey -and $global:FactoryStateMutexOwnership.ContainsKey($ownershipKey)) {
+            $global:FactoryStateMutexOwnership[$ownershipKey]--
+            if ($global:FactoryStateMutexOwnership[$ownershipKey] -le 0) { $global:FactoryStateMutexOwnership.Remove($ownershipKey) }
+        }
+        $Mutex.Dispose()
+    }
+    $slowThresholdMilliseconds = 1000
+    $configuredThreshold = 0
+    if ([int]::TryParse([string]$env:CLAUDE_FACTORY_LOCK_SLOW_MILLISECONDS, [ref]$configuredThreshold)) {
+        $slowThresholdMilliseconds = $configuredThreshold
+    }
+    $slowThresholdMilliseconds = [Math]::Max(1, $slowThresholdMilliseconds)
+    if ($holdMilliseconds -ge $slowThresholdMilliseconds -or $waitMilliseconds -ge $slowThresholdMilliseconds) {
+        Write-FactoryMutexDiagnosticEvent -Paths $paths -Event ([ordered]@{
+            event = "released"; timestamp = Get-FactoryUtcTimestamp; pid = $PID; caller = $caller
+            waitedMilliseconds = $waitMilliseconds; heldMilliseconds = $holdMilliseconds
+        })
+    }
+}
+
+function Get-FactoryTask {
+    param(
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][string]$TaskId
+    )
+
+    $matches = @($State.tasks | Where-Object { [string]$_.id -eq $TaskId })
+    if ($matches.Count -ne 1) {
+        throw "Expected exactly one factory task with ID '$TaskId'; found $($matches.Count)."
+    }
+    return $matches[0]
+}
+
+function Get-FactoryUtcTimestamp {
+    return [DateTime]::UtcNow.ToString("o", [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function ConvertTo-FactoryUtcDateTime {
+    param(
+        [AllowNull()]$Value,
+        [switch]$AllowNull
+    )
+
+    if ($null -eq $Value -or ($Value -is [string] -and [string]::IsNullOrWhiteSpace([string]$Value))) {
+        if ($AllowNull) { return $null }
+        throw "timestamp is null or empty"
+    }
+    if ($Value -is [DateTime]) {
+        return ([DateTime]$Value).ToUniversalTime()
+    }
+    if ($Value -is [DateTimeOffset]) {
+        return ([DateTimeOffset]$Value).UtcDateTime
+    }
+    if ($Value -is [string]) {
+        return [DateTime]::Parse(
+            [string]$Value,
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::RoundtripKind
+        ).ToUniversalTime()
+    }
+    throw "timestamp has unsupported type '$($Value.GetType().FullName)'"
+}
+
+function ConvertFrom-FactoryRoundtripTimestamp {
+    param($Value)
+
+    try {
+        $parsed = ConvertTo-FactoryUtcDateTime -Value $Value
+        return [pscustomobject]@{ success = $true; value = $parsed; error = "" }
+    } catch {
+        return [pscustomobject]@{
+            success = $false
+            value = $null
+            error = $_.Exception.Message
+        }
+    }
+}
+
+function ConvertTo-FactoryRoundtripTimestamp {
+    param($Value)
+
+    return (ConvertTo-FactoryUtcDateTime -Value $Value).ToString("o", [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-FactoryFileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [IO.File]::ReadAllBytes([IO.Path]::GetFullPath($Path))
+        return ([BitConverter]::ToString($algorithm.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $algorithm.Dispose()
+    }
+}
+
+function Get-FactoryTextSha256 {
+    param([AllowEmptyString()][string]$Value)
+
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Value)
+        return ([BitConverter]::ToString($algorithm.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $algorithm.Dispose()
+    }
+}
+
+function Get-FactoryComposerPackageFingerprint {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$Installed
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    # Composer metadata can contain distinct aliases such as PDF and Pdf.
+    # A PSObject cannot preserve both, even when we need only package versions.
+    $document = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -AsHashtable -NoEnumerate -DateKind String
+    if ($Installed -and $document -is [array]) {
+        # Composer 1 stored the installed package array at the top level.
+        $packages = $document
+    } else {
+        if ($document -isnot [Collections.IDictionary] -or $document['packages'] -isnot [array]) { return '' }
+        $packages = $document['packages']
+        if (-not $Installed -and $document.Contains('packages-dev')) {
+            if ($document['packages-dev'] -isnot [array]) { return '' }
+            $packages += $document['packages-dev']
+        }
+    }
+    $entries = @(
+        foreach ($package in $packages) {
+            if ($package -isnot [Collections.IDictionary]) { return '' }
+            $name = [string]$package['name']
+            $version = [string]$package['version']
+            if (-not $name -or -not $version) { return '' }
+            $sourceReference = [string]($package['source']?['reference'])
+            $distReference = [string]($package['dist']?['reference'])
+            "$name|$version|$sourceReference|$distReference"
+        }
+    )
+    if (-not $entries.Count) { return '' }
+    return Get-FactoryTextSha256 -Value (($entries | Sort-Object -CaseSensitive) -join "`n")
+}
+
+function Test-FactoryTaskHasLiveSession {
+    param($Task)
+
+    if ($null -eq $Task) { return $false }
+    $session = Get-FactoryNestedValue -Target $Task -Name "backgroundSession"
+    if ($null -eq $session) { return $false }
+    return [string](Get-FactoryNestedValue -Target $session -Name "state" -Default "") -in @("working", "blocked")
+}
+
+function Sync-FactoryWorktreeDependencies {
+    param(
+        [Parameter(Mandatory = $true)][string]$Worktree,
+        $Task = $null,
+        [switch]$AllowTaskOwnedSession,
+        [scriptblock]$Invoker = $null,
+        [string]$LogDirectory = ''
+    )
+
+    $resolvedWorktree = [IO.Path]::GetFullPath($Worktree)
+    if (-not (Test-Path -LiteralPath $resolvedWorktree -PathType Container)) {
+        throw "Cannot install dependencies because worktree does not exist: $resolvedWorktree"
+    }
+    $operations = New-Object Collections.Generic.List[object]
+
+    $composerManifest = Join-Path $resolvedWorktree "composer.json"
+    $composerLock = Join-Path $resolvedWorktree "composer.lock"
+    if (
+        (Test-Path -LiteralPath $composerManifest -PathType Leaf) -and
+        (Test-Path -LiteralPath $composerLock -PathType Leaf)
+    ) {
+        $installedJson = Join-Path $resolvedWorktree "vendor\composer\installed.json"
+        $stampPath = Join-Path $resolvedWorktree "vendor\composer\.factory-composer-lock.sha256"
+        $lockHash = Get-FactoryFileSha256 -Path $composerLock
+        $stamp = if (Test-Path -LiteralPath $stampPath -PathType Leaf) {
+            ([IO.File]::ReadAllText($stampPath, (New-Object Text.UTF8Encoding($false)))).Trim()
+        } else { "" }
+        $current = $stamp -eq $lockHash -and (Test-Path -LiteralPath $installedJson -PathType Leaf)
+        if (-not $current -and (Test-Path -LiteralPath $installedJson -PathType Leaf)) {
+            try {
+                $lockedPackages = Get-FactoryComposerPackageFingerprint -Path $composerLock
+                $installedPackages = Get-FactoryComposerPackageFingerprint -Path $installedJson -Installed
+                $current = $lockedPackages -and $lockedPackages -eq $installedPackages
+                if ($current) {
+                    [IO.File]::WriteAllText($stampPath, $lockHash + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+                }
+            } catch {
+                # Missing or malformed metadata must never skip installation.
+                $current = $false
+            }
+        }
+        if (-not $current) {
+            $operations.Add([pscustomobject]@{
+                manager = "composer"
+                command = "composer"
+                arguments = @("install", "--no-interaction", "--no-progress")
+                displayCommand = "composer install --no-interaction --no-progress"
+                stampPath = $stampPath
+                sourceHash = $lockHash
+                installedPath = $installedJson
+            })
+        }
+    }
+
+    $npmLock = Join-Path $resolvedWorktree "package-lock.json"
+    if (Test-Path -LiteralPath $npmLock -PathType Leaf) {
+        $nodeModules = Join-Path $resolvedWorktree "node_modules"
+        $stampPath = Join-Path $nodeModules ".factory-package-lock.sha256"
+        $lockHash = Get-FactoryFileSha256 -Path $npmLock
+        $stamp = if (Test-Path -LiteralPath $stampPath -PathType Leaf) {
+            ([IO.File]::ReadAllText($stampPath, (New-Object Text.UTF8Encoding($false)))).Trim()
+        } else { "" }
+        if ($stamp -ne $lockHash -or -not (Test-Path -LiteralPath $nodeModules -PathType Container)) {
+            $operations.Add([pscustomobject]@{
+                manager = "npm"
+                command = "npm"
+                arguments = @("ci")
+                displayCommand = "npm ci"
+                stampPath = $stampPath
+                sourceHash = $lockHash
+                installedPath = $nodeModules
+            })
+        }
+    }
+
+    if ($operations.Count -gt 0 -and (Test-FactoryTaskHasLiveSession -Task $Task) -and -not $AllowTaskOwnedSession) {
+        $taskId = [string](Get-FactoryNestedValue -Target $Task -Name "id" -Default "unknown")
+        throw "Refusing dependency installation in '$resolvedWorktree' because task '$taskId' has a live worker session. Install only as part of that task's sanctioned create or sync operation."
+    }
+
+    $results = New-Object Collections.Generic.List[object]
+    foreach ($operation in $operations) {
+        $run = if ($null -ne $Invoker) {
+            & $Invoker `
+                -Command ([string]$operation.command) `
+                -Arguments @($operation.arguments) `
+                -WorkingDirectory $resolvedWorktree
+        } else {
+            Invoke-FactoryNativeProcess `
+                -Command "cmd.exe" `
+                -Arguments @("/d", "/s", "/c", [string]$operation.displayCommand) `
+                -WorkingDirectory $resolvedWorktree
+        }
+        if ([int]$run.exitCode -ne 0) {
+            $output = [string]$run.output
+            $logRoot = if ($LogDirectory) { [IO.Path]::GetFullPath($LogDirectory) } else { Join-Path $resolvedWorktree '.factory-dependency-logs' }
+            $logPath = ''
+            $logFailure = ''
+            try {
+                New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
+                $logPath = Join-Path $logRoot ("dependency-$($operation.manager)-$([Guid]::NewGuid().ToString('N')).log")
+                [IO.File]::WriteAllText($logPath, $output, $script:FactoryUtf8NoBom)
+            } catch {
+                $logPath = ''
+                $logFailure = ' Full output could not be saved.'
+            }
+            $tail = Get-FactoryBoundedTextTail -Value $output -MaximumLength 6144 -OmissionMarker '[... earlier output omitted ...]'
+            $diagnostics = @($tail -split '[\r\n]+' | Where-Object {
+                $_ -match '(?i)Composer detected issues in your platform|Your Composer dependencies require|You are running|npm ERR!|(^|\s)(error|fatal)(:|\s)'
+            } | Select-Object -Last 4)
+            $detail = (@($diagnostics) + @($tail) -join [Environment]::NewLine).Trim()
+            if ($detail.Length -gt 8192) { $detail = $detail.Substring(0, 8192) }
+            $logReference = if ($logPath) { " Full output: $logPath." } else { $logFailure }
+            throw "Dependency command failed in '$resolvedWorktree' (exit code $([int]$run.exitCode)): $($operation.displayCommand).$logReference $detail"
+        }
+        if (-not (Test-Path -LiteralPath ([string]$operation.installedPath))) {
+            throw "Dependency command succeeded but did not create '$($operation.installedPath)': $($operation.displayCommand)"
+        }
+        $stampParent = Split-Path -Parent ([string]$operation.stampPath)
+        if ($stampParent) { New-Item -ItemType Directory -Path $stampParent -Force | Out-Null }
+        [IO.File]::WriteAllText(
+            [string]$operation.stampPath,
+            [string]$operation.sourceHash + [Environment]::NewLine,
+            (New-Object Text.UTF8Encoding($false))
+        )
+        $results.Add([pscustomobject]@{
+            manager = [string]$operation.manager
+            command = [string]$operation.displayCommand
+            installed = $true
+        })
+    }
+    return @($results | ForEach-Object { $_ })
+}
+
+function Resolve-FactoryAsanaTaskUrl {
+    param([Parameter(Mandatory = $true)][string]$Url)
+
+    $trimmed = $Url.Trim()
+    $uri = $null
+    if (-not [Uri]::TryCreate($trimmed, [UriKind]::Absolute, [ref]$uri)) {
+        throw "Invalid Asana task URL: $Url"
+    }
+    if ($uri.Scheme -notin @("http", "https") -or $uri.Host -ne "app.asana.com") {
+        throw "Asana task URL must use app.asana.com."
+    }
+    if ($uri.UserInfo) { throw "Asana task URL must not contain credentials." }
+
+    $path = $uri.AbsolutePath.TrimEnd('/')
+    $taskId = ""
+    if ($path -match '(?i)/task/(\d+)(?:/|$)') {
+        $taskId = [string]$matches[1]
+    } elseif ($path -match '^/0/\d+/(\d+)(?:/|$)') {
+        $taskId = [string]$matches[1]
+    }
+    if (-not $taskId) {
+        throw "Could not extract a numeric Asana task ID from '$Url'."
+    }
+
+    return [pscustomobject]@{
+        source = "asana"
+        taskId = $taskId
+        canonicalUrl = "https://app.asana.com/0/0/$taskId"
+        suppliedUrl = $trimmed
+    }
+}
+
+function Get-FactoryInferredReviewCommands {
+    param([string]$RepositoryRoot = "")
+
+    if (-not $RepositoryRoot -or -not (Test-Path -LiteralPath $RepositoryRoot -PathType Container)) {
+        return @()
+    }
+    $commands = New-Object Collections.Generic.List[string]
+    if (Test-Path -LiteralPath (Join-Path $RepositoryRoot "composer.json") -PathType Leaf) {
+        $commands.Add("composer install --no-interaction --no-progress")
+    }
+    if (Test-Path -LiteralPath (Join-Path $RepositoryRoot "package-lock.json") -PathType Leaf) {
+        $commands.Add("npm ci")
+    }
+    if (Test-Path -LiteralPath (Join-Path $RepositoryRoot "vendor\bin\pint") -PathType Leaf) {
+        $commands.Add("vendor/bin/pint --test")
+    }
+    if (Test-Path -LiteralPath (Join-Path $RepositoryRoot "artisan") -PathType Leaf) {
+        $processes = [Math]::Max(1, [Math]::Min(5, [int][Math]::Ceiling([Environment]::ProcessorCount / 2.0)))
+        $commands.Add("php artisan test --parallel --processes=$processes")
+    }
+    return @($commands.ToArray())
+}
+
+function Resolve-FactoryReviewCommands {
+    param($InputValue = @(), $ConfigValue = @(), $SavedValue = @(), [string]$RepositoryRoot = "")
+
+    $commands = @($InputValue | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() })
+    if ($commands.Count -eq 0) {
+        $commands = @($ConfigValue | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() })
+    }
+    if ($commands.Count -eq 0) {
+        $commands = @($SavedValue | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() })
+    }
+    if ($commands.Count -eq 0) {
+        $commands = @(Get-FactoryInferredReviewCommands -RepositoryRoot $RepositoryRoot)
+    }
+    foreach ($command in $commands) {
+        if ($command.Length -gt 4096 -or $command -match '[\r\n]') {
+            throw "Review test commands must be single-line strings no longer than 4096 characters."
+        }
+    }
+    return @($commands)
+}
+
+function Get-FactoryPublicationReadiness {
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)]$State,
+        [string]$RepositoryRoot = ""
+    )
+
+    $blockers = New-Object System.Collections.Generic.List[string]
+    if (-not [bool](Get-FactoryNestedValue -Target $Config -Name "autoPushDevelopment" -Default $false)) {
+        $blockers.Add("autoPushDevelopment=false")
+    }
+    $developmentBranch = ([string](Get-FactoryNestedValue -Target $Config -Name "developmentBranch" -Default "")).Trim()
+    $productionBranch = ([string](Get-FactoryNestedValue -Target $Config -Name "productionBranch" -Default "")).Trim()
+    $developmentOnly = -not [bool]$productionBranch
+    if (-not $developmentBranch) { $blockers.Add("developmentBranch is not configured") }
+    if (-not $developmentOnly -and -not [bool](Get-FactoryNestedValue -Target $Config -Name "autoPromoteToProduction" -Default $false)) {
+        $blockers.Add("autoPromoteToProduction=false")
+    }
+    if (-not $developmentOnly -and $developmentBranch.Equals($productionBranch, [StringComparison]::OrdinalIgnoreCase)) {
+        $blockers.Add("developmentBranch and productionBranch must be different; leave productionBranch empty for development-only publication")
+    }
+
+    $productionMode = [string](Get-FactoryNestedValue -Target $Config -Name "productionMode" -Default "merge-develop")
+    $allowsUnrelatedDevelopment = [bool](Get-FactoryNestedValue -Target $Config -Name "allowUnrelatedDevelopCommitsToProduction" -Default $false)
+    if (-not $developmentOnly) {
+        if ($productionMode -notin @("merge-develop", "task-only")) {
+            $blockers.Add("productionMode '$productionMode' is unsupported")
+        } elseif (($productionMode -eq "merge-develop") -ne $allowsUnrelatedDevelopment) {
+            $blockers.Add("productionMode '$productionMode' conflicts with allowUnrelatedDevelopCommitsToProduction=$allowsUnrelatedDevelopment")
+        }
+    }
+
+    $savedCommands = Get-FactoryNestedValue -Target $State -Name "resolvedCommands"
+    $integrationCommands = @()
+    $releaseCommands = @()
+    try {
+        $integrationCommands = @(Resolve-FactoryReviewCommands `
+            -ConfigValue (Get-FactoryNestedValue -Target $Config -Name "integrationTestCommands" -Default @()) `
+            -SavedValue (Get-FactoryNestedValue -Target $savedCommands -Name "integration" -Default @()) `
+            -RepositoryRoot $RepositoryRoot)
+        if ($integrationCommands.Count -eq 0) {
+            $blockers.Add("no trusted integration test commands are configured or saved")
+        }
+        if (-not $developmentOnly) {
+            $releaseCommands = @(Resolve-FactoryReviewCommands `
+                -ConfigValue (Get-FactoryNestedValue -Target $Config -Name "releaseTestCommands" -Default @()) `
+                -SavedValue (Get-FactoryNestedValue -Target $savedCommands -Name "release" -Default @()) `
+                -RepositoryRoot $RepositoryRoot)
+            if ($releaseCommands.Count -eq 0 -and $integrationCommands.Count -gt 0) {
+                $releaseCommands = @($integrationCommands)
+            }
+        }
+    } catch {
+        $blockers.Add($_.Exception.Message)
+    }
+
+    return [pscustomobject]@{
+        ready = ($blockers.Count -eq 0)
+        blockers = @($blockers | ForEach-Object { $_ })
+        developmentOnly = $developmentOnly
+        integrationTestCommands = @($integrationCommands)
+        releaseTestCommands = @($releaseCommands)
+    }
+}
+
+function Test-FactoryTaskRequiresFreshReview {
+    param([Parameter(Mandatory = $true)]$Task)
+
+    foreach ($stageName in @("integration", "production")) {
+        $stage = Get-FactoryNestedValue -Target $Task -Name $stageName
+        if ([string](Get-FactoryNestedValue -Target $stage -Name "status" -Default "") -eq "failed") {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-FactoryTaskCommitSeries {
+    param(
+        [Parameter(Mandatory = $true)][string]$Worktree,
+        [Parameter(Mandatory = $true)][string]$Commit,
+        [Parameter(Mandatory = $true)][string]$BaseRef
+    )
+
+    $baseRead = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $Worktree, 'merge-base', $BaseRef, $Commit) -TimeoutSeconds 20
+    if ($baseRead.exitCode -ne 0) { throw "Cannot find the task base shared by '$BaseRef' and '$Commit'." }
+    $baseCommit = ([string]$baseRead.stdout).Trim()
+    if ($baseCommit -cnotmatch '^[a-f0-9]{40}$' -or $baseCommit -ceq $Commit) {
+        throw "Task branch contains no commits above '$BaseRef'."
+    }
+    $history = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $Worktree, 'rev-list', '--reverse', '--parents', "$baseCommit..$Commit") -TimeoutSeconds 20
+    if ($history.exitCode -ne 0) { throw "Cannot read task commits above '$baseCommit'." }
+    $commits = New-Object 'Collections.Generic.List[string]'
+    $expectedParent = $baseCommit
+    foreach ($line in @(([string]$history.stdout) -split "`r?`n" | Where-Object { $_ })) {
+        $parts = @($line.Trim() -split '\s+')
+        if ($parts.Count -ne 2 -or $parts[1] -cne $expectedParent) {
+            throw "Task history from '$baseCommit' to '$Commit' is not a linear series of single-parent commits."
+        }
+        $commits.Add([string]$parts[0])
+        $expectedParent = [string]$parts[0]
+    }
+    if ($commits.Count -eq 0 -or $expectedParent -cne $Commit) {
+        throw "Task history does not end at '$Commit'."
+    }
+    return [pscustomobject]@{
+        baseCommit = $baseCommit
+        commits = $commits.ToArray()
+        head = $Commit
+    }
+}
+
+function Test-FactoryReworkRetainsHistory {
+    param(
+        [Parameter(Mandatory = $true)]$Task,
+        [Parameter(Mandatory = $true)]$Series
+    )
+
+    $worktree = [string]$Task.worktree
+    $retainedCommit = [string]$Task.commit
+    $previousResult = Get-FactoryNestedValue $Task 'workerResult'
+    $retainedBase = [string](Get-FactoryNestedValue $previousResult 'baseCommit')
+    if ([string](Get-FactoryNestedValue $previousResult 'commit') -cne $retainedCommit -or -not $retainedBase) {
+        $retainedBase = [string]$Series.baseCommit
+    }
+    try {
+        $retained = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $retainedCommit -BaseRef $retainedBase
+    } catch {
+        return $false
+    }
+    if ($Series.commits.Count -le $retained.commits.Count) { return $false }
+    if ($Series.baseCommit -ceq $retained.baseCommit) {
+        return $Series.commits[$retained.commits.Count - 1] -ceq $retainedCommit
+    }
+
+    $oldParent = [string]$retained.baseCommit
+    $newParent = [string]$Series.baseCommit
+    $baseAncestry = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, 'merge-base', '--is-ancestor', $oldParent, $newParent) -TimeoutSeconds 10
+    if ($baseAncestry.exitCode -ne 0) { return $false }
+    # Replay each retained change onto its new parent and compare exact trees.
+    # The prefix check preserves commit order and requires a separate appended commit.
+    for ($i = 0; $i -lt $retained.commits.Count; $i++) {
+        $oldCommit = $retained.commits[$i]
+        $newCommit = $Series.commits[$i]
+        $replay = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, 'merge-tree', '--write-tree', '--merge-base', $oldParent, $newParent, $oldCommit) -TimeoutSeconds 20
+        if ($replay.exitCode -ne 0) { return $false }
+        $replayedTree = ([string]$replay.stdout).Split("`n", 2)[0].Trim()
+        $tree = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, 'rev-parse', "$newCommit^{tree}") -TimeoutSeconds 10
+        if ($tree.exitCode -ne 0 -or ([string]$tree.stdout).Trim() -cne $replayedTree) { return $false }
+        $oldParent = $oldCommit
+        $newParent = $newCommit
+    }
+    return $true
+}
+
+function Get-FactoryChangedFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$Worktree,
+        [Parameter(Mandatory = $true)][string]$Commit,
+        [string]$BaseCommit = ''
+    )
+
+    if (-not $BaseCommit) {
+        $baseRead = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $Worktree, 'rev-parse', "$Commit^") -TimeoutSeconds 10
+        if ($baseRead.exitCode -ne 0) { throw "Cannot resolve parent of '$Commit'." }
+        $BaseCommit = ([string]$baseRead.stdout).Trim()
+    }
+    return @(
+        & git -C $Worktree diff --no-renames --name-only $BaseCommit $Commit -- 2>$null |
+            Where-Object { $_ } |
+            Sort-Object -Unique
+    )
+}
+
+function Test-FactoryReworkBaseConflict {
+    param([string]$Worktree, [string]$RetainedCommit, [string]$BaseCommit)
+
+    if ($RetainedCommit -cnotmatch '^[a-f0-9]{40}$') { return $false }
+    try {
+        $retained = Get-FactoryTaskCommitSeries -Worktree $Worktree -Commit $RetainedCommit -BaseRef $BaseCommit
+    } catch {
+        return $false
+    }
+    if ($retained.baseCommit -ceq $BaseCommit) { return $false }
+    $replay = Invoke-FactoryNativeProcess -Command git -Arguments @(
+        '-C', $Worktree, 'merge-tree', '--write-tree', '--merge-base', ([string]$retained.baseCommit), $BaseCommit, $RetainedCommit
+    ) -TimeoutSeconds 20
+    return $replay.exitCode -eq 1 -and [string]$replay.stdout -match '(?m)^CONFLICT '
+}
+
+function Get-FactoryUnexplainedConflictRecoveryFiles {
+    param(
+        [string]$Worktree,
+        [string]$PreviousBaseCommit,
+        [string]$BaseCommit,
+        [string[]]$Commits,
+        [string[]]$PreviousCommits,
+        [string[]]$PreviousFiles,
+        [string[]]$DerivedFiles
+    )
+
+    $previousHead = [string]$PreviousCommits[-1]
+    $replacementHead = [string]$Commits[-1]
+    $missing = @($PreviousFiles | Where-Object {
+        $path = [string]$_
+        if ($DerivedFiles -ccontains $path) { return $false }
+        # A new development base may already contain the old task's exact
+        # result. Compare tree entries so content, mode, and deletion count.
+        $comparison = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $Worktree, 'diff', '--quiet', '--no-renames', '--no-ext-diff',
+            '--ignore-submodules=none', $previousHead, $replacementHead,
+            '--', ":(literal)$path"
+        ) -TimeoutSeconds 20
+        if ($comparison.exitCode -notin @(0, 1)) {
+            throw "Cannot compare conflict recovery path '$path'."
+        }
+        return $comparison.exitCode -eq 1
+    })
+    if ($missing.Count -eq 0) { return @() }
+
+    $changedByCommit = @{}
+    $messages = @{}
+    $operations = New-Object 'Collections.Generic.List[object]'
+    $reverts = New-Object 'Collections.Generic.List[object]'
+    if ($PreviousBaseCommit -cne $BaseCommit) {
+        # Follow development renames before applying the replacement series' operations.
+        # A deletion on development alone does not show that the task edit was preserved.
+        $baseDiff = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $Worktree, 'diff', '--name-status', '-M', '--diff-filter=R', $PreviousBaseCommit, $BaseCommit, '--'
+        ) -TimeoutSeconds 20
+        if ($baseDiff.exitCode -ne 0) { throw "Cannot inspect renames between task bases '$PreviousBaseCommit' and '$BaseCommit'." }
+        foreach ($line in ([string]$baseDiff.stdout -split "`r?`n")) {
+            $parts = @($line -split "`t")
+            if ($parts.Count -eq 3 -and $parts[0] -match '^R\d{3}$') {
+                $operations.Add([pscustomobject]@{ kind = 'rename'; old = $parts[1]; new = $parts[2] })
+            }
+        }
+    }
+    foreach ($commit in $Commits) {
+        $diff = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $Worktree, 'show', '--format=', '--name-status', '-M', $commit, '--'
+        ) -TimeoutSeconds 20
+        if ($diff.exitCode -ne 0) { throw "Cannot inspect task commit '$commit'." }
+        $paths = New-Object 'Collections.Generic.List[string]'
+        foreach ($line in @(([string]$diff.stdout) -split "`r?`n" | Where-Object { $_ })) {
+            $parts = @($line -split "`t")
+            if ($parts.Count -eq 3 -and $parts[0] -match '^R\d{3}$') {
+                $paths.Add($parts[1])
+                $paths.Add($parts[2])
+                $operations.Add([pscustomobject]@{ kind = 'rename'; old = $parts[1]; new = $parts[2] })
+            } elseif ($parts.Count -eq 2) {
+                $paths.Add($parts[1])
+                if ($parts[0] -ceq 'D') {
+                    $operations.Add([pscustomobject]@{ kind = 'delete'; path = $parts[1] })
+                }
+            }
+        }
+        $changedByCommit[$commit] = $paths.ToArray()
+
+        $message = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $Worktree, 'show', '-s', '--format=%B', $commit
+        ) -TimeoutSeconds 10
+        if ($message.exitCode -ne 0) { throw "Cannot inspect task commit '$commit'." }
+        $messages[$commit] = [string]$message.stdout
+        $reference = [regex]::Match([string]$message.stdout, '(?m)^This reverts commit ([a-fA-F0-9]{7,40})(?![a-fA-F0-9])')
+        if ($reference.Success) {
+            $reverts.Add([pscustomobject]@{ commit = $commit; reference = $reference.Groups[1].Value })
+        }
+    }
+
+    $previousChanged = @{}
+    $previousSubjects = @{}
+    foreach ($commit in $PreviousCommits) {
+        $diff = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $Worktree, 'show', '--format=', '--name-status', '-M', $commit, '--'
+        ) -TimeoutSeconds 20
+        $subject = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $Worktree, 'show', '-s', '--format=%s', $commit
+        ) -TimeoutSeconds 10
+        if ($diff.exitCode -ne 0 -or $subject.exitCode -ne 0) { throw "Cannot inspect retained task commit '$commit'." }
+        $paths = New-Object 'Collections.Generic.List[string]'
+        foreach ($line in @(([string]$diff.stdout) -split "`r?`n" | Where-Object { $_ })) {
+            $parts = @($line -split "`t")
+            if ($parts.Count -eq 3 -and $parts[0] -match '^R\d{3}$') {
+                $paths.Add($parts[1]); $paths.Add($parts[2])
+            } elseif ($parts.Count -eq 2) { $paths.Add($parts[1]) }
+        }
+        $previousChanged[$commit] = $paths.ToArray()
+        $previousSubjects[$commit] = ([string]$subject.stdout).Trim()
+    }
+
+    $revertedPaths = New-Object 'Collections.Generic.List[string]'
+    foreach ($revert in $reverts) {
+        $resolved = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $Worktree, 'rev-parse', '--verify', "$($revert.reference)^{commit}"
+        ) -TimeoutSeconds 10
+        if ($resolved.exitCode -ne 0) { continue }
+        $target = ([string]$resolved.stdout).Trim()
+        $targetIndex = [Array]::IndexOf($Commits, $target)
+        if ($targetIndex -lt 0 -or $targetIndex -ge [Array]::IndexOf($Commits, [string]$revert.commit)) { continue }
+        $targetMessage = [string]$messages[$target]
+        $provenance = [regex]::Match($targetMessage, '(?im)^\(cherry picked from commit ([a-fA-F0-9]{40})\)\s*$')
+        $original = ''
+        if ($provenance.Success) {
+            $candidate = $provenance.Groups[1].Value.ToLowerInvariant()
+            if ($PreviousCommits -ccontains $candidate) { $original = $candidate }
+        } else {
+            $targetSubject = @($targetMessage -split "`r?`n")[0]
+            $sameSubject = @($PreviousCommits | Where-Object { [string]$previousSubjects[$_] -ceq $targetSubject })
+            if ($sameSubject.Count -eq 1) { $original = [string]$sameSubject[0] }
+        }
+        foreach ($path in $missing) {
+            if ($changedByCommit[$target] -ccontains $path -and
+                $changedByCommit[[string]$revert.commit] -ccontains $path) {
+                $revertedPaths.Add($path)
+            } elseif ($original -and $previousChanged[$original] -ccontains $path) {
+                # The replay kept develop's side, so neither replay nor revert
+                # mentions this old-series path. Its derived net diff is zero.
+                $revertedPaths.Add($path)
+            }
+        }
+    }
+
+    return @($missing | Where-Object {
+        $path = $_
+        if ($revertedPaths -ccontains $path) { return $false }
+        $destination = $path
+        $deleted = $false
+        foreach ($operation in $operations) {
+            if ($operation.kind -eq 'rename' -and [string]$operation.old -ceq $destination) {
+                $destination = [string]$operation.new
+            } elseif ($operation.kind -eq 'delete' -and [string]$operation.path -ceq $destination) {
+                $deleted = $true
+            }
+        }
+        -not $deleted -and ($destination -ceq $path -or $DerivedFiles -cnotcontains $destination)
+    })
+}
+
+function Assert-FactoryReworkConflictFiles {
+    param($Task, $Series, [string[]]$DerivedFiles, $UnrecordedConflict)
+
+    $worktree = [string]$Task.worktree
+    $retainedCommit = [string]$Task.commit
+    $baseCommit = [string]$Series.baseCommit
+    $reworkRequestedAt = [string](Get-FactoryNestedValue $Task 'reworkRequestedAt')
+    $previousResult = Get-FactoryNestedValue -Target $Task -Name 'workerResult'
+    $previousFiles = @((Get-FactoryNestedValue -Target $previousResult -Name 'changedFiles' -Default @()) | ForEach-Object { [string]$_ })
+    $previousSeriesHead = $retainedCommit
+    $previousSeries = $null
+    if ($null -ne $UnrecordedConflict) {
+        $previousSeriesHead = [string]$UnrecordedConflict.unrecordedHead
+        $previousSeries = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $previousSeriesHead -BaseRef ([string]$UnrecordedConflict.baseCommit)
+        $previousFiles = @(Get-FactoryChangedFiles -Worktree $worktree -Commit $previousSeriesHead -BaseCommit ([string]$previousSeries.baseCommit))
+    } elseif ([string](Get-FactoryNestedValue -Target $previousResult -Name 'status') -cne 'completed' -or
+        [string](Get-FactoryNestedValue -Target $previousResult -Name 'commit') -cne $retainedCommit -or
+        $previousFiles.Count -eq 0) {
+        $oldSeries = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $retainedCommit -BaseRef $baseCommit
+        $previousFiles = @(Get-FactoryChangedFiles -Worktree $worktree -Commit $retainedCommit -BaseCommit ([string]$oldSeries.baseCommit))
+        # A blocked question can replace workerResult after the worker
+        # has committed more work. Find the last retained descendant of
+        # task.commit before rework, even if a later reset is the newest
+        # reflog entry. Only a linear descendant on the old base counts.
+        $reflog = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $worktree, 'log', '-g', '--format=%H',
+            "--before=$reworkRequestedAt", "refs/heads/$([string]$Task.branch)"
+        ) -TimeoutSeconds 20
+        if ($reflog.exitCode -ne 0) { throw 'Cannot inspect retained task branch history.' }
+        foreach ($candidate in @(([string]$reflog.stdout) -split "`r?`n" | Where-Object { $_ })) {
+            if ($candidate -cnotmatch '^[a-fA-F0-9]{40}$' -or $candidate -ceq $retainedCommit) { continue }
+            $oldAncestry = Invoke-FactoryNativeProcess -Command git -Arguments @(
+                '-C', $worktree, 'merge-base', '--is-ancestor', $retainedCommit, $candidate
+            ) -TimeoutSeconds 10
+            if ($oldAncestry.exitCode -ne 0) { continue }
+            $retainedSeries = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $candidate -BaseRef ([string]$oldSeries.baseCommit)
+            if ([string]$retainedSeries.baseCommit -cne [string]$oldSeries.baseCommit) { continue }
+            $retainedFiles = @(Get-FactoryChangedFiles -Worktree $worktree -Commit $candidate -BaseCommit ([string]$oldSeries.baseCommit))
+            $previousFiles = @($previousFiles + $retainedFiles)
+            $previousSeriesHead = $candidate
+            break
+        }
+    }
+    if ($previousFiles.Count -eq 0) {
+        throw 'Conflict recovery dropped a task-changed file.'
+    }
+    if ($null -eq $previousSeries) {
+        $previousSeries = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $previousSeriesHead -BaseRef $baseCommit
+    }
+    $unexplainedFiles = @(Get-FactoryUnexplainedConflictRecoveryFiles `
+        -Worktree $worktree `
+        -PreviousBaseCommit ([string]$previousSeries.baseCommit) `
+        -BaseCommit $baseCommit `
+        -Commits @($Series.commits) `
+        -PreviousCommits @($previousSeries.commits) `
+        -PreviousFiles $previousFiles `
+        -DerivedFiles $derivedFiles)
+    if ($unexplainedFiles.Count -gt 0) {
+        throw 'Conflict recovery dropped a task-changed file.'
+    }
+}
+
+function Get-FactoryCommitSizePolicy {
+    param($Config)
+
+    $settings = Get-FactoryNestedValue $Config 'commitSize'
+    return [pscustomobject]@{
+        target = [int](Get-FactoryNestedValue $settings 'target' 250)
+        limit = [int](Get-FactoryNestedValue $settings 'limit' 300)
+        enforce = (Get-FactoryNestedValue $settings 'enforce' $true) -ne $false
+        excludeGlobs = @('*.lock', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock') +
+            @(Get-FactoryNestedValue $settings 'excludeGlobs' @() | Where-Object { $_ })
+    }
+}
+
+function Get-FactoryTaskCommitSizes {
+    param(
+        [Parameter(Mandatory = $true)][string]$Worktree,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$Commits,
+        $Policy = (Get-FactoryCommitSizePolicy)
+    )
+
+    $exclusions = @($Policy.excludeGlobs | ForEach-Object {
+        $glob = ([string]$_).Replace('\', '/')
+        [pscustomobject]@{ fullPath = $glob.Contains('/'); pattern = [WildcardPattern]::new($glob) }
+    })
+    return @($Commits | ForEach-Object {
+        $commit = [string]$_
+        $diff = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $Worktree, 'diff-tree', '--root', '--no-commit-id', '--numstat', '-z', '-r',
+            '--no-renames', '--no-ext-diff', '--no-textconv', $commit, '--'
+        ) -TimeoutSeconds 20
+        if ($diff.exitCode -ne 0) { throw "Cannot measure task commit '$commit'." }
+        $added = 0
+        $deleted = 0
+        $binaryFiles = 0
+        $measured = 0
+        foreach ($entry in ([string]$diff.stdout).Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)) {
+            $insertions, $deletions, $path = $entry -split "`t", 3
+            if ($insertions -eq '-') {
+                $binaryFiles++
+                continue
+            }
+            $added += [int]$insertions
+            $deleted += [int]$deletions
+            $name = $path.Substring($path.LastIndexOf('/') + 1)
+            $excluded = $false
+            foreach ($exclusion in $exclusions) {
+                $candidate = if ($exclusion.fullPath) { $path } else { $name }
+                if ($exclusion.pattern.IsMatch($candidate)) { $excluded = $true; break }
+            }
+            if (-not $excluded) { $measured += [int]$insertions + [int]$deletions }
+        }
+        [pscustomobject]@{
+            commit = $commit
+            added = $added
+            deleted = $deleted
+            changed = $added + $deleted
+            measured = $measured
+            binaryFiles = $binaryFiles
+            aboveTarget = $measured -gt $Policy.target
+            aboveLimit = $measured -gt $Policy.limit
+        }
+    })
+}
+
+function Get-FactoryRetainedCommitSizes {
+    param($Task)
+
+    if ($null -ne $Task.PSObject.Properties['retainedCommitSizes']) { return $Task.retainedCommitSizes }
+    return Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'workerResult') 'commitSizes' @()
+}
+
+function Get-FactoryCommitOversizeReasons {
+    param($Report)
+
+    $reasons = @{}
+    foreach ($note in @(Get-FactoryNestedValue $Report 'commitNotes' @())) {
+        $commit = Get-FactoryNestedValue $note 'commit'
+        $reason = Get-FactoryNestedValue $note 'oversizeReason'
+        if ($commit -isnot [string] -or $commit -notmatch '^[a-f0-9]{40}$' -or $reason -isnot [string]) { continue }
+        $reason = $reason.Trim()
+        if ($reason.Length -ge 20 -and $reason.Length -le 500) { $reasons[$commit] = $reason }
+    }
+    return $reasons
+}
+
+function Get-FactoryCommitSizeResult {
+    param($Task, $Series, $Policy, $Report, [hashtable]$RetainedReplays = @{})
+
+    $worktree = [string]$Task.worktree
+    $retained = [string]$Task.commit
+    $verification = Get-FactoryNestedValue $Task 'verificationSync'
+    $preparedRetained = [string](Get-FactoryNestedValue $verification 'retainedCommit')
+    $hasPreparation = [string](Get-FactoryNestedValue $verification 'baseCommit') -ceq $Series.baseCommit -and
+        ($Series.commits -ccontains $preparedRetained -or $Series.baseCommit -ceq $preparedRetained) -and
+        [string](Get-FactoryNestedValue $verification 'previousRetainedCommit') -ceq $retained
+
+    $known = @{}
+    $previousSizes = @(Get-FactoryRetainedCommitSizes $Task)
+    foreach ($size in $previousSizes) { $known[[string]$size.commit] = $size }
+    if ($hasPreparation) {
+        foreach ($size in @(Get-FactoryNestedValue $verification 'commitSizes' @())) { $known[[string]$size.commit] = $size }
+        $retained = $preparedRetained
+    }
+    $retainedCount = [Array]::IndexOf($Series.commits, $retained) + 1
+    if ($retained -and -not $retainedCount -and $retained -cne $Series.baseCommit -and
+        (Test-FactoryReworkRetainsHistory -Task $Task -Series $Series)) {
+        $oldSeries = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $retained -BaseRef $Series.baseCommit
+        $retainedCount = $oldSeries.commits.Count
+        for ($i = 0; $i -lt $retainedCount; $i++) {
+            $oldSize = $known[[string]$oldSeries.commits[$i]]
+            if ($null -eq $oldSize) { continue }
+            $newCommit = [string]$Series.commits[$i]
+            $known[$newCommit] = $oldSize.PSObject.Copy()
+            $known[$newCommit].commit = $newCommit
+        }
+    }
+
+    foreach ($newCommit in $RetainedReplays.Keys) {
+        $oldSize = $known[$RetainedReplays[$newCommit]]
+        if ($null -ne $oldSize) {
+            $known[$newCommit] = $oldSize.PSObject.Copy()
+            $known[$newCommit].commit = $newCommit
+        }
+    }
+    while ($retainedCount -lt $Series.commits.Count -and $RetainedReplays.ContainsKey($Series.commits[$retainedCount])) {
+        $retainedCount++
+    }
+    $reasons = Get-FactoryCommitOversizeReasons $Report
+    $newCommits = @($Series.commits | Select-Object -Skip $retainedCount | Where-Object { -not $RetainedReplays.ContainsKey($_) })
+    $missing = @($newCommits | Where-Object { -not $known.ContainsKey($_) })
+    foreach ($size in @(Get-FactoryTaskCommitSizes -Worktree $worktree -Commits $missing -Policy $Policy)) { $known[$size.commit] = $size }
+    $violations = @($newCommits | ForEach-Object {
+        $size = $known[$_] = $known[$_].PSObject.Copy()
+        $size.aboveTarget = $size.measured -gt $Policy.target
+        $size.aboveLimit = $size.measured -gt $Policy.limit
+        Set-FactoryProperty $size 'oversizeReason' $reasons[$_]
+        if ($Policy.enforce -and $size.aboveLimit -and -not $size.oversizeReason) { $size }
+    })
+    $resetTo = if ($retainedCount) { $Series.commits[$retainedCount - 1] } else { $Series.baseCommit }
+    return [pscustomobject]@{
+        sizes = @($Series.commits | ForEach-Object { if ($known.ContainsKey($_)) { $known[$_] } })
+        violations = $violations
+        resetTo = $resetTo
+    }
+}
+
+function Format-FactoryCommitSizeCorrection {
+    param($SizeResult, $Policy)
+
+    $commits = @($SizeResult.violations | ForEach-Object { "$($_.commit) ($($_.measured) measured lines)" }) -join ', '
+    return "Factory commit size limit is $($Policy.limit) measured lines per commit. Oversized commits: $commits. " +
+        "Split them into coherent, buildable commits of at most $($Policy.limit) measured lines, with tests in the same commit as their code. " +
+        "From the worker worktree, run 'git reset $($SizeResult.resetTo)' to leave your unaccepted changes unstaged. " +
+        "Alternatively, run 'git reset --soft $($SizeResult.resetTo)' to keep them staged, then use 'git restore --staged .' before staging each slice. " +
+        "Recommit one slice at a time, rerun verification, and emit a fresh FACTORY_RESULT. " +
+        "If a commit cannot be split, include its full SHA and a 20-500 character oversizeReason in commitNotes in the new FACTORY_RESULT."
+}
+
+function Get-FactoryReworkSyncConflict {
+    param($Task, $Config, [DateTime]$AsOf = [DateTime]::UtcNow)
+
+    $conflict = Get-FactoryNestedValue $Task 'syncConflict'
+    $failedAt = ConvertFrom-FactoryRoundtripTimestamp (Get-FactoryNestedValue $conflict 'failedAt')
+    $remote = [string](Get-FactoryNestedValue $Config 'remote' 'origin')
+    $development = [string](Get-FactoryNestedValue $Config 'developmentBranch' 'develop')
+    $recordedCommit = [string]$Task.commit
+    $conflictHead = if ($recordedCommit) { $recordedCommit } else { [string](Get-FactoryNestedValue $conflict 'unrecordedHead') }
+    if ([string](Get-FactoryNestedValue $Task 'reworkRequestedAt') -and
+        [string](Get-FactoryNestedValue $Task 'reworkCause') -ne 'pr-ci-failure' -and
+        $conflictHead -cmatch '^[a-f0-9]{40}$' -and
+        [string](Get-FactoryNestedValue $conflict 'retainedCommit' $recordedCommit) -ceq $recordedCommit -and
+        [string](Get-FactoryNestedValue $conflict 'baseRef') -ceq "$remote/$development" -and
+        [string](Get-FactoryNestedValue $conflict 'baseCommit') -cmatch '^[a-f0-9]{40}$' -and
+        @(Get-FactoryNestedValue $conflict 'conflicts' | Where-Object { $_ }).Count -gt 0 -and
+        $failedAt.success -and $failedAt.value -le $AsOf) {
+        return $conflict
+    }
+}
+
+function Get-FactoryWorkerSyncConflict {
+    param($Task, $Config)
+
+    if ([string]$Task.status -in @('starting', 'planning', 'running')) {
+        Get-FactoryReworkSyncConflict $Task $Config
+    }
+}
+
+function Assert-FactoryWorkerReset {
+    param($Task, $Config, [string[]]$Arguments, [string]$Git = 'git')
+
+    if ($Arguments.Count -eq 0 -or $Arguments[0] -ceq '--') { return }
+    $worktree = [string]$Task.worktree
+    if ($Arguments[0] -ceq '--hard') {
+        $conflict = Get-FactoryWorkerSyncConflict $Task $Config
+        if ($Arguments.Count -ne 2 -or $null -eq $conflict -or $Arguments[1] -cne [string]$conflict.baseCommit) {
+            throw 'A hard reset during rework requires the exact SHA from a recorded sync conflict.'
+        }
+        $tip = Invoke-FactoryNativeProcess $Git @('-C', $worktree, 'rev-parse', '--verify', "refs/remotes/$($conflict.baseRef)^{commit}") -TimeoutSeconds 10
+        if ($tip.exitCode -ne 0 -or $tip.stdout -cne $Arguments[1]) {
+            throw 'The sync conflict base is no longer the current development tip. Run sync prepare again.'
+        }
+        $status = Invoke-FactoryNativeProcess $Git @('-C', $worktree, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none') -TimeoutSeconds 10
+        if ($status.exitCode -ne 0 -or $status.stdout) {
+            throw 'A conflict recovery reset requires a clean worker worktree.'
+        }
+        return
+    }
+
+    $target = if ($Arguments.Count -eq 1) { $Arguments[0] }
+        elseif ($Arguments.Count -eq 2 -and $Arguments[0] -cin @('--soft', '--mixed')) { $Arguments[1] }
+    if (-not $target -or $target.StartsWith('-')) {
+        throw 'Use git reset [--soft|--mixed] <commit> to split unaccepted work, or git restore --staged to unstage files.'
+    }
+    if ([string]$Task.status -notin @('starting', 'planning', 'running')) { throw 'A worker can reset only during implementation.' }
+
+    $head = Invoke-FactoryNativeProcess -Command $Git -Arguments @('-C', $worktree, 'rev-parse', 'HEAD') -TimeoutSeconds 10
+    $resolved = Invoke-FactoryNativeProcess -Command $Git -Arguments @('-C', $worktree, 'rev-parse', '--verify', '--end-of-options', "$target^{commit}") -TimeoutSeconds 10
+    if ($head.exitCode -ne 0 -or $resolved.exitCode -ne 0) { throw 'Cannot verify the worker reset target.' }
+
+    $boundary = [string]$Task.commit
+    if ($boundary) {
+        $original = $boundary
+        $verification = Get-FactoryNestedValue $Task 'verificationSync'
+        if ([string](Get-FactoryNestedValue $verification 'previousRetainedCommit') -ceq $original) {
+            $candidate = [string](Get-FactoryNestedValue $verification 'retainedCommit')
+            $ancestry = Invoke-FactoryNativeProcess -Command $Git -Arguments @('-C', $worktree, 'merge-base', '--is-ancestor', $candidate, $head.stdout) -TimeoutSeconds 10
+            if ($ancestry.exitCode -eq 0) { $boundary = $candidate }
+        }
+        $correction = Get-FactoryNestedValue $Task 'commitSizeCorrection'
+        $session = Get-FactoryNestedValue $Task 'backgroundSession'
+        # A verified conflict replacement can have a different reset boundary.
+        # Its previous accepted tip must already be absent from this HEAD.
+        if ($boundary -ceq $original -and [string](Get-FactoryNestedValue $correction 'head') -ceq $head.stdout -and
+            [string](Get-FactoryNestedValue $correction 'sessionId') -ceq [string](Get-FactoryNestedValue $session 'sessionId')) {
+            $oldTip = Invoke-FactoryNativeProcess -Command $Git -Arguments @('-C', $worktree, 'merge-base', '--is-ancestor', $original, $head.stdout) -TimeoutSeconds 10
+            if ($oldTip.exitCode -eq 1) { $boundary = [string]$correction.resetTo }
+        }
+    } else {
+        $remote = [string](Get-FactoryNestedValue $Config 'remote' 'origin')
+        $development = [string](Get-FactoryNestedValue $Config 'developmentBranch' 'develop')
+        $base = Invoke-FactoryNativeProcess -Command $Git -Arguments @('-C', $worktree, 'merge-base', "$remote/$development", $head.stdout) -TimeoutSeconds 10
+        if ($base.exitCode -ne 0) { throw 'Cannot verify the worker task base.' }
+        $boundary = [string]$base.stdout
+    }
+    $afterBoundary = Invoke-FactoryNativeProcess -Command $Git -Arguments @('-C', $worktree, 'merge-base', '--is-ancestor', $boundary, $resolved.stdout) -TimeoutSeconds 10
+    $beforeHead = Invoke-FactoryNativeProcess -Command $Git -Arguments @('-C', $worktree, 'merge-base', '--is-ancestor', $resolved.stdout, $head.stdout) -TimeoutSeconds 10
+    if ($afterBoundary.exitCode -ne 0 -or $beforeHead.exitCode -ne 0) {
+        throw "Reset must stay between the retained task boundary '$boundary' and the current HEAD."
+    }
+}
+
+function Format-FactoryPathDifference {
+    param(
+        [AllowEmptyCollection()][string[]]$Paths = @(),
+        [int]$MaximumPaths = 5
+    )
+
+    $items = @($Paths)
+    if ($items.Count -eq 0) { return "none" }
+    $shown = @($items | Select-Object -First $MaximumPaths | ForEach-Object { "'$_'" })
+    $tail = if ($items.Count -gt $MaximumPaths) { " (+$($items.Count - $MaximumPaths) more)" } else { "" }
+    return ($shown -join ", ") + $tail
+}
+
+function Get-FactoryChangedFilesDiagnostic {
+    param(
+        [AllowEmptyCollection()][string[]]$DerivedFiles = @(),
+        [AllowEmptyCollection()][string[]]$ReportedFiles = @()
+    )
+
+    $derived = @($DerivedFiles | ForEach-Object { [string]$_ } | Where-Object { $_ } | Sort-Object -Unique)
+    $reported = @($ReportedFiles | ForEach-Object { [string]$_ } | Where-Object { $_ } | Sort-Object -Unique)
+    $missing = @($derived | Where-Object { $reported -cnotcontains $_ })
+    $extra = @($reported | Where-Object { $derived -cnotcontains $_ })
+    $matches = $missing.Count -eq 0 -and $extra.Count -eq 0
+    return [pscustomobject][ordered]@{
+        matches = $matches
+        reported = $reported
+        derived = $derived
+        missingFromReport = $missing
+        extraInReport = $extra
+        error = if ($matches) {
+            $null
+        } else {
+            "Reported changedFiles differ from the validated commit. Missing from report: $(Format-FactoryPathDifference -Paths $missing). Extra in report: $(Format-FactoryPathDifference -Paths $extra)."
+        }
+    }
+}
+
+function Get-FactoryDirectApprovalReadiness {
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)]$Task,
+        [string]$RepositoryRoot = ""
+    )
+
+    $publication = Get-FactoryPublicationReadiness -Config $Config -State $State -RepositoryRoot $RepositoryRoot
+    $blockers = New-Object System.Collections.Generic.List[string]
+    foreach ($blocker in @($publication.blockers)) { $blockers.Add([string]$blocker) }
+    if ((Get-FactoryPublicationMode -Config $Config -Task $Task) -eq 'pr') {
+        $blockers.Add('PR publication requires a formal review; --direct is unavailable')
+    }
+
+    $taskId = [string](Get-FactoryNestedValue -Target $Task -Name "id" -Default "unknown")
+    $status = [string](Get-FactoryNestedValue -Target $Task -Name "status" -Default "")
+    if ($status -notin @("awaiting-review", "held")) {
+        $blockers.Add("task '$taskId' is '$status', not awaiting review")
+    }
+    if (Test-FactoryTaskRequiresFreshReview -Task $Task) {
+        $blockers.Add("the previous publication attempt failed; run a fresh review first")
+    }
+
+    $commit = ([string](Get-FactoryNestedValue -Target $Task -Name "commit" -Default "")).ToLowerInvariant()
+    if ($commit -notmatch '^[0-9a-f]{40}$') {
+        $blockers.Add("task '$taskId' has no validated 40-character worker commit")
+    }
+    $workerResult = Get-FactoryNestedValue -Target $Task -Name "workerResult"
+    $workerCommit = ([string](Get-FactoryNestedValue -Target $workerResult -Name "commit" -Default "")).ToLowerInvariant()
+    if ($commit -match '^[0-9a-f]{40}$' -and $workerCommit -ne $commit) {
+        $blockers.Add("the validated worker result does not match commit '$commit'")
+    }
+
+    $workerTests = @(Get-FactoryNestedValue -Target $workerResult -Name "tests" -Default @())
+    if (@($workerTests | Where-Object { [string]$_.status -eq "failed" }).Count -gt 0) {
+        $blockers.Add("the worker result contains failed checks")
+    } elseif (@($workerTests | Where-Object { [string]$_.status -eq "passed" }).Count -eq 0) {
+        $blockers.Add("the worker result contains no passed checks")
+    }
+
+    $review = Get-FactoryNestedValue -Target $Task -Name "review"
+    $reviewCommit = [string](Get-FactoryNestedValue -Target $review -Name "commit" -Default "")
+    $reviewVerdict = [string](Get-FactoryNestedValue -Target $review -Name "verdict" -Default "")
+    if ($reviewCommit -eq $commit -and $reviewVerdict -in @("changes-required", "blocked")) {
+        $blockers.Add("the existing '$reviewVerdict' review must be resolved first")
+    }
+
+    $backgroundSession = Get-FactoryNestedValue -Target $Task -Name "backgroundSession"
+    if ([string](Get-FactoryNestedValue -Target $backgroundSession -Name "state" -Default "") -eq "working") {
+        $blockers.Add("the worker session is still working")
+    }
+
+    return [pscustomobject]@{
+        ready = ($blockers.Count -eq 0)
+        blockers = @($blockers | ForEach-Object { $_ })
+        publication = $publication
+    }
+}
+
+function Get-FactoryIntegrationPlanCanonicalValue {
+    param([Parameter(Mandatory = $true)]$Plan)
+
+    $canonical = [ordered]@{
+        version = [int](Get-FactoryNestedValue -Target $Plan -Name "version" -Default 1)
+        taskId = [string](Get-FactoryNestedValue -Target $Plan -Name "taskId" -Default "")
+        taskCommit = [string](Get-FactoryNestedValue -Target $Plan -Name "taskCommit" -Default "")
+        remote = [string](Get-FactoryNestedValue -Target $Plan -Name "remote" -Default "")
+        developmentBranch = [string](Get-FactoryNestedValue -Target $Plan -Name "developmentBranch" -Default "")
+        developmentBase = [string](Get-FactoryNestedValue -Target $Plan -Name "developmentBase" -Default "")
+        productionBranch = [string](Get-FactoryNestedValue -Target $Plan -Name "productionBranch" -Default "")
+        productionBase = [string](Get-FactoryNestedValue -Target $Plan -Name "productionBase" -Default "")
+        productionMode = [string](Get-FactoryNestedValue -Target $Plan -Name "productionMode" -Default "")
+        allowUnrelatedDevelopCommitsToProduction = [bool](Get-FactoryNestedValue -Target $Plan -Name "allowUnrelatedDevelopCommitsToProduction" -Default $false)
+        integrationTestCommands = @((Get-FactoryNestedValue -Target $Plan -Name "integrationTestCommands" -Default @()) | ForEach-Object { [string]$_ })
+        releaseTestCommands = @((Get-FactoryNestedValue -Target $Plan -Name "releaseTestCommands" -Default @()) | ForEach-Object { [string]$_ })
+        autoPushDevelopment = [bool](Get-FactoryNestedValue -Target $Plan -Name "autoPushDevelopment" -Default $false)
+        autoPromoteToProduction = [bool](Get-FactoryNestedValue -Target $Plan -Name "autoPromoteToProduction" -Default $false)
+        createdAt = [string](Get-FactoryNestedValue -Target $Plan -Name "createdAt" -Default "")
+    }
+    if ([int]$canonical.version -eq 2) {
+        $canonical['publicationMode'] = [string](Get-FactoryNestedValue $Plan 'publicationMode' '')
+        $canonical['developmentChecks'] = @((Get-FactoryNestedValue $Plan 'developmentChecks' @()) | ForEach-Object { [string]$_ })
+        $canonical['productionChecks'] = @((Get-FactoryNestedValue $Plan 'productionChecks' @()) | ForEach-Object { [string]$_ })
+        if ($null -ne $Plan.PSObject.Properties['developmentPostMergeChecks']) {
+            $canonical['developmentPostMergeChecks'] = @((Get-FactoryNestedValue $Plan 'developmentPostMergeChecks' @()) | ForEach-Object { [string]$_ })
+        }
+    }
+    if ($null -ne $Plan.PSObject.Properties['taskCommits']) {
+        $canonical['taskCommits'] = @((Get-FactoryNestedValue $Plan 'taskCommits' @()) | ForEach-Object { [string]$_ })
+    }
+    return $canonical
+}
+
+function Get-FactoryPublicationMode {
+    param($Config, $Task = $null)
+    $mode = if ($null -ne $Task) { [string](Get-FactoryNestedValue $Task 'publicationMode' 'direct') }
+        else { [string](Get-FactoryNestedValue (Get-FactoryNestedValue $Config 'publication') 'mode' 'direct') }
+    if ($mode -notin @('direct', 'pr')) { throw "Unsupported factory publication mode '$mode'." }
+    return $mode
+}
+
+function Get-FactoryIntegrationPlanHash {
+    param([Parameter(Mandatory = $true)]$Plan, [switch]$LegacyPowerShell7)
+
+    $canonical = Get-FactoryIntegrationPlanCanonicalValue -Plan $Plan
+    # Preserve the established on-disk identity without requiring the old host.
+    # A few directly invoked PS7 reviews used its former default escaping.
+    $escaping = if ($LegacyPowerShell7) { 'Default' } else { 'EscapeHtml' }
+    $json = $canonical | ConvertTo-Json -EscapeHandling $escaping -Depth 30 -Compress
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+        return ([BitConverter]::ToString($algorithm.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $algorithm.Dispose()
+    }
+}
+
+function Get-FactoryKnownReviewBase {
+    param([string]$RepositoryRoot, $Plan)
+
+    $remote = [string](Get-FactoryNestedValue -Target $Plan -Name 'remote' -Default '')
+    $branch = [string](Get-FactoryNestedValue -Target $Plan -Name 'developmentBranch' -Default '')
+    $reviewedBase = [string](Get-FactoryNestedValue -Target $Plan -Name 'developmentBase' -Default '')
+    $result = [pscustomobject]@{ known = $false; stale = $false; ref = ''; reviewedBase = $reviewedBase; currentBase = '' }
+    if (-not $RepositoryRoot -or -not $remote -or -not $branch -or -not $reviewedBase) { return $result }
+
+    $result.ref = "refs/remotes/$remote/$branch"
+    $tip = Invoke-FactoryNativeProcess git @('-C', $RepositoryRoot, 'rev-parse', '--verify', "$($result.ref)^{commit}") -TimeoutSeconds 10
+    if ($tip.exitCode -ne 0 -or [string]$tip.stdout -cnotmatch '^[a-f0-9]{40}$') { return $result }
+    $result.known = $true
+    $result.currentBase = [string]$tip.stdout
+    $result.stale = $result.currentBase -ine $reviewedBase
+    return $result
+}
+
+function Assert-FactoryIntegrationPlan {
+    param(
+        [Parameter(Mandatory = $true)]$Plan,
+        [Parameter(Mandatory = $true)][string]$TaskId,
+        [Parameter(Mandatory = $true)][string]$Commit
+    )
+
+    $version = [int](Get-FactoryNestedValue -Target $Plan -Name "version" -Default 0)
+    if ($version -notin @(1, 2)) {
+        throw "Task '$TaskId' has an unsupported integration plan version. Run review again."
+    }
+    if ($version -eq 2 -and [string](Get-FactoryNestedValue $Plan 'publicationMode') -cne 'pr') {
+        throw "Task '$TaskId' has an invalid PR publication plan. Run review again."
+    }
+    if ([string](Get-FactoryNestedValue -Target $Plan -Name "taskId" -Default "") -ne $TaskId) {
+        throw "Task '$TaskId' has an integration plan for a different task. Run review again."
+    }
+    if ([string](Get-FactoryNestedValue -Target $Plan -Name "taskCommit" -Default "") -ne $Commit) {
+        throw "Task '$TaskId' integration plan does not pin commit '$Commit'. Run review again."
+    }
+    if ($null -ne $Plan.PSObject.Properties['taskCommits']) {
+        $taskCommits = @(Get-FactoryNestedValue -Target $Plan -Name 'taskCommits' -Default @())
+        if ($taskCommits.Count -eq 0 -or [string]$taskCommits[-1] -cne $Commit -or
+            @($taskCommits | Where-Object { [string]$_ -cnotmatch '^[a-f0-9]{40}$' }).Count -gt 0) {
+            throw "Task '$TaskId' integration plan has an invalid task commit series. Run review again."
+        }
+    }
+    $savedHash = [string](Get-FactoryNestedValue -Target $Plan -Name "planHash" -Default "")
+    $computedHash = Get-FactoryIntegrationPlanHash -Plan $Plan
+    if (-not $savedHash -or ($savedHash -cne $computedHash -and $savedHash -cne (Get-FactoryIntegrationPlanHash -Plan $Plan -LegacyPowerShell7))) {
+        throw "Task '$TaskId' integration plan hash is invalid. Run review again."
+    }
+    if ($version -eq 1 -and @(Get-FactoryNestedValue -Target $Plan -Name "integrationTestCommands" -Default @()).Count -eq 0) {
+        throw "Task '$TaskId' integration plan has no integration checks. Run review again."
+    }
+    if (-not [bool](Get-FactoryNestedValue -Target $Plan -Name "autoPushDevelopment" -Default $false)) {
+        throw "Task '$TaskId' integration plan does not authorize the development push. Run review again."
+    }
+    $remote = ([string](Get-FactoryNestedValue -Target $Plan -Name "remote" -Default "")).Trim()
+    $developmentBranch = ([string](Get-FactoryNestedValue -Target $Plan -Name "developmentBranch" -Default "")).Trim()
+    $developmentBase = ([string](Get-FactoryNestedValue -Target $Plan -Name "developmentBase" -Default "")).Trim()
+    if (-not $remote -or -not $developmentBranch -or -not $developmentBase) {
+        throw "Task '$TaskId' integration plan has an incomplete development target. Run review again."
+    }
+    $productionBranch = ([string](Get-FactoryNestedValue -Target $Plan -Name "productionBranch" -Default "")).Trim()
+    $productionMode = ([string](Get-FactoryNestedValue -Target $Plan -Name "productionMode" -Default "")).Trim()
+    $allowsUnrelatedDevelopment = [bool](Get-FactoryNestedValue -Target $Plan -Name "allowUnrelatedDevelopCommitsToProduction" -Default $false)
+    if ($productionBranch) {
+        if ($developmentBranch.Equals($productionBranch, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Task '$TaskId' integration plan targets the same development and production branch. Run review again."
+        }
+        if (-not [bool](Get-FactoryNestedValue -Target $Plan -Name "autoPromoteToProduction" -Default $false)) {
+            throw "Task '$TaskId' integration plan does not authorize the production push. Run review again."
+        }
+        if (-not ([string](Get-FactoryNestedValue -Target $Plan -Name "productionBase" -Default "")).Trim()) {
+            throw "Task '$TaskId' integration plan has no production base. Run review again."
+        }
+        if ($version -eq 1 -and @(Get-FactoryNestedValue -Target $Plan -Name "releaseTestCommands" -Default @()).Count -eq 0) {
+            throw "Task '$TaskId' integration plan has no release checks. Run review again."
+        }
+        if ($productionMode -notin @("merge-develop", "task-only") -or (($productionMode -eq "merge-develop") -ne $allowsUnrelatedDevelopment)) {
+            throw "Task '$TaskId' integration plan has inconsistent production settings. Run review again."
+        }
+    } elseif (
+        ([string](Get-FactoryNestedValue -Target $Plan -Name "productionBase" -Default "")).Trim() -or
+        @(Get-FactoryNestedValue -Target $Plan -Name "releaseTestCommands" -Default @()).Count -gt 0 -or
+        [bool](Get-FactoryNestedValue -Target $Plan -Name "autoPromoteToProduction" -Default $false) -or
+        $productionMode -ne "development-only" -or
+        $allowsUnrelatedDevelopment
+    ) {
+        throw "Task '$TaskId' development-only plan contains production inputs. Run review again."
+    }
+    # Keep an existing approval bound to the very same stored plan identity.
+    return $savedHash
+}
+
+function ConvertTo-FactorySafeName {
+    param(
+        [Parameter(Mandatory = $true)][string]$Value,
+        [string]$Fallback = "task"
+    )
+
+    $safe = ($Value.ToLowerInvariant() -replace '[^a-z0-9._-]', '-')
+    $safe = ($safe -replace '-+', '-').Trim('-', '.')
+    if (-not $safe) { return $Fallback }
+    return $safe
+}
+
+function ConvertTo-FactoryTaskArtifactName {
+    param([Parameter(Mandatory = $true)][string]$TaskId)
+
+    $safe = ConvertTo-FactorySafeName -Value $TaskId
+    if ($safe -ceq $TaskId.ToLowerInvariant() -and $safe.Length -le 80) { return $safe }
+
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($TaskId)
+        $suffix = ([BitConverter]::ToString($algorithm.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant().Substring(0, 12)
+    } finally {
+        $algorithm.Dispose()
+    }
+    $maximumPrefixLength = 67
+    $prefix = if ($safe.Length -gt $maximumPrefixLength) { $safe.Substring(0, $maximumPrefixLength).TrimEnd("-", ".") } else { $safe }
+    if (-not $prefix) { $prefix = "task" }
+    return "$prefix-$suffix"
+}
+
+function Get-FactoryWorkerSessionName {
+    param(
+        [Parameter(Mandatory = $true)][string]$TaskId,
+        [Parameter(Mandatory = $true)][string]$Title,
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)]$Context
+    )
+
+    $alias = Get-FactoryOrchestratorAlias -Config $Config -Context $Context
+    $separator = ' ' + [char]0x00B7 + ' '
+    $prefix = $alias + $separator
+    $localMatch = [regex]::Match($TaskId, '^local:(\d{8})-(\d{6})-([0-9a-f]{8})$', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $identity = if ($localMatch.Success) {
+        $localMatch.Groups[3].Value.ToLowerInvariant()
+    } else {
+        ConvertTo-FactoryTaskArtifactName -TaskId $TaskId
+    }
+    # Keep the full owner label and normal task identity, even when a long
+    # repository folder exceeds the display budget. Shorten the title first;
+    # only unusually long nonstandard task IDs need compacting.
+    $identityBudget = [Math]::Max(16, 64 - $prefix.Length)
+    if ($identity.Length -gt $identityBudget) {
+        $identity = '~' + $identity.Substring($identity.Length - ($identityBudget - 1))
+    }
+    $name = $prefix + $identity
+    $titleSlug = ($Title.ToLowerInvariant() -replace '[^\p{L}\p{Nd}._-]', '-')
+    $titleSlug = ($titleSlug -replace '-+', '-').Trim('-', '.')
+    if (-not $titleSlug) { $titleSlug = "task" }
+    $titleBudget = [Math]::Min(28, 64 - $name.Length - $separator.Length)
+    if ($titleBudget -gt 0) {
+        if ($titleSlug.Length -gt $titleBudget) { $titleSlug = $titleSlug.Substring(0, $titleBudget).TrimEnd('-', '.') }
+        if ($titleSlug) { $name += $separator + $titleSlug }
+    }
+    return $name
+}
+
+function Get-FactoryNestedValue {
+    param(
+        $Target,
+        [Parameter(Mandatory = $true)][string]$Name,
+        $Default = $null
+    )
+
+    if ($null -eq $Target -or $null -eq $Target.PSObject.Properties[$Name]) {
+        return $Default
+    }
+    $value = $Target.$Name
+    if ($null -eq $value -or ($value -is [string] -and [string]::IsNullOrWhiteSpace($value))) {
+        return $Default
+    }
+    return $value
+}
+
+function Read-FactoryEnvironmentFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Test database connection environment file not found: $Path"
+    }
+
+    $values = @{}
+    foreach ($line in [IO.File]::ReadAllLines([IO.Path]::GetFullPath($Path))) {
+        if ($line -notmatch '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') { continue }
+        $name = [string]$matches[1]
+        $value = [string]$matches[2]
+        if (
+            $value.Length -ge 2 -and
+            (($value.StartsWith('"') -and $value.EndsWith('"')) -or
+             ($value.StartsWith("'") -and $value.EndsWith("'")))
+        ) {
+            $value = $value.Substring(1, $value.Length - 2)
+        } elseif ($value -match '^(.*?)\s+#.*$') {
+            $value = [string]$matches[1]
+        }
+        $values[$name] = $value.Trim()
+    }
+    return $values
+}
+
+function Get-FactoryIsolatedTestSetupSettings {
+    param([Parameter(Mandatory = $true)]$Config)
+
+    $section = Get-FactoryNestedValue -Target $Config -Name "isolatedTestSetup"
+    if ($null -eq $section -or -not [bool](Get-FactoryNestedValue -Target $section -Name "enabled" -Default $false)) {
+        return $null
+    }
+    $command = ([string](Get-FactoryNestedValue -Target $section -Name "command" -Default "")).Trim()
+    $arguments = @((Get-FactoryNestedValue -Target $section -Name "arguments" -Default @()) | ForEach-Object { [string]$_ })
+    if (-not $command) { throw "isolatedTestSetup.command is required when the hook is enabled." }
+    if ($arguments.Count -eq 0 -or @($arguments | Where-Object { $_ -match '\{resultPath\}' }).Count -eq 0) {
+        throw "isolatedTestSetup.arguments must include {resultPath} so Factory can verify the hook result."
+    }
+    foreach ($argument in $arguments) {
+        if ($argument.Length -gt 4096 -or $argument -match '[\r\n]') {
+            throw "isolatedTestSetup arguments must be single-line strings no longer than 4096 characters."
+        }
+        foreach ($placeholder in @([regex]::Matches($argument, '\{[^}]+\}') | ForEach-Object { [string]$_.Value })) {
+            if ($placeholder -notin @("{repository}", "{worktree}", "{scope}", "{taskId}", "{commit}", "{resultPath}")) {
+                throw "isolatedTestSetup argument uses unsupported placeholder '$placeholder'."
+            }
+        }
+    }
+    return [pscustomobject]@{ command = $command; arguments = $arguments }
+}
+
+function Invoke-FactoryIsolatedTestSetup {
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$Worktree,
+        [Parameter(Mandatory = $true)][ValidateSet("integrator", "release")][string]$Scope,
+        [Parameter(Mandatory = $true)][string]$TaskId,
+        [Parameter(Mandatory = $true)][string]$ResultPath
+    )
+
+    $settings = Get-FactoryIsolatedTestSetupSettings -Config $Config
+    if ($null -eq $settings) { return $null }
+    $repositoryPath = [IO.Path]::GetFullPath($RepositoryRoot)
+    $worktreePath = [IO.Path]::GetFullPath($Worktree)
+    $resultFullPath = [IO.Path]::GetFullPath($ResultPath)
+    $headResult = Invoke-FactoryNativeProcess -Command "git" -Arguments @("-C", $worktreePath, "rev-parse", "HEAD")
+    if ([int]$headResult.exitCode -ne 0 -or -not [string]$headResult.stdout) {
+        throw "Cannot resolve the $Scope candidate commit before isolated test setup."
+    }
+    $candidateCommit = ([string]$headResult.stdout).Trim()
+    Remove-Item -LiteralPath $resultFullPath -Force -ErrorAction SilentlyContinue
+    $values = @{
+        "{repository}" = $repositoryPath
+        "{worktree}" = $worktreePath
+        "{scope}" = $Scope
+        "{taskId}" = $TaskId
+        "{commit}" = $candidateCommit
+        "{resultPath}" = $resultFullPath
+    }
+    $arguments = @($settings.arguments | ForEach-Object {
+        $value = [string]$_
+        foreach ($entry in $values.GetEnumerator()) { $value = $value.Replace([string]$entry.Key, [string]$entry.Value) }
+        $value
+    })
+    $run = Invoke-FactoryNativeProcess -Command ([string]$settings.command) -Arguments $arguments -WorkingDirectory $worktreePath
+    if ([int]$run.exitCode -ne 0) {
+        $detail = (Get-FactoryBoundedTextTail -Value (Remove-FactoryAnsiSequences -Value ([string]$run.output)) -MaximumLength 8192).Trim()
+        throw "Isolated $Scope test setup failed: $detail"
+    }
+    if (-not (Test-Path -LiteralPath $resultFullPath -PathType Leaf)) {
+        throw "Isolated $Scope test setup returned successfully without its required result file: $resultFullPath"
+    }
+    $result = Read-FactoryJson -Path $resultFullPath
+    if ([int](Get-FactoryNestedValue -Target $result -Name "version" -Default 0) -ne 1) {
+        throw "Isolated $Scope test setup returned an unsupported result version."
+    }
+    $reportedWorktreeText = [string](Get-FactoryNestedValue -Target $result -Name "candidateWorktree" -Default "")
+    $reportedCommit = [string](Get-FactoryNestedValue -Target $result -Name "candidateCommit" -Default "")
+    $wordpressRootText = [string](Get-FactoryNestedValue -Target $result -Name "wordpressRoot" -Default "")
+    $wordpressConfigText = [string](Get-FactoryNestedValue -Target $result -Name "wordpressConfigPath" -Default "")
+    $loadedCodePathText = [string](Get-FactoryNestedValue -Target $result -Name "loadedCodePath" -Default "")
+    if (-not $reportedWorktreeText -or -not $reportedCommit -or -not $wordpressRootText -or -not $wordpressConfigText -or -not $loadedCodePathText) {
+        throw "Isolated $Scope test setup must report candidateWorktree, candidateCommit, wordpressRoot, wordpressConfigPath, and loadedCodePath."
+    }
+    $reportedWorktree = [IO.Path]::GetFullPath($reportedWorktreeText)
+    $wordpressRoot = [IO.Path]::GetFullPath($wordpressRootText)
+    $wordpressConfigPath = [IO.Path]::GetFullPath($wordpressConfigText)
+    $loadedCodePath = [IO.Path]::GetFullPath($loadedCodePathText)
+    if (-not (Test-FactorySamePath -Left $reportedWorktree -Right $worktreePath) -or $reportedCommit -ne $candidateCommit) {
+        throw "Isolated $Scope test setup did not attest the exact candidate worktree and commit."
+    }
+    if (-not (Test-Path -LiteralPath $wordpressRoot -PathType Container)) {
+        throw "Isolated $Scope test setup reported a missing WordPress root: $wordpressRoot"
+    }
+    $wordpressRootPrefix = $wordpressRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if (
+        -not (Test-Path -LiteralPath $wordpressConfigPath -PathType Leaf) -or
+        -not $wordpressConfigPath.StartsWith($wordpressRootPrefix, [StringComparison]::OrdinalIgnoreCase)
+    ) {
+        throw "Isolated $Scope test setup did not provide a config file inside its WordPress root: $wordpressConfigPath"
+    }
+    $worktreePrefix = $worktreePath.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if (-not (Test-FactorySamePath -Left $loadedCodePath -Right $worktreePath) -and
+        -not $loadedCodePath.StartsWith($worktreePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Isolated $Scope tests would load code outside the candidate worktree: $loadedCodePath"
+    }
+    if (-not (Test-Path -LiteralPath $loadedCodePath)) {
+        throw "Isolated $Scope test setup reported a missing candidate code path: $loadedCodePath"
+    }
+    if (Test-FactorySamePath -Left $wordpressRoot -Right $repositoryPath) {
+        throw "Isolated $Scope test setup reused the shared repository as its WordPress root."
+    }
+    $reportedEnvironment = Get-FactoryNestedValue -Target $result -Name "environment"
+    $verifiedEnvironment = [ordered]@{}
+    if ($null -ne $reportedEnvironment) {
+        foreach ($property in @($reportedEnvironment.PSObject.Properties)) {
+            $name = [string]$property.Name
+            $value = [string]$property.Value
+            if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or $name -match '^(?i:PATH|PATHEXT|SystemRoot|ComSpec|CLAUDE_FACTORY_.+)$') {
+                throw "Isolated $Scope test setup returned unsafe environment variable '$name'."
+            }
+            if ($value.Length -gt 8192 -or $value.IndexOf([char]0) -ge 0) {
+                throw "Isolated $Scope test setup returned an unsafe value for '$name'."
+            }
+            $verifiedEnvironment[$name] = $value
+        }
+    }
+    if ($verifiedEnvironment.Count -eq 0) {
+        throw "Isolated $Scope test setup must return environment variables that bind test commands to the candidate-specific WordPress root and config."
+    }
+    return [pscustomobject][ordered]@{
+        enabled = $true
+        scope = $Scope
+        candidateWorktree = $worktreePath
+        candidateCommit = $candidateCommit
+        wordpressRoot = $wordpressRoot
+        wordpressConfigPath = $wordpressConfigPath
+        loadedCodePath = $loadedCodePath
+        environment = [pscustomobject]$verifiedEnvironment
+        summary = [string](Get-FactoryNestedValue -Target $result -Name "summary" -Default "Candidate-specific test environment verified.")
+    }
+}
+
+function Get-FactoryTestDatabaseSettings {
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot
+    )
+
+    $section = Get-FactoryNestedValue -Target $Config -Name "testDatabaseIsolation"
+    if ($null -eq $section -or -not [bool](Get-FactoryNestedValue -Target $section -Name "enabled" -Default $false)) {
+        return $null
+    }
+
+    $provider = ([string](Get-FactoryNestedValue -Target $section -Name "provider" -Default "postgresql")).ToLowerInvariant()
+    if ($provider -notin @("postgresql", "postgres")) {
+        throw "Unsupported test database isolation provider '$provider'. Only PostgreSQL is currently supported."
+    }
+
+    $prefix = ([string](Get-FactoryNestedValue -Target $section -Name "databasePrefix" -Default "")).ToLowerInvariant()
+    $prefix = ($prefix -replace '[^a-z0-9_]', '_') -replace '_+', '_'
+    $prefix = $prefix.Trim('_')
+    if (-not $prefix) { throw "testDatabaseIsolation.databasePrefix is required when isolation is enabled." }
+    if ($prefix[0] -match '[0-9]') { $prefix = "factory_$prefix" }
+
+    $repositoryFull = [IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\', '/')
+    $environmentFile = [string](Get-FactoryNestedValue -Target $section -Name "connectionEnvironmentFile" -Default ".env")
+    $environmentPath = [IO.Path]::GetFullPath((Join-Path $repositoryFull $environmentFile))
+    $repositoryPrefix = $repositoryFull + [IO.Path]::DirectorySeparatorChar
+    if (
+        -not $environmentPath.Equals($repositoryFull, [StringComparison]::OrdinalIgnoreCase) -and
+        -not $environmentPath.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)
+    ) {
+        throw "Test database connection environment file must stay inside the repository: $environmentFile"
+    }
+
+    $maintenanceFile = [string](Get-FactoryNestedValue $section 'maintenanceEnvironmentFile' '')
+    $maintenancePath = $environmentPath
+    if ($maintenanceFile) {
+        $maintenancePath = [IO.Path]::GetFullPath((Join-Path $repositoryFull $maintenanceFile))
+        if (-not $maintenancePath.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Test database maintenance environment file must stay inside the repository.'
+        }
+        foreach ($relative in @(Get-FactoryNestedValue $Config 'copyIgnoredFiles' @())) {
+            if (-not $relative) { continue }
+            $copyPath = Join-Path $repositoryFull $relative
+            if ((Test-FactorySamePath $maintenancePath $copyPath) -or (Test-FactoryPathInsideRoot $maintenancePath $copyPath)) {
+                throw 'Keep test database maintenance credentials outside copyIgnoredFiles.'
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        enabled = $true
+        provider = "postgresql"
+        databasePrefix = $prefix
+        connectionEnvironmentPath = $environmentPath
+        maintenanceEnvironmentPath = $maintenancePath
+        databaseEnvironmentVariable = [string](Get-FactoryNestedValue -Target $section -Name "databaseEnvironmentVariable" -Default "DB_DATABASE")
+        hostEnvironmentVariable = [string](Get-FactoryNestedValue -Target $section -Name "hostEnvironmentVariable" -Default "DB_HOST")
+        portEnvironmentVariable = [string](Get-FactoryNestedValue -Target $section -Name "portEnvironmentVariable" -Default "DB_PORT")
+        usernameEnvironmentVariable = [string](Get-FactoryNestedValue -Target $section -Name "usernameEnvironmentVariable" -Default "DB_USERNAME")
+        passwordEnvironmentVariable = [string](Get-FactoryNestedValue -Target $section -Name "passwordEnvironmentVariable" -Default "DB_PASSWORD")
+        maintenanceDatabase = [string](Get-FactoryNestedValue -Target $section -Name "maintenanceDatabase" -Default "postgres")
+        clientCommand = [string](Get-FactoryNestedValue -Target $section -Name "clientCommand" -Default "psql")
+    }
+}
+
+function Get-FactoryTestDatabaseName {
+    param(
+        [Parameter(Mandatory = $true)]$Settings,
+        [ValidateSet("worker", "integrator", "release")][string]$Scope,
+        [string]$TaskId = "",
+        [switch]$LegacyWorkerLength
+    )
+
+    $suffix = switch ($Scope) {
+        "worker" {
+            if (-not $TaskId) { throw "TaskId is required for worker test database isolation." }
+            $safeTask = ($TaskId.ToLowerInvariant() -replace '[^a-z0-9]', '_') -replace '_+', '_'
+            $safeTask = $safeTask.Trim('_')
+            if (-not $safeTask) { throw "TaskId '$TaskId' cannot produce a safe PostgreSQL database name." }
+            "worker_$safeTask"
+            break
+        }
+        default { $Scope }
+    }
+
+    $candidate = "$([string]$Settings.databasePrefix)_$suffix"
+    # Leave room for Laravel's _test_9999 parallel-process suffix. The legacy
+    # length is accepted only when cleaning up databases assigned before this cap.
+    $maximumLength = if ($Scope -eq "worker" -and -not $LegacyWorkerLength) { 53 } else { 63 }
+    if ($candidate.Length -le $maximumLength) { return $candidate }
+
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($candidate)
+        $hash = ([BitConverter]::ToString($algorithm.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant().Substring(0, 10)
+    } finally {
+        $algorithm.Dispose()
+    }
+    return $candidate.Substring(0, ($maximumLength - 11)).TrimEnd('_') + "_" + $hash
+}
+
+function Test-FactoryWorkerTestDatabaseName {
+    param($Settings, [string]$TaskId, [string]$DatabaseName)
+    if (-not $DatabaseName) { return $false }
+    $current = Get-FactoryTestDatabaseName -Settings $Settings -Scope worker -TaskId $TaskId
+    $legacy = Get-FactoryTestDatabaseName -Settings $Settings -Scope worker -TaskId $TaskId -LegacyWorkerLength
+    return $DatabaseName -ceq $current -or $DatabaseName -ceq $legacy
+}
+
+function Invoke-FactoryPostgresMaintenance {
+    param(
+        [Parameter(Mandatory = $true)]$Settings,
+        [Parameter(Mandatory = $true)][string]$Sql
+    )
+
+    $values = Read-FactoryEnvironmentFile -Path ([string]$Settings.connectionEnvironmentPath)
+    $hostName = [string]$values[[string]$Settings.hostEnvironmentVariable]
+    if (-not $hostName) { $hostName = "127.0.0.1" }
+    $port = [string]$values[[string]$Settings.portEnvironmentVariable]
+    if (-not $port) { $port = "5432" }
+    # Optional provisioning identity. Only the local psql maintenance process
+    # uses it. Both identities always target the same host and port.
+    $maintenancePath = Get-FactoryNestedValue $Settings 'maintenanceEnvironmentPath' $Settings.connectionEnvironmentPath
+    if ($maintenancePath -cne $Settings.connectionEnvironmentPath) {
+        $values = Read-FactoryEnvironmentFile -Path $maintenancePath
+    }
+    $username = [string]$values[[string]$Settings.usernameEnvironmentVariable]
+    if (-not $username) {
+        throw "Test database connection file has no $($Settings.usernameEnvironmentVariable)."
+    }
+    $password = [string]$values[[string]$Settings.passwordEnvironmentVariable]
+
+    $processEnvironment = @{
+        PGPASSWORD = $password
+        PGCONNECT_TIMEOUT = "10"
+        PGAPPNAME = "claude-factory"
+    }
+    $result = Invoke-FactoryNativeProcess `
+        -Command ([string]$Settings.clientCommand) `
+        -Arguments @(
+            "-X", "-q", "-v", "ON_ERROR_STOP=1",
+            "-h", $hostName,
+            "-p", $port,
+            "-U", $username,
+            "-d", ([string]$Settings.maintenanceDatabase),
+            "-tAc", $Sql
+        ) `
+        -Environment $processEnvironment
+    if ([int]$result.exitCode -ne 0) {
+        throw "PostgreSQL test database command failed: $($result.output)"
+    }
+    return $result
+}
+
+function New-FactoryWorkerEnvironment {
+    param($Context, $Task, [string]$Worktree, [string]$PromptPath, $DatabaseSettings = $null, [string]$DatabaseName = "")
+
+    # Null entries remove inherited values from the child's private environment.
+    # Never mutate the launcher environment while preparing another worker.
+    $environment = @{}
+    foreach ($name in [Environment]::GetEnvironmentVariables("Process").Keys) {
+        if ([string]$name -match '^(DB_|PG)|^DATABASE_URL$|^CLAUDE_FACTORY_(PROMPT_PATH|TASK_ID|WORKTREE|ORCHESTRATOR|REAL_GIT|EXPECTED_)') {
+            $environment[[string]$name] = $null
+        }
+    }
+    if ($null -ne $DatabaseSettings) {
+        foreach ($property in @("databaseEnvironmentVariable", "hostEnvironmentVariable", "portEnvironmentVariable", "usernameEnvironmentVariable", "passwordEnvironmentVariable")) {
+            $name = [string]$DatabaseSettings.$property
+            if ($name) { $environment[$name] = $null }
+        }
+        if (-not $DatabaseName) { throw "Worker '$($Task.id)' has no assigned isolated test database." }
+        if (-not (Test-FactoryWorkerTestDatabaseName -Settings $DatabaseSettings -TaskId ([string]$Task.id) -DatabaseName $DatabaseName)) {
+            throw "Worker '$($Task.id)' has a mismatched isolated test database."
+        }
+        foreach ($entry in (Get-FactoryTestDatabaseProcessEnvironment -Settings $DatabaseSettings -DatabaseName $DatabaseName).GetEnumerator()) {
+            $environment[[string]$entry.Key] = [string]$entry.Value
+        }
+    }
+    $environment.CLAUDE_FACTORY_TASK_ID = [string]$Task.id
+    $environment.CLAUDE_FACTORY_WORKTREE = [IO.Path]::GetFullPath($Worktree)
+    $environment.CLAUDE_FACTORY_PROMPT_PATH = [IO.Path]::GetFullPath($PromptPath)
+    $environment.CLAUDE_FACTORY_REPOSITORY = [string]$Context.repositoryRoot
+    $environment.CLAUDE_FACTORY_PLUGIN_ROOT = [string]$Context.pluginRoot
+    $environment.CLAUDE_FACTORY_HOME = [string]$Context.runtimeHome
+    return $environment
+}
+
+function Format-FactoryWorkerGuardDiagnostic {
+    param([string]$Expected, [AllowNull()][AllowEmptyString()][string]$Actual, [string]$Source)
+
+    $parentId = '<unavailable>'
+    try { $parentId = [string](Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop).ParentProcessId }
+    catch {
+        # Diagnostic capture must survive an unavailable CIM module. Read WMI
+        # through .NET as a fallback, without relying on module autoload.
+        try {
+            Add-Type -AssemblyName System.Management
+            $processInfo = New-Object System.Management.ManagementObject("Win32_Process.Handle='$PID'")
+            try { $parentId = [string]$processInfo.GetPropertyValue('ParentProcessId') }
+            finally { $processInfo.Dispose() }
+        } catch {}
+    }
+    $display = if ([string]::IsNullOrEmpty($Actual)) { '<empty>' } else { $Actual.Replace("`r", '\r').Replace("`n", '\n').Replace("'", "''") }
+    return "Expected: '$Expected'`nActual ($Source): '$display'`nProcess: guard PID=$PID; parent PID=$parentId (not proof of the daemon environment donor)."
+}
+
+function Assert-FactoryWorkerEnvironment {
+    param($Task, $DatabaseSettings)
+
+    if ($null -ne $DatabaseSettings) {
+        $expected = [string]$Task.testDatabase
+        if (-not (Test-FactoryWorkerTestDatabaseName -Settings $DatabaseSettings -TaskId ([string]$Task.id) -DatabaseName $expected)) {
+            $expected = Get-FactoryTestDatabaseName -Settings $DatabaseSettings -Scope worker -TaskId ([string]$Task.id)
+        }
+        $variable = [string]$DatabaseSettings.databaseEnvironmentVariable
+        $actual = [Environment]::GetEnvironmentVariable($variable, "Process")
+        if ([string]$Task.testDatabase -cne $expected) {
+            throw ("Factory worker environment mismatch for task '$($Task.id)': $variable must be its assigned isolated database '$expected'. Relaunch this worker before running tests.`n" +
+                (Format-FactoryWorkerGuardDiagnostic -Expected $expected -Actual ([string]$Task.testDatabase) -Source 'ledger task.testDatabase'))
+        }
+        # Claude's daemon, not the --bg client, supplies the worker environment.
+        # Absence asserts nothing. An explicitly foreign database is still unsafe.
+        if ($actual -and $actual -cne $expected) {
+            throw ("Factory worker environment mismatch for task '$($Task.id)': $variable carries a foreign database. Stop and report this; do not overwrite inherited values to bypass the guard.`n" +
+                (Format-FactoryWorkerGuardDiagnostic -Expected $expected -Actual $actual -Source "process environment $variable"))
+        }
+    }
+    if ($env:CLAUDE_FACTORY_TASK_ID -and $env:CLAUDE_FACTORY_TASK_ID -ne [string]$Task.id) {
+        throw ("Factory worker environment belongs to another task. Relaunch worker '$($Task.id)'.`n" +
+            (Format-FactoryWorkerGuardDiagnostic -Expected ([string]$Task.id) -Actual $env:CLAUDE_FACTORY_TASK_ID -Source 'process environment CLAUDE_FACTORY_TASK_ID'))
+    }
+}
+
+function Get-FactoryTestDatabaseProcessEnvironment {
+    param(
+        [Parameter(Mandatory = $true)]$Settings,
+        [Parameter(Mandatory = $true)][string]$DatabaseName
+    )
+
+    $values = Read-FactoryEnvironmentFile -Path ([string]$Settings.connectionEnvironmentPath)
+    $environment = @{}
+    foreach ($property in @(
+        "hostEnvironmentVariable",
+        "portEnvironmentVariable",
+        "usernameEnvironmentVariable",
+        "passwordEnvironmentVariable"
+    )) {
+        $variableName = [string]$Settings.$property
+        if ($variableName -and $values.ContainsKey($variableName)) {
+            $environment[$variableName] = [string]$values[$variableName]
+        }
+    }
+    $environment[[string]$Settings.databaseEnvironmentVariable] = $DatabaseName
+    return $environment
+}
+
+function Initialize-FactoryTestDatabase {
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [ValidateSet("worker", "integrator", "release")][string]$Scope,
+        [string]$TaskId = "",
+        [string]$DatabaseName = ""
+    )
+
+    $settings = Get-FactoryTestDatabaseSettings -Config $Config -RepositoryRoot $RepositoryRoot
+    if ($null -eq $settings) {
+        return [pscustomobject]@{ enabled = $false; name = $null; environmentVariable = $null; created = $false }
+    }
+
+    $name = Get-FactoryTestDatabaseName -Settings $settings -Scope $Scope -TaskId $TaskId
+    if ($DatabaseName) {
+        if ($Scope -eq "worker") {
+            if (-not (Test-FactoryWorkerTestDatabaseName -Settings $settings -TaskId $TaskId -DatabaseName $DatabaseName)) {
+                throw "Refusing to initialize unexpected worker test database '$DatabaseName'."
+            }
+        } elseif ($DatabaseName -cne $name) {
+            throw "Refusing to initialize unexpected test database '$DatabaseName'."
+        }
+        $name = $DatabaseName
+    }
+    $exists = Invoke-FactoryPostgresMaintenance -Settings $settings -Sql "SELECT 1 FROM pg_database WHERE datname = '$name'"
+    $created = $false
+    if (-not ([string]$exists.stdout).Trim()) {
+        try {
+            $null = Invoke-FactoryPostgresMaintenance -Settings $settings -Sql "CREATE DATABASE $name"
+            $created = $true
+        } catch {
+            # A concurrent idempotent initializer may win the create race.
+            $recheck = Invoke-FactoryPostgresMaintenance -Settings $settings -Sql "SELECT 1 FROM pg_database WHERE datname = '$name'"
+            if (-not ([string]$recheck.stdout).Trim()) { throw }
+        }
+    }
+
+    return [pscustomobject]@{
+        enabled = $true
+        name = $name
+        environmentVariable = [string]$settings.databaseEnvironmentVariable
+        created = $created
+    }
+}
+
+function Remove-FactoryTestDatabase {
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [ValidateSet("worker", "integrator", "release")][string]$Scope,
+        [string]$TaskId = "",
+        [string]$DatabaseName = ""
+    )
+
+    $settings = Get-FactoryTestDatabaseSettings -Config $Config -RepositoryRoot $RepositoryRoot
+    if ($null -eq $settings) {
+        if ($DatabaseName) {
+            throw "Task records isolated test database '$DatabaseName', but testDatabaseIsolation is disabled. Re-enable its configuration before cleanup."
+        }
+        return [pscustomobject]@{ enabled = $false; name = $null; removed = $false; removedNames = @() }
+    }
+    if (-not $DatabaseName) {
+        return [pscustomobject]@{ enabled = $true; name = $null; removed = $false; removedNames = @() }
+    }
+
+    $expected = Get-FactoryTestDatabaseName -Settings $settings -Scope $Scope -TaskId $TaskId
+    $legacyExpected = if ($Scope -eq "worker") {
+        Get-FactoryTestDatabaseName -Settings $settings -Scope worker -TaskId $TaskId -LegacyWorkerLength
+    } else { $expected }
+    if ($DatabaseName -cne $expected -and $DatabaseName -cne $legacyExpected) {
+        throw "Refusing to drop unexpected test database '$DatabaseName'; expected '$expected'."
+    }
+
+    $removedNames = New-Object System.Collections.Generic.List[string]
+    if ($Scope -eq "worker") {
+        $escapedBase = [regex]::Escape($DatabaseName)
+        $siblings = Invoke-FactoryPostgresMaintenance -Settings $settings -Sql "SELECT datname FROM pg_database WHERE datname ~ '^${escapedBase}_test_[0-9]+$' ORDER BY datname"
+        foreach ($sibling in @(([string]$siblings.stdout) -split '[\r\n]+' | Where-Object { $_ })) {
+            $name = ([string]$sibling).Trim()
+            if ($name -cnotmatch "^${escapedBase}_test_[0-9]+$") {
+                throw "PostgreSQL returned an unexpected parallel test database '$name'."
+            }
+            $null = Invoke-FactoryPostgresMaintenance -Settings $settings -Sql "DROP DATABASE $name WITH (FORCE)"
+            $removedNames.Add($name)
+        }
+    }
+
+    $exists = Invoke-FactoryPostgresMaintenance -Settings $settings -Sql "SELECT 1 FROM pg_database WHERE datname = '$DatabaseName'"
+    if (([string]$exists.stdout).Trim()) {
+        $null = Invoke-FactoryPostgresMaintenance -Settings $settings -Sql "DROP DATABASE $DatabaseName WITH (FORCE)"
+        $removedNames.Add($DatabaseName)
+    }
+    return [pscustomobject]@{
+        enabled = $true
+        name = $DatabaseName
+        removed = $removedNames.Count -gt 0
+        removedNames = @($removedNames.ToArray())
+    }
+}
+
+function Get-FactoryOrphanedWorkerTestDatabases {
+    param(
+        [Parameter(Mandatory = $true)]$Settings,
+        [object[]]$Tasks = @()
+    )
+
+    $escapedPrefix = [regex]::Escape([string]$Settings.databasePrefix)
+    # Catalog OIDs provide a useful creation-order approximation; PostgreSQL
+    # does not record a database creation timestamp.
+    $listed = Invoke-FactoryPostgresMaintenance -Settings $Settings -Sql "SELECT datname FROM pg_database WHERE datname ~ '^${escapedPrefix}_worker_[a-z0-9_]+$' ORDER BY oid, datname"
+    $activeBases = New-Object System.Collections.Generic.List[string]
+    foreach ($task in $Tasks) {
+        if ([string]$task.status -in @("done", "rejected")) { continue }
+        $taskId = [string]$task.id
+        if (-not $taskId) { continue }
+        $current = Get-FactoryTestDatabaseName -Settings $Settings -Scope worker -TaskId $taskId
+        $activeBases.Add($current)
+        $legacy = Get-FactoryTestDatabaseName -Settings $Settings -Scope worker -TaskId $taskId -LegacyWorkerLength
+        if ($legacy -cne $current) { $activeBases.Add($legacy) }
+    }
+    $orphans = New-Object System.Collections.Generic.List[string]
+    foreach ($line in @(([string]$listed.stdout) -split '[\r\n]+' | Where-Object { $_ })) {
+        $name = ([string]$line).Trim()
+        if ($name -cnotmatch "^${escapedPrefix}_worker_[a-z0-9_]+$") {
+            throw "PostgreSQL returned an unexpected worker database '$name'."
+        }
+        $owned = $false
+        foreach ($base in $activeBases) {
+            if ($name -cmatch "^$([regex]::Escape($base))(?:_test_[0-9]+)?$") {
+                $owned = $true
+                break
+            }
+        }
+        if (-not $owned) { $orphans.Add($name) }
+    }
+    return $orphans.ToArray()
+}
+
+function Test-FactorySamePath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Left,
+        [Parameter(Mandatory = $true)][string]$Right
+    )
+
+    try {
+        $leftFull = [IO.Path]::GetFullPath($Left).TrimEnd('\', '/')
+        $rightFull = [IO.Path]::GetFullPath($Right).TrimEnd('\', '/')
+        return $leftFull.Equals($rightFull, [StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Test-FactoryPathWithin {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Parent
+    )
+
+    try {
+        $pathFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+        $parentFull = [IO.Path]::GetFullPath($Parent).TrimEnd('\', '/')
+        $prefix = $parentFull + [IO.Path]::DirectorySeparatorChar
+        return $pathFull.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Test-FactoryTerminalAgentRow {
+    param([Parameter(Mandatory = $true)]$Row)
+
+    # Claude can report a completed turn (done/idle) while its background
+    # process still owns the conversation. A reported PID must be stopped or
+    # attached through Claude before attempting to resume that conversation.
+    if ($null -ne $Row.PSObject.Properties["pid"] -and [long]$Row.pid -gt 0) {
+        return $false
+    }
+    $terminal = @("done", "stopped", "failed")
+    $state = if ($null -ne $Row.PSObject.Properties["state"]) { [string]$Row.state } else { "" }
+    $status = if ($null -ne $Row.PSObject.Properties["status"]) { [string]$Row.status } else { "" }
+    return $state -in $terminal -or $status -in $terminal
+}
+
+function Get-FactoryClaudeAgentRows {
+    param([Parameter(Mandatory = $true)][string]$ClaudeCommand)
+
+    $result = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @("agents", "--json", "--all")
+    if ($result.exitCode -ne 0) {
+        throw "Failed to query Claude background sessions: $($result.output)"
+    }
+    if (-not $result.stdout) { return @() }
+    return @(($result.stdout | ConvertFrom-Json -DateKind String) | ForEach-Object { $_ })
+}
+
+function Stop-FactoryClaudeSessionAndWait {
+    param(
+        [Parameter(Mandatory = $true)][string]$ClaudeCommand,
+        [Parameter(Mandatory = $true)][string]$BackgroundId,
+        [int]$TimeoutMilliseconds = 5000
+    )
+
+    $stopResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @("stop", $BackgroundId)
+    if ($stopResult.exitCode -ne 0) {
+        throw "Failed to stop background session '$BackgroundId': $($stopResult.output)"
+    }
+
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
+    do {
+        $rows = @(Get-FactoryClaudeAgentRows -ClaudeCommand $ClaudeCommand)
+        $row = @($rows | Where-Object {
+            $null -ne $_.PSObject.Properties["id"] -and
+            [string]$_.id -eq $BackgroundId
+        } | Select-Object -First 1)
+        if ($row.Count -eq 0) { return }
+        $hasPid = (
+            $null -ne $row[0].PSObject.Properties["pid"] -and
+            [long]$row[0].pid -gt 0
+        )
+        if (-not $hasPid -and (Test-FactoryTerminalAgentRow -Row $row[0])) { return }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+
+    throw "Background session '$BackgroundId' is still live after $TimeoutMilliseconds ms and may still hold its worktree."
+}
+
+function Remove-FactoryAgentSessionRow {
+    param(
+        [Parameter(Mandatory = $true)][string]$ClaudeCommand,
+        [Parameter(Mandatory = $true)][string]$BackgroundId
+    )
+
+    $removeResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @("rm", $BackgroundId)
+    if ($removeResult.exitCode -eq 0) {
+        return [pscustomobject]@{ id = $BackgroundId; removed = $true; alreadyGone = $false; warning = $null }
+    }
+
+    try {
+        $stillPresent = @(
+            Get-FactoryClaudeAgentRows -ClaudeCommand $ClaudeCommand |
+                Where-Object {
+                    $null -ne $_.PSObject.Properties["id"] -and
+                    [string]$_.id -eq $BackgroundId
+                }
+        ).Count -gt 0
+        if (-not $stillPresent) {
+            return [pscustomobject]@{ id = $BackgroundId; removed = $true; alreadyGone = $true; warning = $null }
+        }
+    } catch {
+        # Preserve the original rm failure below; the verification query is best effort.
+    }
+
+    $detail = if ($removeResult.output) { $removeResult.output } else { "exit code $($removeResult.exitCode)" }
+    return [pscustomobject]@{
+        id = $BackgroundId
+        removed = $false
+        alreadyGone = $false
+        warning = "Agent View session '$BackgroundId' could not be removed: $detail"
+    }
+}
+
+function Remove-FactoryTaskAgentSessions {
+    <#
+    Removes only background Agent View rows owned by one factory task. `claude
+    rm` removes the Agent View index row but, as verified with Claude Code
+    2.1.228, leaves the JSONL transcript under ~/.claude/projects intact.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ClaudeCommand,
+        [Parameter(Mandatory = $true)][string]$TaskId,
+        [string]$Worktree = "",
+        [string]$KeepId = "",
+        [AllowNull()]$Session = $null
+    )
+
+    $recordedId = [string](Get-FactoryNestedValue $Session 'id' '')
+    $recordedSessionId = [string](Get-FactoryNestedValue $Session 'sessionId' '')
+    $safeTaskId = ConvertTo-FactoryTaskArtifactName -TaskId $TaskId
+    $attemptLeafPattern = '^worker-' + [regex]::Escape($safeTaskId) + '-a[1-9][0-9]*$'
+    $worktreeParent = if ($Worktree) { [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Worktree).TrimEnd('\', '/')) } else { '' }
+    $separator = ' ' + [char]0x00B7 + ' '
+    $orchestratorPattern = '^(?:Claude Factory Orchestrator|Factory(?: |' + [regex]::Escape($separator) +
+        ')[A-Za-z][A-Za-z0-9_-]{0,31})(?: \([1-9][0-9]*\))?$'
+    $candidates = @()
+    foreach ($row in @(Get-FactoryClaudeAgentRows -ClaudeCommand $ClaudeCommand)) {
+        $kind = if ($null -ne $row.PSObject.Properties["kind"]) { [string]$row.kind } else { "" }
+        if ($kind -ne "background") { continue }
+        if ($null -eq $row.PSObject.Properties["id"] -or -not [string]$row.id) { continue }
+
+        $rowId = [string]$row.id
+        if ($KeepId -and $rowId -eq $KeepId) { continue }
+        $rowName = if ($null -ne $row.PSObject.Properties["name"]) { [string]$row.name } else { "" }
+        if ($rowName -cmatch $orchestratorPattern) { continue }
+        $rowCwd = if ($null -ne $row.PSObject.Properties["cwd"]) { [string]$row.cwd } else { "" }
+        $matchesWorktree = [bool]($Worktree -and $rowCwd -and (Test-FactorySamePath -Left $rowCwd -Right $Worktree))
+        $matchesPreviousAttempt = $false
+        if ($worktreeParent -and $rowCwd -and -not $matchesWorktree) {
+            $rowPath = [IO.Path]::GetFullPath($rowCwd).TrimEnd('\', '/')
+            $rowParent = [IO.Path]::GetDirectoryName($rowPath)
+            $matchesPreviousAttempt = $rowParent -and
+                (Test-FactorySamePath -Left $rowParent -Right $worktreeParent) -and
+                [IO.Path]::GetFileName($rowPath) -cmatch $attemptLeafPattern
+        }
+        $rowSessionId = [string](Get-FactoryNestedValue $row 'sessionId' '')
+        $matchesIdentity = ($recordedId -and $rowId -eq $recordedId) -or
+            ($recordedSessionId -and $rowSessionId -eq $recordedSessionId)
+        # Labels and task IDs can repeat across factories. A display-name
+        # match alone must never authorize stopping a different repository's
+        # worker. Path comparison works even after the worktree is removed.
+        if ($Worktree -and $rowCwd -and -not $matchesWorktree -and -not $matchesPreviousAttempt) { continue }
+        if ($matchesWorktree -or $matchesPreviousAttempt -or $matchesIdentity) { $candidates += $row }
+    }
+
+    $stopped = @()
+    $removed = @()
+    $alreadyGone = @()
+    $stopFailures = @()
+    $removeFailures = @()
+
+    # Stop every live process before removing any Agent View row. If a process
+    # survives, callers can abort before touching the worktree.
+    foreach ($row in @($candidates)) {
+        $hasPid = $null -ne $row.PSObject.Properties["pid"] -and [long]$row.pid -gt 0
+        if (-not $hasPid -and (Test-FactoryTerminalAgentRow -Row $row)) { continue }
+        $rowId = [string]$row.id
+        try {
+            Stop-FactoryClaudeSessionAndWait -ClaudeCommand $ClaudeCommand -BackgroundId $rowId
+            $stopped += $rowId
+        } catch {
+            $stopFailures += [pscustomobject]@{ id = $rowId; warning = $_.Exception.Message }
+        }
+    }
+
+    if ($stopFailures.Count -eq 0) {
+        foreach ($row in @($candidates)) {
+            $rowId = [string]$row.id
+            $result = Remove-FactoryAgentSessionRow -ClaudeCommand $ClaudeCommand -BackgroundId $rowId
+            if ($result.removed) {
+                $removed += $rowId
+                if ($result.alreadyGone) { $alreadyGone += $rowId }
+            } else {
+                $removeFailures += [pscustomobject]@{ id = $rowId; warning = [string]$result.warning }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        matchedAgentSessions = @($candidates | ForEach-Object { [string]$_.id })
+        stoppedAgentSessions = @($stopped)
+        removedAgentSessions = @($removed)
+        alreadyGoneAgentSessions = @($alreadyGone)
+        stopFailures = @($stopFailures)
+        removeFailures = @($removeFailures)
+        warnings = @(@($stopFailures) + @($removeFailures) | ForEach-Object { [string]$_.warning })
+    }
+}
+
+function Test-FactoryPathInsideRoot {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Root
+    )
+
+    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd(
+        [IO.Path]::DirectorySeparatorChar,
+        [IO.Path]::AltDirectorySeparatorChar
+    )
+    $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd(
+        [IO.Path]::DirectorySeparatorChar,
+        [IO.Path]::AltDirectorySeparatorChar
+    )
+    return $fullPath.StartsWith(
+        $fullRoot + [IO.Path]::DirectorySeparatorChar,
+        [StringComparison]::OrdinalIgnoreCase
+    )
+}
+
+function Resolve-FactorySyncGit {
+    $candidate = ([string]$env:CLAUDE_FACTORY_REAL_GIT).Trim()
+    if ($candidate) {
+        $candidate = [IO.Path]::GetFullPath($candidate)
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            throw "CLAUDE_FACTORY_REAL_GIT does not identify an existing file: $candidate"
+        }
+    } else {
+        $commandName = if ($env:OS -eq "Windows_NT") { "git.exe" } else { "git" }
+        $resolved = Get-Command $commandName -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $candidate = if ([string]$resolved.Source) { [string]$resolved.Source } else { [string]$resolved.Path }
+    }
+    if (-not $candidate -or ($env:OS -eq "Windows_NT" -and [IO.Path]::GetExtension($candidate) -ne ".exe")) {
+        throw "Authorized sync requires a real Git executable, not a command shim."
+    }
+    $version = Invoke-FactoryNativeProcess -Command $candidate -Arguments @("--version")
+    if ([int]$version.exitCode -ne 0 -or [string]$version.stdout -notmatch '^git version\s+') {
+        throw "Authorized sync could not verify the configured Git executable '$candidate'."
+    }
+    return [IO.Path]::GetFullPath($candidate)
+}

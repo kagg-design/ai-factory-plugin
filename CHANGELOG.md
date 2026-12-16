@@ -1,0 +1,397 @@
+# Changelog
+
+## Unreleased — 4.0.0
+
+- Group changed files and highlight fixture paths in task inspection; ask
+  workers and reviewers for a verified example when one exists.
+- Add read-only recent Factory attention stats; retain approval source and
+  review-to-GO timestamps in new completed archive rows without rewriting old history.
+
+- Require PowerShell 7.6+ for all runtime entrypoints, hooks, child processes,
+  scheduled actions and tests; remove the Windows PowerShell dependency.
+  Preserve ISO date strings, old plan/approval identities and prerequisite
+  fingerprints. Handle hidden ancestors without weakening reparse checks.
+  Add native verified supersession for repairs covered by an installed change.
+
+- Import the current working context of existing ROCKs without restarting their
+  completed tasks. Preserve full sources and human holds, baseline native
+  history and reconcile once per goal under the shared coordinator mutex.
+
+- Hand Factory defects directly to a shared event-driven Codex repair queue.
+  Deduplicate cross-project reports, bound attempts, preserve isolated evidence,
+  independently run tests and return an immutable candidate for development
+  review without installing it or changing application factories.
+
+- Let the shared ROCK coordinator publish through its existing Asana access
+  after affected factories approve or correct the exact proposal. Native events
+  replace an external chat publisher; fail-closed tool guards and actual readback
+  protect claims, human instructions and duplicate delivery.
+- Complete ordinary Asana `factory add` sources through the existing factory
+  orchestrator after native done and matching publication evidence. Retain local
+  worker communication and record an idempotent source completion receipt.
+
+- Add native per-repository security gates and summary-only DONE reporting,
+  escaped-defect metrics and a Monday 09:00 installer. Verify Taken claims,
+  isolate default-board repo routing, start fresh on re-Ready, require recorded
+  operator merge confirmation for each SHA, invalidate results after guarded amend,
+  stop stalled workers, and redact credentials from copied worktree environments.
+
+- Normalize JSON-backed timestamps before comparison or process-identity
+  checks, so PowerShell 7 `DateTime` deserialization and non-US cultures cannot
+  block publication CI or misclassify live scheduler, preview, and Codex
+  processes. CI journal timestamps remain invariant ISO-8601 UTC across
+  Windows PowerShell 5.1 and PowerShell 7.
+- Default worker verification to targeted regression tests and relevant
+  analyzers after safe sync; retain full local checks on native publication.
+- Observe exact GitHub push SHAs asynchronously, expose CI separately in status,
+  and report failures through the attention journal. Pending CI does not hold
+  the test lane; known failures block new publications until a successful rerun
+  or explicit audited `factory ci acknowledge` decision. Workflows are unchanged.
+
+- Allow absent database variables in daemon-hosted workers while retaining
+  ledger/foreign-database/task-ID checks. Ignore stale prompt pointers, require
+  explicit database pins for visible PHP test commands, and report expected and
+  actual values with process provenance on guard refusals.
+
+- Restart registered Claude background orchestrators with native `respawn`
+  instead of `--bg --resume`, which can fork their conversations. Require saved
+  history before respawning, wait through transient startup UUIDs, and recover
+  uncertain respawns without launching another process.
+- Start normal Claude orchestrators in the background and attach in the same
+  terminal, so Agent View navigation does not migrate a foreground session or
+  stop its monitors. Verify the native conversation UUID before attachment;
+  retain a launch receipt for uncertain outcomes instead of creating duplicates.
+- Recognize numbered Claude orchestrators and their saved UUID when attaching
+  or restarting. Recover newer copies instead of resuming obsolete history,
+  and remove superseded completed Agent View rows without deleting transcripts.
+- Hardened parallel execution: unparseable Composer fingerprints fall back to
+  installation; test leases require a durable explicit owner and never reclaim
+  before TTL; worker environments are task-scoped and mismatches fail closed.
+  Verified publication cleanup stops resident sessions and retains a cleanup-only
+  recovery state on failure. Malformed result envelopes include a bounded preview
+  and request report correction without discarding work or bypassing validation.
+- Added file-first local intake: `factory new <file> [title]` snapshots a UTF-8
+  specification verbatim and defaults its title to the filename stem. An
+  optional short title overrides it; inline text, blank workers, and `--auto`
+  remain supported. Invalid file input leaves the task queue unchanged.
+- Treat Claude sessions with a reported PID as resident even when their turn
+  state is `done`. `factory start` attaches the existing orchestrator, while
+  `factory restart` stops it before resuming the saved conversation with the
+  updated executable; a failed stop prevents the resume.
+- Made a matching task commit and validated worker result authoritative over a
+  resident Claude worker row. Such tasks now release their coding slot, appear
+  as ready for review, and permit review or explicit session release, while
+  live interactive and unvalidated workers remain protected.
+- Made scheduler child calls use atomic result/error files instead of redirected
+  parent pipes, so detached Codex descendants cannot hold a tick open and one
+  cycle can fill every free coding slot. Sanctioned sync now resolves a
+  verified real Git executable after lease/worktree validation while the worker
+  Git shim continues to deny direct rebase. Failed rework launches retain their
+  validated commit, result, worktree, and undelivered instructions for a narrow
+  `factory retry` recovery; ordinary validated failures remain non-retryable.
+- Added a durable, revisioned Codex attention bridge over the Factory-managed
+  shared app-server. New AI-actionable edges create one continuation turn and
+  persist acknowledgement across restarts; human GO decisions stay manual by
+  default, with explicit private `orchestrator.autoGoApprovedReviews` opt-in.
+  `factory wait --cursor <revision>` exposes the same edge journal to stateless
+  consumers without replaying acknowledged default waits.
+- Split status/doctor diagnostics into scheduler health, native runnable work,
+  AI actions, human decisions, and blocked task reasons. Added an optional
+  per-repository isolated-test setup hook whose attested WordPress root, config,
+  exact candidate code path, and restricted environment are validated and
+  applied to integration/release commands; shared-checkout attestations fail
+  closed.
+- Replaced the Codex orchestrator's one-shot app-server/direct-resume split
+  with one persistent loopback app-server per Factory runtime home. Terminal
+  orchestrators now attach through `codex --remote`, Remote is enabled on the
+  same server for phone access, legacy app-backed identities upgrade in place,
+  and PID/start-time records prevent accidental process reuse. Added `factory
+  agents` plus explicit `factory codex-server status|start|stop|restart`
+  lifecycle commands and WebSocket-backed integration coverage.
+- Kept the native scheduler alive when its loop-state or heartbeat bookkeeping
+  cannot acquire the project state mutex: skipped telemetry is logged as a
+  transient `loop-error`, backoff continues, and the next successful tick
+  persists the pending failure. Task cleanup now claims an explicit `cleaning`
+  state under a short lock, performs session/database/Git/filesystem work
+  unlocked, and briefly re-locks to record a complete or partial result.
+  Interrupted cleanup attempts can be resumed without republishing.
+- Added development-only publication: an empty `productionBranch` now makes
+  review, direct approval, integration, verification, and cleanup operate only
+  on the configured development branch, without fetching or pushing a
+  production ref or touching the release worktree.
+- Removed runtime migration's dependency on the ambient `Get-FileHash` cmdlet;
+  copy verification now uses Factory's module-independent SHA-256 helper.
+  Config migration also preserves missing JSON array defaults as arrays under
+  Windows PowerShell 5.1 instead of serializing them as `{ value, Count }`.
+- Made the Codex orchestrator app-backed and remotely visible. `factory start
+  -Agent codex` creates a named, project-rooted task through the experimental
+  app-server protocol, exposes it in Codex Desktop and connected phone clients,
+  persists and validates its exact thread identity before later resumes,
+  migrates a legacy standalone identity once, and archives a partially created
+  thread when bootstrap fails instead of persisting a broken replacement.
+- Added `factory restart` for update-safe orchestrator replacement. It finds
+  the current repository's Claude orchestrator without an operator-supplied
+  Agent View ID, stops only matching background rows, resumes the exact stored
+  conversation with the current CLI executable, and leaves scheduler, workers,
+  tasks, worktrees, and previews intact. Stored terminal rows are no longer
+  selected for reattachment.
+- Move fresh factory runtime outside Git worktrees by default while preserving
+  automatic legacy discovery; add guarded, SHA-256-verified `factory runtime
+  migrate`, placement diagnostics, repository cleanup instructions, scoped
+  cleanup path guards, and state-mutex owner/slow-hold telemetry.
+- Recover scheduler display after transient tick failures, avoid treating a live
+  retrying scheduler as dead, distinguish AI `REVIEW` from human `GO` in status
+  and native waits, reclaim a test lane immediately when its holder processes
+  are proven dead, and persist removal of phantom waiter PIDs.
+- Added launch-liveness recovery and a native operator signal. Sessionless
+  `starting`/`planning` tasks no longer consume worker capacity, launches carry
+  ownership timestamps and fail after a configurable timeout, and native
+  `retry` can requeue an abandoned launch. `factory wait` blocks on atomic state
+  until a real operator action is ready, while a live worker that has just
+  produced an `awaiting-review` result remains in `WAITING`. Scheduler failures
+  now retain their detection time and status prints the exact recovery command.
+  Enqueue wakes the scheduler asynchronously, and synchronization keeps Git,
+  dependency, and validation work outside the global state mutex.
+- Made the serialized test lease culture-safe and fail-closed: round-trip UTC
+  timestamps no longer turn into locale-dependent dates, unreadable heartbeats
+  are never reclaimed, a live holder PID prevents reclaim, and heartbeat PID,
+  progress, and failure logs are visible to status and doctor. Worktree create,
+  reset, merge, and sync operations now install changed Composer/npm locks in
+  place while skipping matching installs and refusing batch mutation beneath a
+  live worker. Configured check commands run verbatim; inferred Laravel suites
+  use an explicit 1–5 process bound. Sync preparation is pinned to the fetched
+  development SHA and re-rebases when it moves. Runtime-blocked workers are
+  visible immediately and time out of coding capacity with an actionable
+  reason.
+- Made worker envelope capture deterministic: the first standalone result or
+  plan marker wins, nested JSON braces are parsed correctly, and malformed
+  marker JSON reaches the task error. Completed tasks now derive authoritative
+  changed paths from the validated commit; worker-reported differences are
+  retained as bounded missing/extra diagnostics instead of rejecting clean
+  commits, including rename commits.
+- Added `factory rotate` for safe orchestrator context rollover. It creates a
+  deterministic private handoff, preserves all durable Factory work and the
+  previous resumable session, and makes the next normal Claude or Codex start
+  activate a fresh conversation; `status` and `cancel` manage pending rotation.
+- Replaced opaque pipeline merge subjects containing transient worktree refs and
+  raw SHAs with task-aware development/production messages. Connector merges
+  retain the originally supplied URL, local merges use source identity without
+  exposing `factory://`, production names what it promotes, and UTF-8 message
+  files preserve non-ASCII titles under Windows PowerShell 5.1.
+- Separated scheduler process control from factory permission: `stop`/`start`
+  now preserve `active` and `paused`, while `pause`/`resume` own suspension.
+  Starting into an explicit pause returns a warning, and scheduler/status views
+  mark paused runnable work as actionable instead of healthy idle.
+- Made the native scheduler observable during long work: status now reports the
+  active operation, task, start time, and refreshed heartbeat; start/resume
+  refuse duplicate ownership; JSONL tick and error logs record normal and fatal
+  exits; doctor and status surface failed schedulers with runnable work. Pipeline
+  test records now preserve the exact command and exit code, keep only a bounded
+  ANSI-free diagnostic tail in state, and link to the full output beside the
+  task event artifacts.
+- Made rework deliverable by closing the old worker, queuing a fresh attempt,
+  and embedding review findings plus the retained commit in its durable prompt.
+  Reconciliation now marks vanished sessions stopped without falsifying
+  `lastSeenAt`, preserves operator/artifact-owned states, and exposes explicit
+  stale-session `release` recovery. Conflicting syncs can adopt a manually
+  resolved clean one-commit HEAD; optional sync-report fields are StrictMode
+  safe. The worker Git guard allows read-only `merge-*`, cherry-pick, and revert
+  while naming blocked mutating commands. Cleanup is now a separate retryable
+  post-publication stage, JSON replacement is atomic with read retries, and
+  preview stop verifies all worktree-referencing process trees are gone.
+- Prepared both immutable publication candidates before pushing and now run
+  their integration and release check sets concurrently in separate processes
+  and isolated test databases. The scheduler still re-fetches reviewed bases,
+  pushes the exact tested development and production candidates sequentially
+  without force, and verifies both remotes. Existing schedulers hot-load this
+  pipeline for each approved task, so no factory restart is required.
+- Invalidated immutable publication plans after an integration or production
+  failure. Status now directs the operator to a fresh review, while ordinary
+  `go`, `go --direct`, and the integrator reject stale failed plans. Recording
+  the replacement review clears the active failure marker; the diagnosis stays
+  visible until that explicit replacement. Native `go` output now states that
+  publication is asynchronous and prints the exact `factory inspect`
+  monitoring command.
+- Added side-effect-free publication readiness checks for direct approval.
+  Status now advertises `go --direct` only when the task and private
+  publication settings are ready, the command fails early with concise
+  actionable blockers, and `factory doctor` reports publication readiness as
+  a non-fatal warning when automatic push, promotion, or trusted checks are
+  unavailable.
+- Made local worker sessions recognizable in Agent View. Their display names
+  now use the task's stable eight-character nonce plus the operator-supplied
+  title, omit the timestamp and redundant filesystem artifact hash, preserve
+  Unicode letters, and keep the 64-character limit. Orchestrator skills must
+  pass `factory new` text verbatim and reject an unexpected `Untitled local
+  task` handoff.
+- Made `-Agent` select the complete Factory runtime: `factory start` defaults
+  to Claude for both orchestrator and new workers, while `factory start -Agent
+  codex` bootstraps or resumes a dedicated Codex orchestrator and uses Codex for
+  new workers. Claude and Codex keep separate private conversation identities,
+  share the per-project single-orchestrator lock, and use one canonical Factory
+  protocol through a linked user-level Codex skill without target-repository
+  files. Codex accepts `factory review <id>` and other natural Factory commands;
+  `$factory` is not an operator command.
+- Added an extensionless Bash-compatible `factory` launcher so Claude Code's
+  `!factory ...` direct shell commands reach the native PowerShell CLI instead
+  of failing with `factory: command not found`.
+- Added native single-active browser preview with `factory preview <task-id>`.
+  It runs configurable Laravel and Vite processes from the exact worker
+  worktree on loopback-only dynamic ports, opens or reuses the URL, switches
+  tasks by stopping the previous process trees, records PID/start-time/log
+  identity, safely reuses matching dependencies, and cleans Vite/dependency
+  artifacts on stop. Approval, rejection, task/project cleanup, purge, and
+  factory stop now shut preview down before integration or removal.
+- Added the initial private per-project worker runtime selection with `factory
+  start -Agent claude|codex`. Codex workers use the
+  supported `codex exec --json` session contract, isolated worktrees and test
+  databases, PID-aware reconciliation, a prohibited-operation Git proxy,
+  capture-aware interactive resume, doctor/status visibility, and guarded
+  archive/delete lifecycle handling. Codex threads remain outside Claude Agent
+  View and can be browsed with `codex resume --all --include-non-interactive`.
+- Added native `factory go <task-id> --direct` for explicit operator approval
+  without a separate AI code-review turn. Direct approval records an audited
+  mode while preserving exact-SHA, clean-worktree, current-base, worker-check,
+  trusted-command, immutable-plan, isolated-test, and no-force push
+  safeguards. It refuses to override known `changes-required` or `blocked`
+  reviews.
+- Added native `factory new [--auto] [text]` intake for operator-authored work.
+  It creates collision-safe `local:...` tasks without Asana, AI normalization,
+  or an intermediate JSON file; empty interactive tasks wait for instructions
+  in their worker conversation, while `--auto` requires a concrete brief.
+  Status output identifies the local source without exposing its internal URI.
+- Added a source-neutral native intake boundary. Asana is now read-only from
+  the orchestrator: AI fills a versioned normalized envelope, while native code
+  validates identity and content, deduplicates under the state lock, atomically
+  inserts tasks, and wakes the scheduler. Added `factory add --file
+  <task.json>`, state v6 source migration, synthetic intake coverage, and
+  operator documentation for future adapters.
+- Added a formal exact-SHA review contract and native `factory go` publication
+  pipeline. Reviews now pin both remote bases, trusted integration/release
+  commands, and a plan hash; the native scheduler prepares both candidates,
+  checks them concurrently, pushes development and production sequentially
+  without force, verifies reachability, and runs guarded cleanup without an AI
+  integration turn.
+- Replaced recurring AI cron polling with one hidden native PowerShell scheduler
+  per repository. It reconciles workers, fills capacity, records heartbeat and
+  bounded backoff, starts with the orchestrator, and sleeps without model calls.
+  Added unified
+  `factory start`, `paths`, `config`, scheduler/control, and guarded project
+  `purge` commands over the compatibility `.ps1` implementations.
+- Preserved UTF-8 across Windows PowerShell 5.1 hook stdin and redirected
+  Claude CLI output, added safe display-only repair for legacy CP437 mojibake,
+  and stopped review cards from presenting stale plan questions as reasons.
+- Added a native `factory` PowerShell CLI for deterministic reads plus `hold`,
+  confirmed `reject`, safe `cleanup`, and concurrency changes, including direct
+  `!factory ...` use from the orchestrator and continuous-tree output. Contextual
+  Tab completion now exposes canonical commands and saved task IDs, while
+  `factory completion` diagnoses or enables PSReadLine menu completion without
+  editing the user's profile.
+- Added opt-in PostgreSQL test-database isolation: every worker task receives a
+  deterministic private database through its process environment, integration
+  and release commands have separate databases, and final cleanup/rejection
+  drops worker databases only after their sessions stop.
+- Removed every completed attempt of a closed task from Agent View during
+  `answer`, `reject`, and `cleanup`; fallback-launch strays are now removed
+  immediately. Cleanup verifies live processes are gone before touching their
+  worktrees, preserves JSONL transcripts, and reports per-ID `claude rm`
+  failures without rolling back `done` state.
+- Reused one exact per-repository orchestrator conversation across repeated
+  startup, attaching its Agent View row or resuming its stored UUID, with
+  explicit `-New` replacement semantics.
+- Required `/factory status` task nodes and completed history to show both the
+  untruncated task title and full canonical source URL.
+- Removed completed worker sessions from Claude Agent View after successful
+  `/factory cleanup`, with non-destructive warning behavior if session removal
+  is unavailable.
+- Added version-scoped inline-agent and additive system-prompt-file fallbacks
+  for Claude Code releases that cannot resolve agents with `--bg --agent`,
+  including verified stray-session shutdown, positive Agent View confirmation,
+  per-path capability caching, and audited frontmatter deviations.
+- Added PowerShell 5.1-safe native argument quoting and replaced `Get-FileHash`
+  with .NET SHA-256 so worker launch is independent of ambient `PSModulePath`.
+- Extended `/factory doctor` with PowerShell and worker-resolution diagnostics,
+  and made the worker Git guard fail closed when its safety payload cannot be
+  parsed.
+- Changed `/factory reject` into a confirmed final discard that stops the
+  worker, removes its worktree, branch, and private runtime metadata, and
+  forgets the task; added `--yes` and artifact-preserving `--keep` modes.
+- Redesigned `/factory status` as one continuous Unicode workflow tree with
+  exact next commands, state filters, explicit session availability, hold
+  reasons, and completed history collapsed by default.
+- Persisted each full worker launch prompt as a private UTF-8 runtime file and
+  replaced the native command-line payload with a short file pointer.
+- Hardened session reconciliation against stale same-name Agent View rows and
+  made launch record the authoritative full session UUID when available.
+- Added recoverable machine-held sessions, `/factory answer`, and an idempotent
+  durable decisions file for relaunching retained worker worktrees.
+- Made missing `factory:worker` agent warnings fail closed instead of silently
+  running the default template.
+- Hardened cleanup so junctions and other reparse points are unlinked without
+  traversing external targets.
+
+- Added `/factory help [command]` with compact grouped guidance and per-command
+  details, and replaced the overflowing slash-command argument hint with the
+  short `help | <command>` form.
+- Added `/factory sync <task-id>` to rebase one validated task commit onto the
+  latest configured development branch in its existing worker worktree, rerun
+  checks, and record a new reviewable SHA without creating a preview worktree.
+- Added the recoverable `syncing` state so interrupted validation cannot be approved.
+- Added `/factory cleanup <task-id>` for verified removal of completed worker
+  worktrees and local branches, including Windows long-path residue handling.
+- Added `/factory add [--auto] <URLs>` as an explicit compatibility alias for
+  adding tasks; bare URLs remain an automatic-start compatibility form.
+- Added the per-repository `conversationLanguage` setting for orchestrator,
+  scheduler, and newly launched worker conversations while keeping code, logs,
+  commands, source quotations, and project documentation unchanged.
+- Named the lead Claude Code session `Claude Factory Orchestrator` so it is easy
+  to find in session and resume lists.
+- Renamed the product and internal plugin namespace from Asana Factory to Claude Factory.
+- Fixed Claude Code 2.1.218 background launches by ignoring benign stderr warnings,
+  removing the unsupported `--bg --session-id` combination, and reconciling the
+  current `sessionId/status/name/cwd` agent schema.
+- Made `-Repository` optional; `start-factory` now defaults to the current directory.
+- Exposed the public command as `/factory` through a bundled standalone skill loaded
+  by `start-factory.ps1`; no personal or target-repository files are installed.
+- Renamed internal components to `factory:worker` and `/factory:tick`.
+- Kept Asana as the current intake adapter pending the source-adapter redesign.
+
+## 3.0.0
+
+- Replaced one-shot worker subagents with first-class Claude Code background
+  sessions that can be opened, interrupted, and continued through Agent View or
+  `claude attach`.
+- Added interactive `start` and autonomous `start --auto` modes.
+- Added a read-only planning gate for interactive starts.
+- Added dynamic per-repository concurrency changes without stopping live
+  workers.
+- Added background session IDs, full session UUIDs, transcript persistence,
+  Stop-hook event capture, and Git-backed result reconciliation.
+- Added explicit `awaiting-review` and immutable-SHA `go` approval. Unapproved
+  worker results are never integrated.
+- Added `chat`, `transcript`, `review`, `hold`, `rework`, and `reject` workflows.
+- Silenced review-only queues by removing the recurring scheduler until new
+  work or approval reactivates it.
+- Added launcher support for `-Resume`, `-Continue`, and `-Model`.
+- Added `/asana:factory doctor` diagnostics for CLI, plugin, Git, runtime, Agent View, locks, scheduler, and Asana connectivity.
+- Added a per-repository launcher lock that prevents two factory lead sessions.
+- Added schema migration from v2 private runtime files without overwriting
+  repository-specific configuration.
+
+## 2.1.0
+
+- Shortened the plugin namespace from `/asana-factory:*` to `/asana:*`.
+- The primary command is now `/asana:factory`.
+- Expanded the English README with exact behavior and safety notes for
+  `start-factory.ps1` and `cleanup-project.ps1`.
+- Renamed the distributable package folder to `claude-asana-plugin`.
+
+## 2.0.0
+
+- Repackaged the factory as a self-contained Claude Code plugin.
+- Removed all installation into target repository `.claude` directories.
+- Added session-only loading through `--plugin-dir`.
+- Added external sibling worktree placement.
+- Added private per-repository runtime state and configuration.
+- Added safe runtime cleanup tooling.
+- Namespaced commands as `/asana:factory` and `/asana:factory-tick`.

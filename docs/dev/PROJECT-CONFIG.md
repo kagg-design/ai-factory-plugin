@@ -1,0 +1,559 @@
+# Project configuration
+
+Factory keeps one private `config.json` per repository. Run `factory paths` from
+the repository to find the selected file, or `factory config edit` to open it.
+The normal location is `%LOCALAPPDATA%\ClaudeFactory\projects\<project-key>`;
+older projects may still use `<plugin>\runtime\projects\<project-key>`. When
+both exist, the AppData project takes precedence. Do not put this file, IDs,
+paths, or credentials in an application repository.
+
+## How the file works
+
+`config.default.json` in the plugin is the complete default schema. A project
+file stores **overrides**, plus `version` and its own `repo` name. Factory merges
+missing object properties from the current defaults in memory. Arrays and scalar
+values replace their defaults as a whole; nested objects merge by property.
+An omitted value therefore follows future plugin defaults. Keep publication
+policy explicit when a production branch is configured.
+
+Initialization creates a small project file, upgrades `version`, and removes
+values identical to defaults. Atomic project-config writes do the same. It
+retains unknown keys except the retired fields listed below. If you manually
+edit a file, the next initialization will normalize its layout. `factory config
+edit` opens the selected private file; restart long-lived processes that must
+load a changed setting. `factory doctor` checks effective settings and
+publication readiness. Do not edit `state.json` to change configuration.
+
+Example for a repository that publishes directly to two branches:
+
+```json
+{
+  "version": 12,
+  "repo": "example-app",
+  "developmentBranch": "develop",
+  "productionBranch": "main",
+  "autoPushDevelopment": true,
+  "autoPromoteToProduction": true,
+  "productionMode": "merge-develop",
+  "allowUnrelatedDevelopCommitsToProduction": true,
+  "integrationTestCommands": ["composer test"],
+  "releaseTestCommands": ["composer test"]
+}
+```
+
+The example omits Asana and isolated database setup. `autoPushDevelopment`
+and `autoPromoteToProduction` default to `false`; a production branch alone
+does not enable publication. `productionMode: "merge-develop"` requires
+`allowUnrelatedDevelopCommitsToProduction: true`. Use `task-only` with `false`
+for publication limited to the task commit.
+
+## Reference
+
+Defaults below are those in schema version 12. The source of truth for exact
+default values and command arrays is `config.default.json`.
+
+| Keys | Default | Effect |
+| --- | --- | --- |
+| `version` | `12` | Schema version, maintained by Factory. |
+| `repo` | empty | This Factory's repository slug. It selects `repos.<repo>` and checks Asana ownership. |
+| `defaultRepo` | empty | Fallback for Asana tasks without a Repo header; distinct from `repo`. |
+| `remote`, `developmentBranch`, `productionBranch` | `origin`, `develop`, empty | Git remote and publication branches. Empty production branch means development only. |
+| `codingConcurrency`, `maxConcurrency` | `8`, `20` | Worker coding slots and the upper bound accepted by `factory concurrency`. The test lane remains one slot. |
+| `maxAttempts` | `2` | Maximum worker attempts. |
+| `workerLaunchTimeoutSeconds`, `blockedSessionTimeoutMinutes`, `stallHours` | `300`, `30`, `2` | Launch, blocked-session, and stalled-worker timeouts. |
+| `defaultStartMode`, `conversationLanguage` | `interactive`, `English` | Worker start mode and user-facing conversation language. |
+| `workerAgent`, `workerModel`, `workerEffort`, `workerPermissionMode` | `claude`, `inherit`, `high`, `auto` | Worker runtime and launch options. |
+| `codexCommand`, `codexModel`, `codexReasoningEffort` | `codex`, `inherit`, `inherit` | Codex runner options when Codex is selected. |
+| `ide.phpstormWorktreeProject` | `true` | For every Factory, Factory startup opens the existing PhpStorm projects for the main repository and its computed worktree container; worker startup checks the container again. It only opens a project when PhpStorm is running, its `.idea` exists, and its named window is absent. Factory never creates or edits `.idea`. Workers receive a worktree-specific search glob. Set `false` to disable this behavior for one repository. |
+| `autoPushDevelopment`, `autoPromoteToProduction` | `false`, `false` | Publication authorization switches. |
+| `publication.mode` | `direct` | Direct branch publication or PR publication (`pr`). |
+| `publication.developmentChecks`, `publication.productionChecks` | empty arrays | Named CI checks required for PR publication on each target branch. |
+| `publication.developmentPostMergeChecks` | empty array | Commit checks required on the exact development merge before Factory opens a production PR. A missing check blocks after 10 minutes; a pending check blocks after 60 minutes; a failed check blocks immediately. For example, set `["deploy/pipeline/Deploy to Stage"]` to require a stage deployment status. |
+| `productionMode`, `allowUnrelatedDevelopCommitsToProduction` | `merge-develop`, `true` | Production merge policy; the two settings must form `merge-develop/true` or `task-only/false`. |
+| `integrationTestCommands`, `releaseTestCommands` | empty arrays | Trusted local checks for integration and production candidates. Configure integration commands before enabling publication. |
+| `workerRequiredChecks` | targeted tests, lint, regression tests | Instructions passed to each worker. The whole array replaces the default array. Keep project-specific additions concise. |
+| `copyIgnoredFiles` | `.env`, `.env.local`, `.env.testing` | Ignored files copied into worktrees. The whole array replaces the default. |
+
+### Runtime and tests
+
+| Keys | Default | Effect |
+| --- | --- | --- |
+| `nativeScheduler.enabled`, `startWithOrchestrator`, `intervalSeconds`, `maximumBackoffSeconds` | `true`, `true`, `15`, `300` | Native scheduler lifecycle and check/backoff timing. Idle checks use file metadata and a ROCK memory watcher; a full safety tick runs after five minutes without changes. |
+| `orchestrator.attentionBridge`, `attentionClaimTimeoutSeconds`, `autoGoApprovedReviews` | `true`, `300`, `false` | Attention delivery, stale claim recovery, and opt-in automatic GO for eligible reviews. |
+| `allowedProviders` | `["claude","codex","google"]` | Non-empty array of permitted model providers for this project. A disallowed role or launch override fails before invoking that provider. |
+| `orchestrator.runtime`, `orchestrator.model` | empty, empty | Optional independent orchestrator runtime (`claude`, `codex`, `google`) and model. Explicit `factory start -Agent PROVIDER` selects that runtime for orchestrator and worker within the project policy. |
+| `googleWorker.files` | `[]` | Always include these exact text paths. Each is readable and writable. Supply files, PHP directories or both. |
+| `googleWorker.readRoots` | `[]` | Directories for tracked PHP source discovery and reading. |
+| `googleWorker.writeRoots` | `[]` | Directories for PHP discovery, reading and editing, including new unignored PHP files. |
+| `googleWorker.phpStormPort` | `0` | Optional local PhpStorm MCP port (1024–65535). Zero uses Git alone. |
+| `googleWorker.autoResolvePhpConflicts` | `false` | Allow the running Google worker to resolve one independent PHP method addition per side during verification. Requires PHP tests and writable roots. |
+| `googleWorker.autoSyncStaleBranches` | `false` | Queue a Google verification session when development advances past a direct task. Requires PHP tests and a configured independent reviewer. |
+| `googleWorker.phpUnit` | `{"php":"php.exe","runner":"","target":"tests","timeoutSeconds":120}` | Non-empty `runner` enables PHP lint and PHPUnit or Pest. Allow 1–1,800 seconds per test invocation or Laravel check. |
+| `googleWorker.maxTurns` | `18` | Tool turns per attempt, from 1 through 80. |
+| `googleWorker.maxProposals` | `3` | Failed verification attempts allowed, from 1 through 8. |
+| `googleWorker.maxHistoryBytes` | `480000` | UTF-8 bytes of serialized tool history, from 24,000 through 2,000,000. |
+| `googleWorker.laravel` | `{"enabled":false,"artisanChecks":[],"pint":false,"phpStanLevel":-1}` | Optional [Laravel verification](#laravel-verification) with a dedicated PostgreSQL database. |
+| `googleWorker.nodeTests` | `false` | Run the listed `*.test.js`, `*.test.cjs` and `*.test.mjs` files under the Node permission model during worker verification. |
+| `reviewer.runtime`, `reviewer.model` | empty, empty | Opt in to independent code review for new tasks. Set both fields. The reviewer keeps its own model across orchestrator and worker overrides. |
+| `googleCloud.projectId`, `googleCloud.location` | empty, `global` | Vertex AI project and inference location shared by Google roles. |
+| `googleCloud.authMode` | `gcloud-cli` | Uses the account already signed in to the gcloud CLI in the launch environment. Set `adc` to use Application Default Credentials. |
+| `orchestrator.name` | repository folder name | Optional short alias used in the orchestrator session display name. |
+| `ciMonitoring.enabled`, `apiTimeoutSeconds`, `pollBudgetSeconds`, `maxObservationAttempts`, `requireSuccessfulRunOn` | `true`, `15`, `20`, `5`, `null` | Published CI observation and optional run requirement. |
+| `testLease.ttlMinutes`, `heartbeatSeconds`, `pollMilliseconds` | `30`, `15`, `250` | Exclusive full-suite test lane. TTL must be 1–1440 minutes. A dead holder cannot be reclaimed before the TTL; a live heartbeat keeps its lease. |
+| `testDatabaseIsolation.enabled`, `provider`, `databasePrefix` | `false`, `postgresql`, empty | Per-worker and publication test databases. Set a project-specific prefix when enabled. |
+| `testDatabaseIsolation.connectionEnvironmentFile`, `databaseEnvironmentVariable`, `hostEnvironmentVariable`, `portEnvironmentVariable`, `usernameEnvironmentVariable`, `passwordEnvironmentVariable`, `maintenanceDatabase`, `clientCommand` | `.env`, `DB_DATABASE`, `DB_HOST`, `DB_PORT`, `DB_USERNAME`, `DB_PASSWORD`, `postgres`, `psql` | Connection source and PostgreSQL CLI names. Keep defaults unless the application differs. |
+| `testDatabaseIsolation.maintenanceEnvironmentFile` | `""` | Optional separate PostgreSQL provisioning username and password file. An empty value reuses the test connection file. |
+| `isolatedTestSetup.enabled`, `command`, `arguments` | `false`, empty, empty array | Optional setup command for an isolated test database. |
+| `preview.enabled`, `host`, `appPortStart`, `appPortEnd`, `assetPortStart`, `assetPortEnd`, `startupTimeoutSeconds`, `openBrowser`, `urlTemplate` | Laravel/Vite local defaults | Preview server and port allocation. |
+| `preview.dependencyLinks`, `app.command`, `app.arguments`, `assets.command`, `assets.arguments` | `vendor`/`node_modules`, PHP artisan, npm dev | Dependencies and processes started for preview. |
+| `blankEnvKeys` | token/secret patterns | Environment keys blanked in copied worker files. The whole array replaces the default; retain its patterns when adding project-specific keys. `APP_KEY` and `DB_*` are deliberately exempt. |
+
+### Google-only project
+
+Put these settings in the **private project config**. Use an approved Cloud
+project, location and model IDs. The example runs a synthetic Node task.
+
+```json
+{
+  "allowedProviders": ["google"],
+  "orchestrator": {
+    "runtime": "google",
+    "model": "gemini-4-neon",
+    "attentionBridge": true,
+    "autoGoApprovedReviews": false
+  },
+  "workerAgent": "google",
+  "workerModel": "gemini-4-neon",
+  "googleWorker": {
+    "files": ["README.md", "sum-even.cjs", "sum-even.test.cjs"],
+    "nodeTests": true
+  },
+  "reviewer": { "runtime": "google", "model": "gemini-4-carbon" },
+  "googleCloud": { "projectId": "your-approved-project", "location": "global", "authMode": "gcloud-cli" },
+  "nativeScheduler": { "enabled": true, "startWithOrchestrator": true },
+  "copyIgnoredFiles": []
+}
+```
+
+Run `factory start -New` from the repository. Check the roles, allowed
+providers and worker model in `factory status`. All three model calls go
+directly to Vertex AI. The scheduler, Git, checks and approval logic run
+locally. An authentication or model error never selects a different provider.
+The default keeps all providers available for legacy projects. Setting
+`allowedProviders` to `["google"]` blocks both `-Agent claude` and `-Agent codex`,
+including on resume with an incompatible stored selection. An empty array,
+null, a single string or an unknown entry fails validation.
+
+Before tightening a policy, finish or stop existing sessions and review old
+queued tasks. A provider restriction cannot retract previously sent prompts or
+terminate external processes. Keep the private config under operator control.
+This setting governs native Factory model calls. Review any separately enabled
+Asana, ROCK, CI, MCP, Git remotes, hooks and test commands for their own data
+access. Use a fresh project runtime for an isolated pilot.
+
+**Worker limits.** Each attempt sends the task brief, criteria, notes, plan,
+rework instructions, operator decisions and the full contents of the listed
+files. Use up to 64 exact paths, at most 180 KB of explicit UTF-8 inputs and 180 KB
+of replacement text. Existing files must be tracked regular files. New paths
+must be unignored. Dotfiles, links and traversal are rejected. Only list files
+approved for this provider. The reviewer separately receives the task diff
+and review evidence. Avoid real secrets and personal records in fixtures.
+
+With only exact paths the worker returns one structured proposal. The host can create or replace
+files and append a commit. It provides no shell or file deletion tool to the
+model. Interactive mode returns a plan. Use `factory answer TASK_ID TEXT`
+to continue in another attempt. The host synchronizes with development,
+checks the diff and runs configured security checks. Optional Node tests use
+`--permission --test --test-isolation=none`, with read access to the listed
+files and a reduced environment. Use a compatible Node release and trusted
+fixtures. See [PHP worker with repository search](#php-worker-with-repository-search) for multi-turn editing, PHPUnit and Pest.
+
+Independent review still requires the publication settings described below.
+Leave `autoGoApprovedReviews` disabled for human GO. If explicitly enabled,
+the Google event consumer acts only on a native `auto-go` event, rechecks
+the current review and SHA under the project lock, and preserves any separate
+human merge gate. A human-call review always waits for the operator.
+
+### PHP worker with repository search
+
+Replace the `googleWorker` object in the Google-only example with the following
+settings. Keep `allowedProviders` and the three role selections at project level.
+
+```json
+{
+  "googleWorker": {
+    "readRoots": ["contracts"],
+    "writeRoots": ["src", "tests"],
+    "phpStormPort": 0,
+    "phpUnit": {
+      "php": "C:/path/to/php.exe",
+      "runner": "vendor/bin/phpunit",
+      "target": "tests"
+    }
+  }
+}
+```
+
+Use the native PHP executable. A `php.bat` wrapper will not work. The runner
+can also be `vendor/bin/pest` or an absolute path to a trusted PHPUnit PHAR. Install the selected
+runner before launching the worker. `target` is one directory or test file
+relative to the worker checkout. For a trusted small suite, leave it set to
+`tests`. Set `runner` to an empty string to disable both PHP checks.
+
+Run `factory start -New` and describe the behavior to change. The worker can
+find the implementation by searching for a symbol or literal text. Git
+defines the catalog of permitted files at the start of each attempt.
+Each directory list accepts up to 32 relative paths, with no globs or leading
+slashes. A write root grants read access as well. A nested read root does
+not revoke a broader write grant. Keep sensitive paths outside all roots.
+Only regular `.php` files are discovered. Hidden paths, common dependency and
+build directories, links and ignored new paths are excluded. Explicit
+`files` grant write access independently of the roots.
+
+Search returns paths, plus a first page for up to four matches. Reads return
+up to 200 lines or 24,000 characters at a time from files of at most 1 MB.
+The host sends those pages to Vertex. Changes to a partially read file require
+unique literal replacements inside a visible page. A submission can touch up to
+16 files and 180 KB of total resulting text. The default limits are 18 turns
+and 480,000 bytes of serialized history. Temporary inference failures and
+malformed action envelopes share a limit of two retries per turn with the
+same model and provider. The worker discards malformed responses.
+
+Laravel requests include the worker action schema on every turn. Other PHP
+workers use the schema for the rest of a turn if Vertex reports
+`MALFORMED_FUNCTION_CALL` or `UNEXPECTED_TOOL_CALL` or the worker receives
+an invalid action. All file and test checks remain local. The schema grants
+no additional actions or access. When the model chooses `submit` but omits
+the proposed changes, a retry requires a summary and a file list. This
+submission retry is disabled for read-only plans.
+
+When enabled, the host takes the verification lease, runs `php -l` on changed
+PHP files and runs the test target before committing. A submission can request
+one early test by including `"test":"tests/Feature/CapacityTest.php"`. It must
+be a known or newly proposed `*Test.php` inside the configured target directory.
+The host runs the full target after the focused test passes. The model receives a bounded
+failure summary with test names and locations. Failed proposals are reverted
+only where the trial bytes are still present. The lease is released between
+proposals. By default three failed proposals end the attempt. After synchronization the
+host repeats verification on the final commit. A failed Google attempt with
+no deliverable can be retried manually using `factory retry TASK_ID` on its
+clean development base. Inspect local changes before retrying.
+
+#### Optional PhpStorm index
+
+Open the factory's shared worktree container in PhpStorm and enable its
+[MCP server](https://www.jetbrains.com/help/phpstorm/mcp-server.html).
+In the private project config, set `googleWorker.phpStormPort` to the port
+shown by the IDE, for example `64586`. The client uses only
+`http://127.0.0.1:<port>/stream`. The setting is independent of
+`ide.phpstormWorktreeProject`. Enabling search does not open or import an IDE
+project. The IDE must have indexed the worker directory for hits to appear.
+
+The worker calls `search_symbol` and `search_text` with paths under its own
+`<projectKey>/worker-…/` and configured PHP roots. The host checks returned
+paths against that prefix and the exact Git catalog, discards IDE snippets
+and reads allowed pages from the worker checkout. An unavailable path gives
+the model a short refusal so it can continue using permitted files. Empty
+symbol results trigger a scoped `search_text` lookup in the same project.
+If the server reports the symbol tool unavailable, subsequent searches
+in this attempt use the text index directly. The `source` field identifies
+the IDE tool that supplied a match. Text hits can include call sites.
+An empty or incomplete text result falls back to Git for that query.
+An incomplete symbol response still permits a scoped text lookup. A missing
+tool leaves other IDE tools enabled. A transport failure switches the rest
+of the attempt to Git. Logs show the tool and
+match count or a short reason for fallback, without queries or IDE messages.
+
+The `usages` action finds literal occurrences including declarations. PhpStorm
+hits may include line and column numbers. Git returns matching paths and
+the host adds coordinates only for files already read in full. For an
+exact reference use `definition` with a previously read path and a one-based
+line and column. The host calls `get_symbol_info` and returns the declaration
+path and line only within the same checkout and catalog. When the IDE
+supplies documentation alone, the worker can look up the identifier in
+the worktree's symbol index. It labels a single matching declaration as
+`candidate` only after checking the declaration line in previously read
+source. Ambiguous names and mismatched locations remain unresolved.
+
+#### Google worker conflict handling
+
+Set `googleWorker.autoResolvePhpConflicts` to `true` in the private project
+config to opt in. During verification, if replay onto development stops on
+one regular PHP file inside `writeRoots`, the host checks the three Git
+stages. It accepts a shared class with one distinct method appended on each
+side. The worker model receives those three versions and can order the
+two methods or request manual resolution. The host assembles the two
+unchanged blocks, continues the replay and runs checks including the merged
+file. The new tip goes through the configured review process.
+
+An unsupported conflict, a changed reservation or a refused decision uses
+the normal abort path. A second conflict stops replay. A standalone sync
+of a completed task does not invoke the model.
+
+#### Automatic branch synchronization
+
+Set `googleWorker.autoSyncStaleBranches` to `true` for the scheduler to
+replay completed Google work on an advancing development branch. Set
+`googleWorker.autoResolvePhpConflicts` separately to enable the bounded
+conflict handling described above. Both settings default to `false`.
+
+The active scheduler checks the local remote-tracking ref before publication
+and before independent review. Normal fetches and integration update this
+ref. The scheduler does not poll the remote while the factory is idle.
+Only clean direct branches with a finished Google session, the reviewer
+selected at intake and PHP changes within `files` or `writeRoots` qualify.
+A pending review or an automatic
+approval without a human decision can be superseded. Holds, PRs, manual
+reviews, requested changes and diverging development histories require
+operator attention.
+
+Each claim clears stale approval and review, preserves the original tip
+and reuses the task's worktree and database. It consumes a normal worker
+slot. Under the verification lease the worker fetches again, rebases
+without a coding turn, checks the complete changed PHP file set and
+submits the new commit to the independent reviewer. Normal GO policy
+still applies. A failed sync stops automatic processing for that task.
+Inspect the retained branch and sync conflict before manual recovery.
+
+#### Isolated PostgreSQL checks
+
+Use a dedicated disposable PostgreSQL server. The following private settings
+assume a normal checkout with a `.git` directory and a trusted test suite.
+
+```json
+{
+  "testDatabaseIsolation": {
+    "enabled": true,
+    "provider": "postgresql",
+    "databasePrefix": "example_test",
+    "connectionEnvironmentFile": ".git/test.env",
+    "maintenanceEnvironmentFile": ".git/provision.env"
+  }
+}
+```
+
+Put `DB_HOST`, `DB_PORT`, `DB_USERNAME` and `DB_PASSWORD` for the restricted
+test role in the first file. Put only the provisioning role's `DB_USERNAME`
+and `DB_PASSWORD` in the second. Both paths are relative to the main
+repository. Keep them private and outside `copyIgnoredFiles`, tracked files
+and worker checkouts. A maintenance file listed in `copyIgnoredFiles` or
+inside a copied directory is rejected. Grant `CREATEDB` to the provisioning role and configure
+test access only to disposable databases. The maintenance client always uses
+the host and port from the first file.
+
+Before each verification run the Google worker verifies its active task, attempt,
+session, checkout and assigned database. It supplies `DB_CONNECTION=pgsql`,
+the four connection settings and the assigned database name to PHPUnit or Pest.
+The host ignores any `DB_DATABASE` in the file. The linter gets no database
+settings. A missing or inconsistent assignment stops verification. Ensure
+the suite honors the process environment and has no hardcoded connections,
+forced XML overrides or cached application config. Integration and release
+checks use separate databases. See [database lifecycle](../../README.md#isolated-postgresql-test-databases).
+
+#### Laravel verification
+
+Start with the isolated PostgreSQL settings above. In the same private
+configuration, replace `copyIgnoredFiles` and `googleWorker` as follows.
+Install dependencies locally from the trusted lock file before starting.
+
+```json
+{
+  "copyIgnoredFiles": ["vendor"],
+  "googleWorker": {
+    "readRoots": ["app/Models", "routes"],
+    "writeRoots": ["app/Services", "tests/Feature", "database/migrations"],
+    "maxTurns": 34,
+    "maxProposals": 5,
+    "maxHistoryBytes": 800000,
+    "phpUnit": {
+      "php": "C:/path/to/php.exe",
+      "runner": "vendor/bin/pest",
+      "target": "tests",
+      "timeoutSeconds": 360
+    },
+    "laravel": {
+      "enabled": true,
+      "artisanChecks": ["route:list", "migrate:status"],
+      "pint": true,
+      "phpStanLevel": 1
+    }
+  }
+}
+```
+
+This example permits the worker to edit migrations. Grant that directory
+only for schema tasks. Ask for a new reversible migration and feature tests
+using `RefreshDatabase`. Those tests apply migrations on the assigned test
+database. The two optional Artisan checks list routes and migration status.
+The host accepts only those two command names, without arguments or duplicates.
+A successful status command alone does not establish that all migrations ran.
+
+Keep `.env` files and `bootstrap/cache/config.php` out of the checkout.
+Use standard `DB_*` names. The host sets `APP_ENV=testing`, creates a temporary
+application key, uses array mail, session and cache stores, and runs queues
+synchronously. Tests use `vendor/autoload.php` with `--no-configuration`.
+Suites that rely on PHPUnit XML overrides or custom bootstraps need adaptation.
+The runner must report a successful nonempty suite using the PHPUnit summary
+or a final agent JSON line with matching passed and total counts.
+
+On success the host runs any enabled Pint and PHPStan checks on changed PHP
+files, followed by the configured Artisan commands. Pint runs in check mode.
+Set `phpStanLevel` from 0 to 10 or leave it at `-1` to disable analysis.
+Static tools run without database credentials or the application key.
+Only scoped locations and rule identifiers from these tools reach the worker.
+Use `factory doctor` to inspect the selected tools and limits before a trial.
+
+Plan integration and release verification separately with their own test
+databases. Confirm the project's data policy before sending code or task
+descriptions to Vertex.
+
+#### Execution boundary
+
+PHPUnit, Pest and Laravel checks execute PHP from the worktree, including
+generated code. The host uses fixed arguments, a reduced environment, PHP
+file access restrictions and disabled process/network functions. These controls
+do not provide OS isolation. Run only trusted projects with disposable test
+data in an isolated environment. The model's file scope controls source
+discovery and edits. It does not confine the PHP test process to those
+directories. Integration commands and project hooks have their own permissions.
+
+### Google orchestrator pilot
+
+Set `orchestrator.runtime` to `google`, `orchestrator.model` to an available Gemini
+model ID, and `googleCloud.projectId` to the authorized test project. Set
+`workerAgent` to `claude` to use the existing Claude worker path, then run
+`factory start` from that repository. A private config for a synthetic pilot
+can include the following settings.
+
+```json
+{
+  "workerAgent": "claude",
+  "orchestrator": {
+    "runtime": "google",
+    "model": "gemini-4-neon",
+    "attentionBridge": true,
+    "autoGoApprovedReviews": false
+  },
+  "googleCloud": {
+    "projectId": "your-test-project",
+    "location": "global",
+    "authMode": "gcloud-cli"
+  },
+  "nativeScheduler": { "enabled": true, "startWithOrchestrator": true }
+}
+```
+
+The terminal uses the current gcloud CLI session. It never prompts for a new
+login or switches credential sources on failure. A launch override from
+`factory start -Model MODEL_ID` also applies to the scheduler and restart.
+The next bare start reads the configured model again.
+
+Ask the terminal to start a local task automatically, or leave it interactive
+for planning. The native scheduler launches and reconciles workers even after
+`/exit`. Each Google event turn uses a separate, bounded task snapshot, so
+background work cannot overwrite the terminal conversation. Only approved
+projects and task data should be used with the selected model providers.
+
+* `/events` prints the last 100 scheduler notices, including task IDs and
+  validated commits. An idle terminal displays new notices as they arrive.
+* `/retry` resumes an interrupted terminal turn using its original request ID.
+  `/retry TASK_ID` explicitly requests a native worker retry.
+* `/answer TASK_ID TEXT` supplies an operator decision for a retained local
+  worktree. Asana questions still follow the native Asana answer workflow.
+* `/add [--auto] ASANA_URL` invokes native manual intake when Asana is enabled.
+  The existing scheduler handles configured polling and answer synchronization.
+
+For automatic tasks the event consumer may retry a transient launch failure,
+an abandoned launch or a stopped session without a result within `maxAttempts`.
+For a closed, blocked local worker it can relay a whole line from the original
+brief if that line answers the question. A pause, human decision, live worker,
+existing answer or changed attempt prevents automated answers. The scheduler
+rechecks the task under the project mutex before requeuing it.
+
+Google dispatch retries twice after a failed inference. After three failures,
+it records a notice for the operator and advances to the next event. Native
+worker results remain available. With the default reviewer settings the handoff
+stops at `awaiting-review`. See [independent review](#independent-review) to
+automate that step.
+
+With no independent runtime configured, bare `factory start` defaults to Claude
+for both roles. With an independent runtime configured, Factory records the
+effective pair in the private `activeRuntimes` field so that the scheduler and
+`factory restart` use the same pair. A subsequent bare start reads the configured
+pair. Existing worker attempts keep their originating runtime.
+
+### Independent review
+
+The following private project settings select three roles for a synthetic
+pilot. Use an authorized project and models available to that project.
+
+```json
+{
+  "orchestrator": { "runtime": "google", "model": "gemini-4-neon", "autoGoApprovedReviews": false },
+  "workerAgent": "claude",
+  "workerModel": "inherit",
+  "reviewer": { "runtime": "google", "model": "gemini-4-carbon" },
+  "googleCloud": { "projectId": "your-test-project", "location": "global", "authMode": "gcloud-cli" },
+  "nativeScheduler": { "enabled": true, "startWithOrchestrator": true }
+}
+```
+
+Set `reviewer.runtime` to `google` for direct Vertex inference, `claude` for
+a separate Claude CLI print session, or `codex` for an ephemeral read-only
+Codex CLI session. Use an explicit model ID. Check the selection with
+`factory status`, then use `factory inspect TASK_ID` for the actual reviewer,
+verdict, summary, risks and next action.
+
+The scheduler pins the selection at intake. It waits for the worker to close,
+checks the clean worktree and linear Git history, and sends a fresh review
+request with requirements, acceptance criteria, plan, worker notes, reported
+tests, commit metadata, the exact diff and an independent whitespace check.
+These fields can contain confidential material. Choose a provider approved
+for all of them. A different reviewer configuration never redirects queued
+work automatically. No provider fallback occurs.
+
+Use `factory review TASK_ID` for a deliberate review with the **current**
+configuration, including retries and tasks that predate reviewer setup.
+Review failures surface for operator action. Binary changes, flagged secret
+filenames and evidence larger than 240,000 UTF-8 bytes require manual
+inspection. These checks cannot identify all sensitive data.
+
+Only the existing native validator can record a decision. A model cannot
+choose commands for publication. The validator uses trusted configuration,
+saved commands or repository defaults. Direct-mode approvals require the
+existing publication prerequisites, including `autoPushDevelopment` and
+integration checks. The pilot used a local-only Git remote and `node --test`.
+Do not enable push on a real project just to run a pilot. PR mode retains its
+normal automatic PR opening after an approved review. Review never issues
+`go` itself. The existing operator, auto-go and merge policies still apply.
+
+### Asana, ROCK, and metrics
+
+| Keys | Default | Effect |
+| --- | --- | --- |
+| `asana.enabled`, `tokenEnv`, `workspace`, `project` | `false`, `FACTORY_ASANA_TOKEN`, empty, empty | Ordinary Asana intake and connection identifiers. Store the token only in the environment. |
+| `asana.fields.*`, `asana.sections.*` | empty strings | Custom field option and section GIDs for the configured project. |
+| `asana.operatorGid` | empty | Identity required for comment-based operator approvals and answers. |
+| `asana.postStartComment`, `postCompletionComment`, `markCompleteAfterProduction` | `false` | Optional Asana updates. |
+| `poll.intervalMinutes`, `poll.maxParallelWorkers` | `5`, `2` | Ordinary Asana intake cadence and held-task cap. |
+| `questions.answerPollMinutes`, `questions.timeoutHours` | `5`, `24` | Asana answer checks and timeout. |
+| `launcher.path` | empty | Optional legacy ROCK launcher. Direct ROCK can coexist; this remains a fallback for unowned ordinary tasks. |
+| `rocks.enabled`, `rocks.configPath` | `false`, empty | Opt-in direct ROCK and its private coordinator configuration. Use native `factory rock configure` for reviewed bindings. |
+| `metricsTaskGid` | empty | Asana task receiving an explicitly posted metrics report. |
+| `metricsSeeds`, `metricsReporterNames` | empty object, empty array | Historical defect mappings and fallback reporter names used by metrics. |
+| `archiveSeed.recoveryFiles`, `archiveSeed.excludedCommits` | empty arrays | Explicit completed-archive recovery inputs. |
+| `repos.<repo>.securityCommand`, `securityPresentWhen` | no profiles | Optional security check for **this** Factory's `repo` slug. `securityPresentWhen` supports `composer.json has scripts.security`; a profile for another slug is ignored and removed on compaction. |
+
+## Retired fields
+
+`concurrency` is a legacy alias. On reading an old file that lacks
+`codingConcurrency`, Factory transfers its value to `codingConcurrency` and
+removes the alias on write. `pollCron` has no reader; `poll.intervalMinutes` is
+the Asana cadence. `launcher.configPaths` and `launcher.epicGids` are also
+ignored and removed. Empty or unrelated `repos`
+security profiles are removed when `repo` is known.
+
+Project `config.json` is an operational file, not a backup. A retained
+`.pre-rebind-*` directory is a historical snapshot and is not normalized by
+routine project operations. Never delete or move runtime directories as part
+of config housekeeping.
