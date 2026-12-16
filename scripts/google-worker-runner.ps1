@@ -164,7 +164,13 @@ try {
                 Write-Host "Google worker resolved PHP conflict with $($merge.model) ($($merge.order))"
             }
             $null = Get-GoogleWorkerFiles $root $config.googleWorker.files
-            $result.tests = @(Invoke-GoogleWorkerChecks $context $task $config.googleWorker $series.baseCommit $paths)
+            $profile = Get-FactoryProjectProfile $config
+            if ($profile -and ($profile.verification -eq 'ci' -or $profile.checks.Count)) {
+                $checks = & (Join-Path $PSScriptRoot 'project-checks.ps1') -Repository $Repository -TaskId $task.id -Scope worker -ExpectedCommit $series.commit | ConvertFrom-Json -DateKind String
+                $result.tests = @($checks.tests) + @(Invoke-GoogleWorkerSecurityCheck $context $task)
+            } else {
+                $result.tests = @(Invoke-GoogleWorkerChecks $context $task $config.googleWorker $series.baseCommit $paths)
+            }
             Assert-GoogleWorkerReservation
             if ((Invoke-GoogleWorkerGit $root @('rev-parse','HEAD')) -cne $series.commit -or
                 (Invoke-GoogleWorkerGit $root @('status','--porcelain'))) { throw 'Google worker: checkout changed during verification.' }

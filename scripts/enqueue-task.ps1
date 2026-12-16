@@ -4,10 +4,12 @@ param(
     [Parameter(Mandatory = $true)][string]$Repository,
     [Parameter(Mandatory = $true, ParameterSetName = "Request")][string]$RequestPath,
     [Parameter(Mandatory = $true, ParameterSetName = "File")][string]$IntakePath,
+    [Parameter(Mandatory = $true, ParameterSetName = "GitHub")][string]$GitHubIssue,
     [Parameter(Mandatory = $true, ParameterSetName = "Local")][AllowEmptyString()][string]$LocalText,
     [Parameter(Mandatory = $true, ParameterSetName = "LocalFile")][string]$LocalFile,
     [Parameter(ParameterSetName = "LocalFile")][string]$FileTitle = "",
     [Parameter(ParameterSetName = "Local")][ValidatePattern('^[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$')][string]$LocalRequestId,
+    [Parameter(ParameterSetName = "GitHub")]
     [Parameter(ParameterSetName = "Local")]
     [Parameter(ParameterSetName = "LocalFile")][ValidateSet("interactive", "auto")][string]$StartMode = "interactive",
     [switch]$NoResume,
@@ -138,13 +140,16 @@ function Remove-ConsumedIntakeFiles {
 $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "project-context.ps1") -Repository $Repository -Initialize) |
     ConvertFrom-Json -DateKind String
 $config = Read-FactoryJson -Path $context.configPath
+$null = Get-FactoryProjectProfile $config
 $null = Get-FactoryRuntimeSelection $config
 $null = Get-FactoryReviewerSelection $config
 $request = $null
 $consumePaths = @()
 $isLocalIntake = $PSCmdlet.ParameterSetName -in @("Local", "LocalFile")
 $isLocalFile = $PSCmdlet.ParameterSetName -eq "LocalFile"
-if ($isLocalIntake) {
+if ($GitHubIssue) {
+    $normalized = & (Join-Path $PSScriptRoot 'github-issue.ps1') -Url $GitHubIssue -Root $context.repositoryRoot -Remote $config.remote -Mode $StartMode -Force:$Force
+} elseif ($isLocalIntake) {
     if ($isLocalFile) {
         $resolvedLocalFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LocalFile)
         if (-not (Test-Path -LiteralPath $resolvedLocalFile -PathType Leaf)) {
@@ -219,7 +224,7 @@ if ($isLocalIntake) {
 } else {
     $resolvedIntakePath = [IO.Path]::GetFullPath($IntakePath)
 }
-if (-not $isLocalIntake) {
+if (-not $isLocalIntake -and -not $GitHubIssue) {
     if (-not (Test-Path -LiteralPath $resolvedIntakePath -PathType Leaf)) {
         throw "Normalized intake does not exist: $resolvedIntakePath"
     }

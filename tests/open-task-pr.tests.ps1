@@ -97,7 +97,7 @@ try {
         Write-FactoryJsonAtomic $context.statePath $state
     } finally { Exit-FactoryMutex $mutex }
 
-    Build-FactoryTestExecutable -Path (Join-Path $PluginRoot 'tests/FakePrGh.cs') -OutputAssembly (Join-Path $fixture 'gh.exe')
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakePrGh.cs') -OutputAssembly (Join-Path $fixture 'gh.exe')
     $env:PATH = "$fixture;$previousPath"
     $env:FACTORY_TEST_PR_GH_STATE = Join-Path $fixture 'github-pr.json'
     $env:FACTORY_TEST_PR_GH_COUNT = Join-Path $fixture 'create-count.txt'
@@ -380,7 +380,7 @@ try {
     $approvedBeforeCiRework = (Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $taskId) |
         ConvertTo-Json -Depth 100 | ConvertFrom-Json -DateKind String
     $fakeClaude = Join-Path $fixture 'claude-fake.exe'
-    Build-FactoryTestExecutable -Path (Join-Path $PluginRoot 'tests/FakeClaude.cs') -OutputAssembly $fakeClaude
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakeClaude.cs') -OutputAssembly $fakeClaude
     $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $fakeClaude
     $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = Join-Path $fixture 'agent-sessions.tsv'
     [IO.File]::WriteAllText($env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE,

@@ -215,7 +215,12 @@ try {
 $publicationReadiness = Get-FactoryPublicationReadiness -Config $config -State $state -RepositoryRoot ([string]$context.repositoryRoot)
 $publicationDetail = if ([bool]$publicationReadiness.ready) {
     $remoteName = if ([string]$config.remote) { [string]$config.remote } else { "origin" }
-    if ([bool]$publicationReadiness.developmentOnly) {
+    $delivery = Get-FactoryPublicationMode $config
+    if ($delivery -eq 'local') {
+        "local review only on $remoteName/$($config.developmentBranch), no push"
+    } elseif ($delivery -in @('pr','pr-only')) {
+        "GitHub $delivery to $remoteName/$($config.developmentBranch), CI on the PR"
+    } elseif ([bool]$publicationReadiness.developmentOnly) {
         "development-only: ready for $remoteName/$($config.developmentBranch); $(@($publicationReadiness.integrationTestCommands).Count) integration check(s); production disabled"
     } else {
         "ready for $remoteName/$($config.developmentBranch) -> $remoteName/$($config.productionBranch); $(@($publicationReadiness.integrationTestCommands).Count) integration and $(@($publicationReadiness.releaseTestCommands).Count) release check(s)"
@@ -229,6 +234,13 @@ Add-DoctorCheck `
     -Severity "warning" `
     -Detail $publicationDetail
 
+$profile = Get-FactoryProjectProfile $config
+if ($profile) {
+    Add-DoctorCheck -Name 'projectProfile' -Passed $true -Severity 'info' -Detail "$($profile.stack), verification $($profile.verification), dependencies $($profile.dependencies), $($profile.checks.Count) project check(s)"
+    if ((Get-FactoryPublicationMode $config) -in @('pr','pr-only')) {
+        Add-DoctorCheck -Name 'githubCli' -Passed ($null -ne (Get-Command gh -ErrorAction SilentlyContinue)) -Detail 'GitHub PR delivery requires an authenticated gh client.'
+    }
+}
 $databaseIsolationSettings = $null
 try {
     $databaseIsolationSettings = Get-FactoryTestDatabaseSettings -Config $config -RepositoryRoot ([string]$context.repositoryRoot)
@@ -445,7 +457,7 @@ $schedulerPassed = $schedulerCommandPassed -and (
 Add-DoctorCheck -Name "scheduler" -Passed $schedulerPassed -Severity "warning" -Detail $schedulerDetail
 
 $nativeRunnableTasks = @($state.tasks | Where-Object {
-    [string](Get-FactoryNestedValue -Target $_ -Name "status" -Default "") -in @("queued", "approved")
+    [string](Get-FactoryNestedValue -Target $_ -Name "status" -Default "") -in @("queued", "approved", "pr-checks")
 })
 $nativeRunnableDetail = if ($nativeRunnableTasks.Count -eq 0) {
     "none"

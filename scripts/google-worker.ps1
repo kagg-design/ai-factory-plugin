@@ -166,6 +166,11 @@ function Invoke-GoogleWorkerChecks {
         if ($test.exitCode -ne 0 -or $test.stdout -notmatch '(?m)^.*?tests ([1-9]\d*)\s*$') { throw 'Google worker: Node tests failed or no tests ran.' }
         [ordered]@{command='node --permission --test --test-isolation=none';status='passed';summary="$($Matches[1]) tests run."}
     }
+    Invoke-GoogleWorkerSecurityCheck $Context $Task
+}
+
+function Invoke-GoogleWorkerSecurityCheck {
+    param($Context, $Task)
     $security = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile','-File',(Join-Path $PSScriptRoot 'security-check.ps1'),'-Repository',$Context.repositoryRoot,'-TaskId',$Task.id) -TimeoutSeconds 600 -KillProcessTreeOnTimeout
     if ($security.exitCode -ne 0) { throw 'Google worker: security check failed.' }
     if ($security.stdout -notmatch 'Security: not configured') {

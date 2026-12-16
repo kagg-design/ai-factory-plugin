@@ -46,7 +46,7 @@ foreach ($relative in @($config.copyIgnoredFiles)) {
     if ((Split-Path -Leaf $destination) -like '.env*') { Protect-FactoryEnvironmentFile -Config $config -Path $destination }
 }
 
-$null = @(Sync-FactoryWorktreeDependencies -Worktree $target -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
+$null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $target -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
 
 # The last non-empty stdout line is the path Claude Code uses.
 Write-Output ([IO.Path]::GetFullPath($target))

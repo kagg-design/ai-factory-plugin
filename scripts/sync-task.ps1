@@ -177,7 +177,7 @@ try {
     try {
         $state = Read-FactoryJson -Path $context.statePath
         $task = Get-FactoryTask -State $state -TaskId $TaskId
-        if ($null -ne (Get-FactoryNestedValue $task 'pr') -and (Get-FactoryPublicationMode -Config $config -Task $task) -ne 'pr') {
+        if ($null -ne (Get-FactoryNestedValue $task 'pr') -and (Get-FactoryPublicationMode -Config $config -Task $task) -notin @('pr','pr-only')) {
             throw "Task '$TaskId' has a PR record but is pinned to direct publication."
         }
         if ([string](Get-FactoryNestedValue (Get-FactoryNestedValue $task 'integration') 'status') -eq 'published') {
@@ -291,6 +291,10 @@ try {
         $tests = @(Get-FactoryNestedValue -Target $testReport -Name "tests" -Default @())
         if ($tests.Count -eq 0) {
             throw "Sync test report '$resolvedTestsPath' field 'tests' must contain at least one check."
+        }
+        if (Get-FactoryProjectProfile $config) {
+            $checks = & (Join-Path $PSScriptRoot 'project-checks.ps1') -Repository $context.repositoryRoot -TaskId $TaskId -Scope sync -ExpectedCommit $head | ConvertFrom-Json -DateKind String
+            $tests += @($checks.tests)
         }
         $passedCount = 0
         for ($testIndex = 0; $testIndex -lt $tests.Count; $testIndex++) {
@@ -469,7 +473,7 @@ try {
         throw "Worker HEAD '$head' differs from recorded commit '$commit'. Use sync finalize with a test report to adopt a manually resolved task series."
     }
 
-    if (-not $workerVerification -and [string]$task.status -notin @("awaiting-review", "held", "syncing")) {
+    if (-not $workerVerification -and [string]$task.status -notin @("awaiting-review", "held", "syncing", "local-ready", "pr-checks", "pr-ready", "pr-failed")) {
         throw "Task '$TaskId' is '$($task.status)'; sync requires awaiting-review, held, or syncing."
     }
     if (
@@ -517,7 +521,7 @@ try {
     if ($LASTEXITCODE -eq 0) {
         $series = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $commit -BaseRef $baseRef
         if ($series.baseCommit -cne $baseCommit) { throw "Task series is not based on current '$baseRef'." }
-        $null = @(Sync-FactoryWorktreeDependencies -Worktree $worktree -Task $task -AllowTaskOwnedSession -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
+        $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $worktree -Task $task -AllowTaskOwnedSession -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
         $preparation = Get-FactoryNestedValue -Target $task -Name "syncPreparation"
         $alreadyPrepared = (
             [string]$task.status -eq "syncing" -and
@@ -630,7 +634,7 @@ try {
             throw 'Automatic sync requires all retained commits to survive replay.'
         }
         $replayedSizes = Get-ReplayedCommitSizes -Worktree $worktree -OldSeries $series -NewSeries $newSeries -Sizes $sizes -ResetTo $sizeResult.resetTo
-        $null = @(Sync-FactoryWorktreeDependencies -Worktree $worktree -Task $task -AllowTaskOwnedSession -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
+        $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $worktree -Task $task -AllowTaskOwnedSession -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
     } catch {
         & $controlGit -c core.longpaths=true -C $worktree reset --hard $oldCommit 1> $null 2> $null
         throw

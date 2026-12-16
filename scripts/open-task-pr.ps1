@@ -42,7 +42,10 @@ function Assert-TaskPrIdentity {
     $result = Get-FactoryNestedValue $Task 'workerResult'
     $review = Get-FactoryNestedValue $Task 'review'
     $plan = Get-FactoryNestedValue $review 'integrationPlan'
-    if ((Get-FactoryPublicationMode -Config $null -Task $Task) -ne 'pr' -or [int](Get-FactoryNestedValue $plan 'version' 0) -ne 2) {
+    $delivery = Get-FactoryPublicationMode -Config $null -Task $Task
+    $expectedVersion = if ($delivery -eq 'pr-only') { 3 } else { 2 }
+    if ($delivery -notin @('pr','pr-only') -or (Get-FactoryNestedValue $plan 'publicationMode') -cne $delivery -or
+        [int](Get-FactoryNestedValue $plan 'version' 0) -ne $expectedVersion) {
         throw "Task '$TaskId' is not pinned to PR publication."
     }
     $null = Assert-FactoryIntegrationPlan -Plan $plan -TaskId $TaskId -Commit $Commit
@@ -230,6 +233,7 @@ try {
             number = [int]$pull.number; url = [string]$pull.html_url
             claimedAt = [string]$claim.claimedAt; openedAt = Get-FactoryUtcTimestamp; error = ''
         })
+        if ((Get-FactoryPublicationMode $null $task) -eq 'pr-only') { $task.status = 'pr-checks' }
         Set-FactoryProperty -Target $task -Name 'updatedAt' -Value (Get-FactoryUtcTimestamp)
         Write-FactoryJsonAtomic -Path ([string]$context.statePath) -Value $state
     } finally { Exit-FactoryMutex -Mutex $mutex }

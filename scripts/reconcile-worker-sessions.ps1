@@ -111,7 +111,7 @@ $codexSessionsSeen = 0
 $googleSessionsSeen = 0
 $stalledWorkers = New-Object Collections.Generic.List[object]
 $codexCorrections = [Collections.Generic.List[object]]::new()
-$settledTaskStates = @("awaiting-review", "approved", "integrating", "production", "cleaning", "held", "rejected", "blocked", "failed", "done")
+$settledTaskStates = @("local-ready", "pr-checks", "pr-ready", "pr-failed", "awaiting-review", "approved", "integrating", "production", "cleaning", "held", "rejected", "blocked", "failed", "done")
 try {
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
     $state = Read-FactoryJson -Path $context.statePath

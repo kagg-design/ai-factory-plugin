@@ -892,7 +892,20 @@ function Get-FactoryOperatorActionEvents {
         $taskId = [string](Get-FactoryNestedValue -Target $task -Name "id" -Default "")
         $title = [string](Get-FactoryNestedValue -Target $task -Name "title" -Default "Untitled task")
         $occurredAt = [string](Get-FactoryNestedValue -Target $task -Name "updatedAt" -Default "")
-        if ($status -eq 'awaiting-review' -and (Get-FactoryPublicationMode -Config $Config -Task $task) -eq 'pr' -and
+        if ($status -in @('local-ready','pr-ready','pr-failed')) {
+            $reason = switch ($status) {
+                'local-ready' { "Reviewed branch retained locally: $($task.branch)" }
+                'pr-ready' { "GitHub checks passed. Team owns merge: $($task.pr.url)" }
+                'pr-failed' { "PR needs attention: $($task.error)" }
+            }
+            $events.Add([pscustomobject][ordered]@{
+                kind=$status;taskId=$taskId;title=$title;status=$status;identity=[string]$task.commit
+                audience='human';aiActionable=$false;humanDecision=$true;includeInDefaultWait=$true
+                reason=$reason;occurredAt=$occurredAt;command="factory inspect $taskId"
+            })
+            continue
+        }
+        if ($status -eq 'awaiting-review' -and (Get-FactoryPublicationMode -Config $Config -Task $task) -in @('pr','pr-only') -and
             -not (Test-FactoryTaskRequiresFreshReview -Task $task) -and
             (Test-FactoryTaskHasCurrentApprovedReview -Task $task)) {
             $pr = Get-FactoryNestedValue $task 'pr'
@@ -1085,7 +1098,7 @@ function Get-FactoryOperatorActionEvents {
     $schedulerStatus = [string](Get-FactoryNestedValue -Target $scheduler -Name "status" -Default "stopped")
     $runnable = @($State.tasks | Where-Object {
         [string](Get-FactoryNestedValue -Target $_ -Name "status" -Default "") -in
-            @("queued", "starting", "planning", "running", "approved", "integrating", "production") -or (Test-FactoryPendingReview $_) -or
+            @("queued", "starting", "planning", "running", "approved", "integrating", "production", "pr-checks") -or (Test-FactoryPendingReview $_) -or
         ([string](Get-FactoryNestedValue -Target $_ -Name "status" -Default "") -eq "awaiting-review" -and
             (Test-FactoryTaskHasActiveSession -Task $_))
     }).Count
@@ -1616,15 +1629,47 @@ function Test-FactoryTaskHasLiveSession {
     return [string](Get-FactoryNestedValue -Target $session -Name "state" -Default "") -in @("working", "blocked")
 }
 
+function Get-FactoryGitHubSlug {
+    param([string]$Url)
+    if ($Url -match '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([a-z0-9_.-]+/[a-z0-9_.-]+?)(?:\.git)?/?$') {
+        return $Matches[1].ToLowerInvariant()
+    }
+    return ''
+}
+
+function Assert-FactoryProjectCheck {
+    param([string]$Command)
+    if (-not $Command.Trim() -or $Command.Length -gt 4096 -or $Command -match '[\r\n]' -or
+        $Command -match '^\s*(?:composer\s+(?:install|i)|npm\s+(?:ci|install|i)|yarn\s+install|pnpm\s+(?:install|i))(?:\s|$)') {
+        throw 'Supply a single-line test or lint command. Dependency installation belongs to --install.'
+    }
+}
+
+function Get-FactoryProjectProfile {
+    param($Config)
+    $profile = Get-FactoryNestedValue $Config 'projectProfile'
+    if ($null -eq $profile) { return $null }
+    if ($profile.version -ne 1 -or $profile.stack -notin @('generic','laravel','wordpress') -or
+        $profile.verification -notin @('ci','targeted') -or $profile.dependencies -notin @('auto','none') -or
+        $profile.checks -isnot [array]) { throw 'Invalid projectProfile settings. See factory help init.' }
+    if ($profile.verification -eq 'ci' -and ($profile.dependencies -ne 'none' -or $profile.checks.Count -or
+        (Get-FactoryPublicationMode $Config) -notin @('pr','pr-only'))) { throw 'CI-only verification requires PR delivery without local commands.' }
+    foreach ($check in $profile.checks) { Assert-FactoryProjectCheck $check }
+    return $profile
+}
+
 function Sync-FactoryWorktreeDependencies {
     param(
         [Parameter(Mandatory = $true)][string]$Worktree,
         $Task = $null,
         [switch]$AllowTaskOwnedSession,
         [scriptblock]$Invoker = $null,
-        [string]$LogDirectory = ''
+        [string]$LogDirectory = '',
+        $Config = $null
     )
 
+    $profile = Get-FactoryProjectProfile $Config
+    if ($profile -and $profile.dependencies -eq 'none') { return @() }
     $resolvedWorktree = [IO.Path]::GetFullPath($Worktree)
     if (-not (Test-Path -LiteralPath $resolvedWorktree -PathType Container)) {
         throw "Cannot install dependencies because worktree does not exist: $resolvedWorktree"
@@ -1834,6 +1879,18 @@ function Get-FactoryPublicationReadiness {
     )
 
     $blockers = New-Object System.Collections.Generic.List[string]
+    $mode = Get-FactoryPublicationMode $Config
+    $profile = Get-FactoryProjectProfile $Config
+    if ($mode -in @('local','pr-only') -or ($profile -and $mode -eq 'pr')) {
+        if (-not (Get-FactoryNestedValue $Config 'developmentBranch')) { $blockers.Add('developmentBranch is not configured') }
+        if ($mode -in @('local','pr-only') -and (Get-FactoryNestedValue $Config 'productionBranch')) {
+            $blockers.Add("$mode does not support a production branch")
+        }
+        return [pscustomobject]@{
+            ready = $blockers.Count -eq 0; blockers = @($blockers); developmentOnly = -not (Get-FactoryNestedValue $Config 'productionBranch')
+            integrationTestCommands = @(); releaseTestCommands = @()
+        }
+    }
     if (-not [bool](Get-FactoryNestedValue -Target $Config -Name "autoPushDevelopment" -Default $false)) {
         $blockers.Add("autoPushDevelopment=false")
     }
@@ -1858,7 +1915,8 @@ function Get-FactoryPublicationReadiness {
         }
     }
 
-    $savedCommands = Get-FactoryNestedValue -Target $State -Name "resolvedCommands"
+    if ($profile) { $RepositoryRoot = '' }
+    $savedCommands = if (-not $profile) { Get-FactoryNestedValue -Target $State -Name "resolvedCommands" }
     $integrationCommands = @()
     $releaseCommands = @()
     try {
@@ -1866,6 +1924,7 @@ function Get-FactoryPublicationReadiness {
             -ConfigValue (Get-FactoryNestedValue -Target $Config -Name "integrationTestCommands" -Default @()) `
             -SavedValue (Get-FactoryNestedValue -Target $savedCommands -Name "integration" -Default @()) `
             -RepositoryRoot $RepositoryRoot)
+        if ($profile) { foreach ($command in $integrationCommands) { Assert-FactoryProjectCheck $command } }
         if ($integrationCommands.Count -eq 0) {
             $blockers.Add("no trusted integration test commands are configured or saved")
         }
@@ -1874,6 +1933,7 @@ function Get-FactoryPublicationReadiness {
                 -ConfigValue (Get-FactoryNestedValue -Target $Config -Name "releaseTestCommands" -Default @()) `
                 -SavedValue (Get-FactoryNestedValue -Target $savedCommands -Name "release" -Default @()) `
                 -RepositoryRoot $RepositoryRoot)
+            if ($profile) { foreach ($command in $releaseCommands) { Assert-FactoryProjectCheck $command } }
             if ($releaseCommands.Count -eq 0 -and $integrationCommands.Count -gt 0) {
                 $releaseCommands = @($integrationCommands)
             }
@@ -2527,8 +2587,8 @@ function Get-FactoryDirectApprovalReadiness {
     $publication = Get-FactoryPublicationReadiness -Config $Config -State $State -RepositoryRoot $RepositoryRoot
     $blockers = New-Object System.Collections.Generic.List[string]
     foreach ($blocker in @($publication.blockers)) { $blockers.Add([string]$blocker) }
-    if ((Get-FactoryPublicationMode -Config $Config -Task $Task) -eq 'pr') {
-        $blockers.Add('PR publication requires a formal review; --direct is unavailable')
+    if ((Get-FactoryPublicationMode -Config $Config -Task $Task) -ne 'direct') {
+        $blockers.Add('Non-direct publication requires a formal review; --direct is unavailable')
     }
 
     $taskId = [string](Get-FactoryNestedValue -Target $Task -Name "id" -Default "unknown")
@@ -2596,7 +2656,7 @@ function Get-FactoryIntegrationPlanCanonicalValue {
         autoPromoteToProduction = [bool](Get-FactoryNestedValue -Target $Plan -Name "autoPromoteToProduction" -Default $false)
         createdAt = [string](Get-FactoryNestedValue -Target $Plan -Name "createdAt" -Default "")
     }
-    if ([int]$canonical.version -eq 2) {
+    if ([int]$canonical.version -in @(2, 3)) {
         $canonical['publicationMode'] = [string](Get-FactoryNestedValue $Plan 'publicationMode' '')
         $canonical['developmentChecks'] = @((Get-FactoryNestedValue $Plan 'developmentChecks' @()) | ForEach-Object { [string]$_ })
         $canonical['productionChecks'] = @((Get-FactoryNestedValue $Plan 'productionChecks' @()) | ForEach-Object { [string]$_ })
@@ -2614,7 +2674,8 @@ function Get-FactoryPublicationMode {
     param($Config, $Task = $null)
     $mode = if ($null -ne $Task) { [string](Get-FactoryNestedValue $Task 'publicationMode' 'direct') }
         else { [string](Get-FactoryNestedValue (Get-FactoryNestedValue $Config 'publication') 'mode' 'direct') }
-    if ($mode -notin @('direct', 'pr')) { throw "Unsupported factory publication mode '$mode'." }
+    if ($mode -eq 'pr-merge') { return 'pr' }
+    if ($mode -notin @('local', 'pr-only', 'direct', 'pr')) { throw "Unsupported factory publication mode '$mode'." }
     return $mode
 }
 
@@ -2661,7 +2722,7 @@ function Assert-FactoryIntegrationPlan {
     )
 
     $version = [int](Get-FactoryNestedValue -Target $Plan -Name "version" -Default 0)
-    if ($version -notin @(1, 2)) {
+    if ($version -notin @(1, 2, 3)) {
         throw "Task '$TaskId' has an unsupported integration plan version. Run review again."
     }
     if ($version -eq 2 -and [string](Get-FactoryNestedValue $Plan 'publicationMode') -cne 'pr') {
@@ -2687,6 +2748,15 @@ function Assert-FactoryIntegrationPlan {
     }
     if ($version -eq 1 -and @(Get-FactoryNestedValue -Target $Plan -Name "integrationTestCommands" -Default @()).Count -eq 0) {
         throw "Task '$TaskId' integration plan has no integration checks. Run review again."
+    }
+    if ($version -eq 3) {
+        if ($Plan.publicationMode -cnotin @('local','pr-only') -or $Plan.autoPushDevelopment -or $Plan.autoPromoteToProduction -or
+            $Plan.productionBranch -or $Plan.productionBase -or $Plan.productionMode -ne 'development-only' -or
+            -not $Plan.remote -or -not $Plan.developmentBranch -or $Plan.developmentBase -cnotmatch '^[a-f0-9]{40}$' -or
+            $Plan.integrationTestCommands.Count -or $Plan.releaseTestCommands.Count -or $Plan.productionChecks.Count) {
+            throw "Task '$TaskId' has an invalid handoff plan."
+        }
+        return $savedHash
     }
     if (-not [bool](Get-FactoryNestedValue -Target $Plan -Name "autoPushDevelopment" -Default $false)) {
         throw "Task '$TaskId' integration plan does not authorize the development push. Run review again."
@@ -2870,7 +2940,7 @@ function Invoke-FactoryIsolatedTestSetup {
         [Parameter(Mandatory = $true)]$Config,
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
         [Parameter(Mandatory = $true)][string]$Worktree,
-        [Parameter(Mandatory = $true)][ValidateSet("integrator", "release")][string]$Scope,
+        [Parameter(Mandatory = $true)][ValidateSet("integrator", "release", "worker", "sync", "review")][string]$Scope,
         [Parameter(Mandatory = $true)][string]$TaskId,
         [Parameter(Mandatory = $true)][string]$ResultPath
     )

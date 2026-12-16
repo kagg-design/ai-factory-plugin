@@ -255,7 +255,7 @@ function Update-SchedulerState {
         if ($null -ne $IdleSnapshot) {
             $idleInvalidated = -not $state.active -or $state.paused -or
                 (Get-CliSafeProperty $state 'updatedAt') -cne (Get-CliSafeProperty $IdleSnapshot 'updatedAt') -or
-                @($state.tasks | Where-Object { $_.status -in @('queued','approved','integrating','production') }).Count -gt 0
+                @($state.tasks | Where-Object { $_.status -in @('queued','approved','integrating','production','pr-checks') }).Count -gt 0
             if (-not $idleInvalidated) { $Active = $false }
         }
         if ($null -ne $Active) { Set-FactoryProperty -Target $state -Name "active" -Value ([bool]$Active) }
@@ -384,7 +384,7 @@ function Get-SchedulerStatusResult {
     } else {
         "stopped"
     }
-    $runnableTaskCount = @($state.tasks | Where-Object { [string]$_.status -in @("queued", "approved") -or (Test-FactoryPendingReview $_) }).Count
+    $runnableTaskCount = @($state.tasks | Where-Object { [string]$_.status -in @("queued", "approved", "pr-checks") -or (Test-FactoryPendingReview $_) }).Count
     $actionRequired = $runnableTaskCount -gt 0 -and ([bool]$state.paused -or -not $running)
     $problem = if ($runnableTaskCount -gt 0 -and [bool]$state.paused) {
         "Factory is paused with $runnableTaskCount runnable task(s); the scheduler will not launch or publish them. Run 'factory resume'."
@@ -744,7 +744,7 @@ function Invoke-SchedulerTick {
                 $pr = Get-CliSafeProperty $_ 'pr'
                 $prStatus = [string](Get-CliSafeProperty $pr 'status')
                 $prCommit = [string](Get-CliSafeProperty $pr 'commit')
-                (Get-FactoryPublicationMode -Config $null -Task $_) -eq 'pr' -and
+                (Get-FactoryPublicationMode -Config $null -Task $_) -in @('pr','pr-only') -and
                 [string]$_.status -eq 'awaiting-review' -and
                 (Test-FactoryTaskHasCurrentApprovedReview -Task $_) -and
                 -not (Test-FactoryTaskHasActiveSession -Task $_) -and
@@ -761,6 +761,19 @@ function Invoke-SchedulerTick {
                 } catch { $errors.Add("PR opening for $($prTask.id): $($_.Exception.Message)") }
             }
             $state = Read-FactoryJson -Path ([string]$context.statePath)
+        }
+        if (-not [bool]$state.paused) {
+            foreach ($handoff in @($state.tasks | Where-Object { $_.status -eq 'pr-checks' -and (Get-FactoryPublicationMode $null $_) -eq 'pr-only' })) {
+                if ($Action -eq 'run') {
+                    $lastCheck = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-CliSafeProperty (Get-CliSafeProperty $handoff.pr 'checks') 'observedAt')
+                    if ($lastCheck.success -and $lastCheck.value.AddSeconds(60) -gt [DateTime]::UtcNow) { continue }
+                }
+                try {
+                    $null = Invoke-SchedulerChildJson -ScriptName 'integrate-pr-task.ps1' -Arguments @(
+                        '-Repository', [string]$context.repositoryRoot, '-TaskId', [string]$handoff.id, '-PrAction', 'observe'
+                    )
+                } catch { $errors.Add("PR checks for $($handoff.id): $($_.Exception.Message)") }
+            }
         }
         if ([bool]$state.active -and -not [bool]$state.paused) {
             $approved = @($state.tasks | Where-Object {
@@ -873,7 +886,8 @@ function Invoke-SchedulerTick {
         $activeWorkers = Get-FactoryLaunchedWorkerCount -State $state
         $queuedCount = @($state.tasks | Where-Object { [string]$_.status -eq "queued" }).Count
         $approvedCount = @($state.tasks | Where-Object { [string]$_.status -in @("approved", "integrating", "production") }).Count
-        $runnableCount = $activeWorkers + $queuedCount + $approvedCount
+        $handoffCount = @($state.tasks | Where-Object status -eq 'pr-checks').Count
+        $runnableCount = $activeWorkers + $queuedCount + $approvedCount + $handoffCount
         if ($reviewPending) { $runnableCount++ }
         # Publication or a worker result may have completed during this tick.
         try { Sync-FactoryRockTaskEvents -Context $context -Config $asanaConfig -State $state }
@@ -994,6 +1008,7 @@ function Invoke-SchedulerTick {
             activeWorkers = $activeWorkers
             queued = $queuedCount
             approvedPipelineTasks = $approvedCount
+            pendingPrChecks = $handoffCount
             runnableCount = $runnableCount
             nextAsanaPollAt = $nextAsanaPollAt
             attention = $attention
@@ -1356,6 +1371,7 @@ switch ($Action) {
                                 -not $tick.reviewPending -and
                                 [int]$tick.queued -eq 0 -and
                                 [int]$tick.approvedPipelineTasks -eq 0 -and
+                                [int]$tick.pendingPrChecks -eq 0 -and
                                 [int]$tick.launchedCount -eq 0 -and
                                 [int]$tick.integratedCount -eq 0 -and
                                 [int]$tick.reconciledTransitions -eq 0 -and

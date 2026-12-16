@@ -78,6 +78,7 @@ if (-not $RuntimeOnly) {
     & (Join-Path $PSScriptRoot 'cleanup-attention.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'sync-attention.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'pr-master-path-filter.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'project-profile.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'open-task-pr.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'reject-closed-pr.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'remote-branch-cleanup.tests.ps1') -PluginRoot $pluginRoot
@@ -1739,7 +1740,8 @@ try {
     Assert-True ($emptyLocalOutput.Contains("The worker will ask what you want implemented.")) "Empty factory new did not explain its worker handoff."
     Assert-True ($emptyLocalOutput.Contains("factory chat $emptyLocalId")) "factory new did not print the exact chat command."
     Assert-True ($emptyLocalOutput.Contains("No JSON file or AI intake was used.")) "factory new obscured its native intake boundary."
-    $emptyLocalDeadline = [DateTime]::UtcNow.AddSeconds(10)
+    # Allow the same cold-start budget as file intake for the scheduler and worker.
+    $emptyLocalDeadline = [DateTime]::UtcNow.AddSeconds(30)
     do {
         $emptyLocalTask = @((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq $emptyLocalId })[0]
         if ($null -ne $emptyLocalTask.backgroundSession -or [string]$emptyLocalTask.status -in @("awaiting-input", "held", "failed")) { break }
@@ -1750,7 +1752,7 @@ try {
     Assert-Equal "Untitled local task" ([string]$emptyLocalTask.title) "Empty local task received the wrong title."
     Assert-True ([string]$emptyLocalTask.brief -match 'Ask the user what they want implemented') "Empty local task did not require a user handoff."
     Assert-True ([string]$emptyLocalTask.status -in @("starting", "planning", "awaiting-input", "held")) "Empty local task did not leave the native scheduler queue."
-    Assert-True ($null -ne $emptyLocalTask.backgroundSession) "Empty local task did not record a worker session."
+    Assert-True ($null -ne $emptyLocalTask.backgroundSession) "Empty local task did not record a worker session ($($emptyLocalTask.status), $($emptyLocalTask.error))."
     $emptyLocalSourceId = [string]$emptyLocalTask.source.id
     $emptyLocalStatusOutput = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "factory.ps1") status -NoReconcile -Repository $repository -ClaudeCommand $fakeClaude | Out-String)
     Assert-True ($emptyLocalStatusOutput.Contains("Source: local / $emptyLocalSourceId")) "Factory status did not identify a local task source."
@@ -1762,7 +1764,7 @@ try {
     $automaticLocalOutput = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "factory.ps1") new $localText --auto -Repository $repository -ClaudeCommand $fakeClaude | Out-String)
     $automaticLocalId = [regex]::Match($automaticLocalOutput, 'local:[0-9]{8}-[0-9]{6}-[0-9a-f]{8}').Value
     Assert-True ([bool]$automaticLocalId) "factory new --auto did not return a native local task ID."
-    $automaticLocalDeadline = [DateTime]::UtcNow.AddSeconds(10)
+    $automaticLocalDeadline = [DateTime]::UtcNow.AddSeconds(30)
     do {
         $automaticLocalTask = @((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq $automaticLocalId })[0]
         if ($null -ne $automaticLocalTask.backgroundSession -or [string]$automaticLocalTask.status -in @("awaiting-review", "held", "failed")) { break }
@@ -2007,7 +2009,9 @@ try {
     $rotatedClaudeSessionId = [string](Read-FactoryJson $orchestratorIdentityPath).sessionId
     Assert-True ($rotatedClaudeSessionId -ne [string]$preRotationIdentity.sessionId) "Claude rotation resumed the context-heavy session."
     Assert-True ([Array]::IndexOf($rotatedClaudeArgs, "--append-system-prompt") -ge 0) "Claude rotation did not inject its private handoff into bootstrap."
-    Assert-True ($rotatedClaudeArgs -contains [string]$context.projectData) "Claude rotation did not grant the new session access to private handoff state."
+    $inlineHandoff = "<factory-handoff>`n$($claudeHandoff.ReplaceLineEndings("`n"))`n</factory-handoff>"
+    Assert-True (($rotatedClaudeArgs -join "`n").Contains($inlineHandoff)) "Claude rotation omitted the inline handoff."
+    Assert-True ($rotatedClaudeArgs -notcontains [string]$context.projectData) "Claude rotation exposed the private project directory."
     Assert-True (-not (Test-Path -LiteralPath $claudePendingPath)) "Claude rotation left a pending marker that would rotate every subsequent start."
     $activatedClaudeRotation = Read-FactoryJson -Path ([string]$claudePendingRotation.recordPath)
     Assert-Equal "activated" ([string]$activatedClaudeRotation.status) "Claude rotation audit was not finalized."

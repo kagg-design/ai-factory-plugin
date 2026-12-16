@@ -122,6 +122,12 @@ integration, and output. Apply these Codex adaptations:
   stop/restart disconnects all Factory Codex TUIs sharing the runtime home but
   leaves schedulers, workers, task state, and worktrees intact. Only a startup
   report of `Codex Remote: connected` confirms phone readiness.
+- Handle `factory init` before any context initialization using the canonical
+  new project section. Do not initialize state for a dry run. Existing
+  factories require no adoption or reset.
+- `factory add https://github.com/example/plugin/issues/42` is native GitHub
+  intake using gh. Respect the pinned local and pr-only stopping points.
+  Both omit GO. Only the team merges a pr-only PR.
 - `factory new` and local task text require no Asana connector. If the user asks
   to import an Asana URL and no Asana connector is available, explain that one
   connector-dependent operation is unavailable; do not block local tasks.

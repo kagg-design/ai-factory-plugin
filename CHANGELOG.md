@@ -2,6 +2,13 @@
 
 ## Unreleased — 4.0.0
 
+- Add opt-in `factory init` profiles for generic, WordPress and Laravel
+  projects, local handoff and team-owned PRs. Keep existing private
+  configuration, legacy task modes and publication plan hashes unchanged.
+- Import open GitHub Issues and their comments through gh. CI-only projects
+  defer local suites and dependency installation to CI. Explicit local
+  project checks can use the candidate-specific setup hook before handoff.
+
 - Group changed files and highlight fixture paths in task inspection; ask
   workers and reviewers for a verified example when one exists.
 - Add read-only recent Factory attention stats; retain approval source and

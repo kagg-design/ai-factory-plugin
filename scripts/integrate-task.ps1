@@ -83,7 +83,7 @@ function Reset-PipelineWorktree {
         $null = Invoke-PipelineGit -WorkingDirectory $RepositoryRoot -Arguments @("worktree", "add", "--detach", $path, $BaseCommit) -Failure "Could not create $Scope worktree"
     }
     Copy-PipelineIgnoredFiles -Config $Config -RepositoryRoot $RepositoryRoot -Destination $path
-    $null = @(Sync-FactoryWorktreeDependencies -Worktree $path -LogDirectory $LogDirectory)
+    $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $path -LogDirectory $LogDirectory)
     return $path
 }
 
@@ -317,6 +317,7 @@ $integrationAudit = $null
 $productionAudit = $null
 $cleanupAudit = $null
 $script:LastCheckResults = @()
+if ((Get-FactoryPublicationMode $config $task) -ne 'direct') { throw 'Direct integration requires a direct task.' }
 $mayUpdateState = [string]$task.status -eq "approved"
 $claimAttempted = $false
 $pipelineClaimed = $false
@@ -333,6 +334,7 @@ try {
     if ($null -eq $review -or [string]$review.verdict -ne "approved" -or [string]$review.commit -ne $taskCommit) {
         throw "Task '$TaskId' has no approved review for '$taskCommit'."
     }
+    if ([int](Get-FactoryNestedValue $plan 'version' 1) -ne 1) { throw 'Direct integration requires a direct plan.' }
     $planHash = Assert-FactoryIntegrationPlan -Plan $plan -TaskId $TaskId -Commit $taskCommit
     if ($null -eq $approval -or [string]$approval.commit -ne $taskCommit -or [string]$approval.planHash -ne $planHash) {
         throw "Task '$TaskId' approval does not match its immutable review plan."
@@ -408,7 +410,7 @@ try {
     $integrator = Reset-PipelineWorktree -RepositoryRoot $repositoryRoot -WorktreeRoot ([string]$context.worktreeRoot) -Scope integrator -BaseCommit $remoteDevelopment -Config $config -LogDirectory $dependencyLogDirectory
     $integrationMessage = New-PipelineMergeMessage -Task $task -TaskCommit $taskCommit -TargetBranch $developmentBranch
     $integrationMerge = Invoke-PipelineMerge -Worktree $integrator -Commit $taskCommit -Label "Development" -Message $integrationMessage
-    $null = @(Sync-FactoryWorktreeDependencies -Worktree $integrator -LogDirectory $dependencyLogDirectory)
+    $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $integrator -LogDirectory $dependencyLogDirectory)
     $release = $null
     $releaseMerge = ""
     if (-not $developmentOnly) {
@@ -422,7 +424,7 @@ try {
         }
         $productionMessage = New-PipelineMergeMessage -Task $task -TaskCommit $taskCommit -TargetBranch $productionBranch -Promoting $promoting
         $releaseMerge = Invoke-PipelineMerge -Worktree $release -Commit $productionSource -Label "Production" -Message $productionMessage
-        $null = @(Sync-FactoryWorktreeDependencies -Worktree $release -LogDirectory $dependencyLogDirectory)
+        $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $release -LogDirectory $dependencyLogDirectory)
     }
 
     $integrationCheckHandle = $null

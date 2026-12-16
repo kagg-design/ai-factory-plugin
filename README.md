@@ -10,13 +10,12 @@ AI Factory orchestrates Claude Code, Codex and Gemini. It turns normalized
 tasks into a persistent development queue:
 
 ```text
-Asana (read-only) → AI normalization → native intake boundary → queue
-                   → background worker sessions → external Git worktrees
-                   → tests → task commit series → human review
-                   → serialized integration → push → cleanup
+GitHub Issues, Asana, local tasks or normalized files
+  → native intake → queue → isolated Git worktrees → checks → review
+  → local branch, team-owned PR, managed PR merge or direct publication
 ```
 
-Asana is the built-in connector-backed adapter. Native intake is source-neutral,
+GitHub Issues and Asana have built-in adapters. Native intake is source-neutral,
 so a normalized envelope from a manual or future adapter can enter through
 `factory add --file <task.json>` without giving AI permission to edit the queue.
 An operator can also create a native local task directly with `factory new`,
@@ -55,8 +54,8 @@ compatibility, maintenance snapshots and repair-queue supersession.
 - Claude Code 2.1.139 or newer; the current Agent View release is recommended
 - an authenticated Asana connector available to Claude Code for Asana-backed
   intake (`factory add --file` does not require it)
-- a remote development branch (`develop` by default); the production branch is
-  optional and an empty `productionBranch` enables development-only publication
+- an authenticated GitHub CLI (`gh`) for GitHub Issues and pull requests
+- a remote development branch. A production branch is optional.
 
 Check Claude Code before starting:
 
@@ -66,15 +65,17 @@ claude --version
 
 ## Install and configure
 
-Clone this repository to any directory and add that directory to `PATH`. The
+Clone this repository or extract the runtime ZIP. Add the directory containing
+`factory.ps1` to `PATH`. The
 launcher resolves its scripts relative to its own location. Do not copy an
 existing user's `runtime/`, project config, or `rock-cycle.json` into a
 distribution. New project configs use `config.default.json` for omitted values;
 the private project file keeps only overrides. The defaults have no repository
 names, Asana IDs, or production branch configured. See
-[Project configuration](docs/dev/PROJECT-CONFIG.md). Configure
-each target repository with `factory config edit` before enabling Asana intake
-or publication. The default is development-only, with automatic pushes off.
+[Project configuration](docs/dev/PROJECT-CONFIG.md). Start with `factory init`
+for a new project. Use `factory config edit` for later changes and optional
+Asana setup. Skipping initialization preserves the historical development-only
+defaults, with automatic pushes off.
 
 The optional legacy ROCK launcher uses a private, ignored
 `rock-cycle.json`. Copy `rock-cycle.example.json` to that name and fill in
@@ -100,6 +101,57 @@ source repository's own Factory project key includes its absolute path, so
 relocating that project's saved queue needs a separate offline migration; a
 folder rename alone does not migrate it. Leave the original `runtime/` intact
 until the migrated state is verified.
+
+## Set up a new project
+
+Run `factory init` in the target clone **before the first start**. Factory reads
+committed files, shows the detected stack, branch and suggested checks, and asks
+before saving private settings. It leaves existing projects unchanged. No
+migration or setup is needed when upgrading an existing factory.
+
+```powershell
+factory init --dry-run
+factory init
+factory start
+```
+
+For a WordPress plugin with tests on GitHub, use the following setup instead.
+The team keeps control of the merge. Replace the sample issue URL with yours.
+
+```powershell
+factory init --mode pr-only --ci-only
+factory start
+```
+
+In a non-interactive terminal, preview the plan with `--dry-run` and add
+`--yes` to save it. Use `--base BRANCH` if the team sends PRs to a different
+branch from the remote default.
+
+From another terminal in the same project, or with the `!` prefix in a
+running orchestrator, import an open issue including its discussion.
+
+```powershell
+factory add https://github.com/example/plugin/issues/42
+factory status
+```
+
+The worker proposes a plan first. Add `--auto` to begin immediately. CI-only
+workers can write regression tests and check the Git diff without installing
+Composer, npm, a WordPress site or a test database. A successful independent
+review opens a PR. Factory observes checks for its reviewed commit. It never
+merges a `pr-only` PR, closes the issue or deletes the worktree automatically.
+
+| Setup option | Where Factory stops |
+| --- | --- |
+| `--mode local` (init default) | Reviewed local branch and worktree, no remote writes |
+| `--mode pr-only` | Worker PR and GitHub checks, team merges |
+| `--mode pr-merge` | Existing `pr` pipeline, GO and successful CI before merge |
+| `--mode direct` | GO and configured candidate checks before push |
+
+For projects with local tests, supply a trusted command such as
+`factory init --check "composer test" --check "npm test" --install`.
+Discovered commands are suggestions. See [project profiles](docs/dev/PROJECT-CONFIG.md#project-profiles)
+for overrides, limits and compatibility with earlier releases.
 
 ## Start the factory
 
@@ -1135,7 +1187,7 @@ that process with `factory scheduler restart`.
 Factory reads the PR's GitHub checks directly. It waits for at least one
 successful `pull_request` check and for all reported checks to finish without a
 failure or cancellation. An empty check set never authorizes a merge. Existing
-task plans that pinned check names keep that gate. The default mode is `direct`;
+task plans that pinned check names keep that gate. The legacy default mode is `direct`;
 each task records its mode when enqueued, so tasks already in flight keep their
 original route. No extra worker branch or per-task PR command is needed.
 
@@ -1197,7 +1249,7 @@ Set canonical project checks explicitly when possible:
 
 Configured values are passed to the runner verbatim. In particular, `php
 artisan test` remains single-process; the factory never appends `--parallel`
-to an operator-provided command. When checks are empty, Composer projects infer
+to an operator-provided command. In projects without a profile, when checks are empty, Composer projects infer
 `composer install --no-interaction --no-progress` first. Laravel then infers
 `vendor/bin/pint --test` when available and `php artisan test --parallel
 --processes=N`, where `N` is half the logical processor count rounded up and

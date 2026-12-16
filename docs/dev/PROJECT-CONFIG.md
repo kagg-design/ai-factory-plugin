@@ -1,11 +1,95 @@
 # Project configuration
 
-Factory keeps one private `config.json` per repository. Run `factory paths` from
-the repository to find the selected file, or `factory config edit` to open it.
+Factory keeps one private `config.json` per repository. In a new clone run
+`factory init` first. For an existing project use `factory paths` to locate
+the selected file or `factory config edit` to open it.
 The normal location is `%LOCALAPPDATA%\ClaudeFactory\projects\<project-key>`;
 older projects may still use `<plugin>\runtime\projects\<project-key>`. When
 both exist, the AppData project takes precedence. Do not put this file, IDs,
 paths, or credentials in an application repository.
+
+## Project profiles
+
+Use `factory init` before running other commands in a new clone. A bare
+invocation in a terminal asks for a base, delivery method and checks. Press
+Enter to keep a proposed value. Select trusted checks by number, separated
+by commas, or enter your own command. Redirected input previews the plan unless
+`--yes` is supplied. `--dry-run` never writes settings, even with `--yes`.
+Existing configurations are left alone, including settings created by
+`factory start` or `factory paths`. Use `factory config edit` to change those.
+
+```powershell
+factory init --profile wordpress --mode pr-only --ci-only --base main --yes
+factory init --profile generic --mode local --check "npm test"
+factory init --profile laravel --mode direct --install --check "php artisan test"
+```
+
+These are alternative setups for separate projects. Detection reads tracked
+files at the selected remote branch (up to 512 KiB per manifest or guide),
+checks WordPress plugin headers and Laravel dependencies, and inspects
+Composer/npm scripts, test files, setup files, recent Git history and up to
+20 workflow files. README, CONTRIBUTING and AGENTS references help rank
+suggestions. `--github` additionally reads recent merged PR targets via `gh`.
+Fetch the base first. The default comes from origin/HEAD, then common remote
+branches. Override the suggestion with `--base`. Only the Laravel profile
+enables browser preview. New profiles start without IDE integration, copied
+environment files or automatic dependency installation. `--install` explicitly
+enables lockfile-based Composer and npm installation.
+
+The first example stores the following private overrides, plus detected
+repository identity and worker instructions.
+
+```json
+{
+  "projectProfile": {
+    "version": 1,
+    "stack": "wordpress",
+    "verification": "ci",
+    "dependencies": "none",
+    "checks": []
+  },
+  "developmentBranch": "main",
+  "publication": { "mode": "pr-only" },
+  "preview": { "enabled": false },
+  "ide": { "phpstormWorktreeProject": false },
+  "copyIgnoredFiles": []
+}
+```
+
+* `local` retains a reviewed branch in `local-ready`. Inspect the task to
+  find its exact commit and worktree. There is no GO or push.
+* `pr-only` pushes the worker branch and opens or updates the PR on an
+  approved review. `pr-checks` waits for CI independently of merge approvals.
+  `pr-ready` hands the checked PR to the team. `pr-failed` reports a failure,
+  changed identity, unreadable checks or timeout. Use `factory pr ID` to
+  refresh after a rerun. No automatic rework, merge, issue closure or
+  cleanup occurs on this route. Review and rework remain available through
+  the orchestrator. Neither manual nor automatic GO can promote a handoff.
+* `pr-merge` selects the established `pr` mode and preserves its review,
+  GO, CI and merge gates. Both PR modes use GitHub checks. Configure named
+  checks via `publication.developmentChecks`. With an empty list, Factory waits
+  for all reported checks to finish without failures and requires a successful
+  `pull_request` check. If no such workflow is reported, `pr-only` also accepts
+  a successful push or external CI check on the PR. This never grants a merge.
+* `direct` requires one or more explicit `--check` commands and enables
+  development publication after GO. These commands initialize
+  `integrationTestCommands`. Installation alone cannot satisfy that gate.
+  Production remains disabled. No mode is changed on previously queued tasks.
+
+With `verification: "targeted"`, optional `checks` run from the exact clean
+worker checkout via `scripts/project-checks.ps1`. Only enter trusted commands.
+They run in PowerShell, can execute worktree code, and must exit nonzero on
+failure. The runner is available to the worker after sync, verifies the
+rebased checkout on sync finalization and repeats the checks before recording
+an approved review. An enabled `isolatedTestSetup` can prepare a local WordPress
+fixture for `worker`, `sync` and `review` with the same attestation as
+[publication candidates](../../README.md#candidate-specific-wordpress-test-setup).
+The hook owns fixture provisioning and lifetime. CI-only verification skips
+these local suites and reports their deferral separately from the diff check.
+
+Projects without `projectProfile` retain the historical defaults and command
+inference. The compatibility path is also used when setup is skipped.
+No changes to live projects or old plan hashes are needed.
 
 ## How the file works
 
@@ -66,7 +150,7 @@ default values and command arrays is `config.default.json`.
 | `codexCommand`, `codexModel`, `codexReasoningEffort` | `codex`, `inherit`, `inherit` | Codex runner options when Codex is selected. |
 | `ide.phpstormWorktreeProject` | `true` | For every Factory, Factory startup opens the existing PhpStorm projects for the main repository and its computed worktree container; worker startup checks the container again. It only opens a project when PhpStorm is running, its `.idea` exists, and its named window is absent. Factory never creates or edits `.idea`. Workers receive a worktree-specific search glob. Set `false` to disable this behavior for one repository. |
 | `autoPushDevelopment`, `autoPromoteToProduction` | `false`, `false` | Publication authorization switches. |
-| `publication.mode` | `direct` | Direct branch publication or PR publication (`pr`). |
+| `publication.mode` | `direct` | Legacy direct default. New profiles support local, pr-only, pr (pr-merge) and direct. |
 | `publication.developmentChecks`, `publication.productionChecks` | empty arrays | Named CI checks required for PR publication on each target branch. |
 | `publication.developmentPostMergeChecks` | empty array | Commit checks required on the exact development merge before Factory opens a production PR. A missing check blocks after 10 minutes; a pending check blocks after 60 minutes; a failed check blocks immediately. For example, set `["deploy/pipeline/Deploy to Stage"]` to require a stage deployment status. |
 | `productionMode`, `allowUnrelatedDevelopCommitsToProduction` | `merge-develop`, `true` | Production merge policy; the two settings must form `merge-develop/true` or `task-only/false`. |

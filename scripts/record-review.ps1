@@ -142,9 +142,13 @@ try {
     $now = Get-FactoryUtcTimestamp
     $integrationPlan = $null
     $series = $null
+    $projectChecks = $null
     if ($verdict -eq "approved") {
         $publicationMode = Get-FactoryPublicationMode -Config $config -Task $task
-        if ($publicationMode -eq 'pr' -and $Mode -eq 'operator-direct') {
+        $handoff = $publicationMode -in @('local','pr-only')
+        $profile = Get-FactoryProjectProfile $config
+        if ($handoff -and $config.productionBranch) { throw 'Local and PR-only tasks cannot promote to production.' }
+        if ($publicationMode -ne 'direct' -and $Mode -eq 'operator-direct') {
             throw 'PR publication requires a formal review; operator-direct approval is unavailable.'
         }
         $publicationConfig = Get-FactoryNestedValue $config 'publication'
@@ -181,9 +185,16 @@ try {
             throw "Worker result base differs from the reviewed task series."
         }
 
+        if ($profile) {
+            $projectChecks = & (Join-Path $PSScriptRoot 'project-checks.ps1') -Repository $context.repositoryRoot -TaskId $TaskId -Scope review -ExpectedCommit $reviewCommit | ConvertFrom-Json -DateKind String
+        }
         $savedCommands = Get-FactoryNestedValue -Target $state -Name "resolvedCommands"
         $integrationCommands = @()
-        if ($publicationMode -eq 'direct') {
+        if ($profile -and $publicationMode -eq 'direct') {
+            # A reviewer may not replace the operator's approved command list.
+            $integrationCommands = @($config.integrationTestCommands)
+            foreach ($command in $integrationCommands) { Assert-FactoryProjectCheck $command }
+        } elseif ($publicationMode -eq 'direct') {
             $integrationCommands = @(Resolve-FactoryReviewCommands `
                 -InputValue (Get-FactoryNestedValue -Target $reviewInput -Name "integrationTestCommands" -Default @()) `
                 -ConfigValue (Get-FactoryNestedValue -Target $config -Name "integrationTestCommands" -Default @()) `
@@ -197,7 +208,11 @@ try {
             throw "Approved review requires at least one integration test command."
         }
         $releaseCommands = @()
-        if (-not $developmentOnly -and $publicationMode -eq 'direct') {
+        if ($profile -and -not $developmentOnly -and $publicationMode -eq 'direct') {
+            $releaseCommands = @($config.releaseTestCommands)
+            if (-not $releaseCommands.Count) { $releaseCommands = @($integrationCommands) }
+            foreach ($command in $releaseCommands) { Assert-FactoryProjectCheck $command }
+        } elseif (-not $developmentOnly -and $publicationMode -eq 'direct') {
             $releaseCommands = @(Resolve-FactoryReviewCommands `
                 -InputValue (Get-FactoryNestedValue -Target $reviewInput -Name "releaseTestCommands" -Default @()) `
                 -ConfigValue (Get-FactoryNestedValue -Target $config -Name "releaseTestCommands" -Default @()) `
@@ -209,7 +224,7 @@ try {
         $developmentChecks = @()
         $developmentPostMergeChecks = @()
         $productionChecks = @()
-        if ($publicationMode -eq 'pr') {
+        if ($publicationMode -in @('pr','pr-only')) {
             $developmentChecks = @((Get-FactoryNestedValue $publicationConfig 'developmentChecks' @()) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ } | Select-Object -Unique)
             $developmentPostMergeChecks = @((Get-FactoryNestedValue $publicationConfig 'developmentPostMergeChecks' @()) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ } | Select-Object -Unique)
             $productionChecks = @((Get-FactoryNestedValue $publicationConfig 'productionChecks' @()) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ } | Select-Object -Unique)
@@ -226,7 +241,7 @@ try {
             }
         }
         $integrationPlan = [pscustomobject][ordered]@{
-            version = if ($publicationMode -eq 'pr') { 2 } else { 1 }
+            version = if ($handoff) { 3 } elseif ($publicationMode -eq 'pr') { 2 } else { 1 }
             taskId = $TaskId
             taskCommit = $reviewCommit
             taskCommits = @($series.commits)
@@ -239,7 +254,7 @@ try {
             allowUnrelatedDevelopCommitsToProduction = $allowsUnrelatedDevelopment
             integrationTestCommands = @($integrationCommands)
             releaseTestCommands = @($releaseCommands)
-            autoPushDevelopment = ($publicationMode -eq 'pr' -or [bool]$config.autoPushDevelopment)
+            autoPushDevelopment = (-not $handoff -and ($publicationMode -eq 'pr' -or [bool]$config.autoPushDevelopment))
             autoPromoteToProduction = (-not $developmentOnly -and ($publicationMode -eq 'pr' -or [bool]$config.autoPromoteToProduction))
             publicationMode = $publicationMode
             developmentChecks = @($developmentChecks)
@@ -290,6 +305,7 @@ try {
         mode = $Mode
         integrationPlan = $integrationPlan
     })
+    if ($projectChecks) { Set-FactoryProperty $task.review 'projectChecks' $projectChecks }
     if ($ReviewerSnapshot) {
         Set-FactoryProperty $task.review 'runtime' $selectedReviewer.runtime
         Set-FactoryProperty $task.review 'model' $selectedReviewer.model
@@ -301,7 +317,8 @@ try {
     Set-FactoryProperty -Target $task -Name "production" -Value $null
     Set-FactoryProperty -Target $task -Name "cleanup" -Value $null
     Set-FactoryProperty -Target $task -Name "error" -Value $null
-    Set-FactoryProperty -Target $task -Name "status" -Value "awaiting-review"
+    $nextStatus = if ($verdict -eq 'approved' -and $publicationMode -eq 'local') { 'local-ready' } else { 'awaiting-review' }
+    Set-FactoryProperty -Target $task -Name "status" -Value $nextStatus
     Set-FactoryProperty -Target $task -Name "updatedAt" -Value $now
     Set-FactoryProperty -Target $state -Name "updatedAt" -Value $now
     Write-FactoryJsonAtomic -Path ([string]$context.statePath) -Value $state
@@ -324,11 +341,12 @@ try {
 } finally {
     Exit-FactoryMutex -Mutex $mutex
 }
-if ($verdict -eq 'approved' -and $publicationMode -eq 'pr') {
+if ($verdict -eq 'approved' -and $publicationMode -in @('pr','pr-only')) {
     try {
         $opened = (& (Join-Path $PSScriptRoot 'open-task-pr.ps1') -Repository $context.repositoryRoot -TaskId $TaskId | Out-String).Trim()
         if (-not $opened) { throw 'PR opening returned no result.' }
         $reviewOutput.pr = $opened | ConvertFrom-Json -DateKind String
+        if ($publicationMode -eq 'pr-only') { $reviewOutput.status = 'pr-checks' }
     } catch {
         # The review is durable. The scheduler retries opening the same PR.
         $reviewOutput.prError = $_.Exception.Message

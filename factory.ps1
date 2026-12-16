@@ -3,7 +3,7 @@
 param(
     [Parameter(Position = 0)]
     [ValidateSet(
-        "help", "status", "stats", "ci", "pr", "merge", "inspect", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
+        "help", "init", "status", "stats", "ci", "pr", "merge", "inspect", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
         "cleanup", "concurrency", "completion", "start", "restart", "rotate", "agents", "codex-server", "paths", "runtime", "config",
         "scheduler", "tick", "pause", "resume", "stop", "wait", "purge", "archive:seed", "rock", "source", "incident"
     )]
@@ -25,7 +25,7 @@ param(
         $staticValues = @(switch ($typedCommand) {
             "help" {
                 @(
-                    "status", "stats", "ci", "pr", "inspect", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
+                    "init", "status", "stats", "ci", "pr", "inspect", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
                     "cleanup", "concurrency", "completion", "start", "restart", "agents", "codex-server", "paths", "runtime",
                     "rotate", "config", "scheduler", "tick", "pause", "resume", "stop", "wait",
                     "purge", "archive:seed", "help"
@@ -36,9 +36,10 @@ param(
                     "all", "queued", "starting", "planning", "awaiting-input",
                     "running", "syncing", "awaiting-review", "approved",
                     "integrating", "production", "held", "rejected", "blocked",
-                    "failed", "done"
+                    "local-ready", "pr-checks", "pr-ready", "pr-failed", "failed", "done"
                 )
             }
+            "init" { "--mode", "--profile", "--base", "--ci-only", "--check", "--install", "--dry-run", "--github", "--yes" }
             "stats" { "--days" }
             "completion" { "status", "enable" }
             "config" { "path", "edit" }

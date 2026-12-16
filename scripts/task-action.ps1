@@ -44,6 +44,7 @@ try {
 
     switch ($Action) {
         "go" {
+            if ($publicationMode -in @('local','pr-only')) { throw "$publicationMode tasks never authorize publication through go." }
             if ($publicationMode -eq 'pr') {
                 $pr = Get-FactoryNestedValue $task 'pr'
                 if ([string](Get-FactoryNestedValue $pr 'status') -ne 'open' -or [string](Get-FactoryNestedValue $pr 'commit') -cne [string]$task.commit) {
@@ -85,6 +86,7 @@ try {
             if ($null -eq $integrationPlan) {
                 throw "Task '$TaskId' review has no executable integration plan. Run review again."
             }
+            if ([int](Get-FactoryNestedValue $integrationPlan 'version' 1) -eq 3) { throw 'A handoff plan cannot be approved for publication.' }
             $planHash = Assert-FactoryIntegrationPlan `
                 -Plan $integrationPlan `
                 -TaskId $TaskId `
@@ -363,7 +365,7 @@ try {
                 Set-FactoryProperty -Target $state -Name "active" -Value $true
                 break
             }
-            if ([string]$task.status -in @("approved", "integrating", "production", "syncing", "done", "rejected")) {
+            if ([string]$task.status -in @("approved", "integrating", "production", "syncing", "done", "rejected", "local-ready", "pr-checks", "pr-ready", "pr-failed")) {
                 throw "Task '$TaskId' is in operator-controlled state '$($task.status)' and cannot release its session."
             }
             if ($null -eq $task.backgroundSession -or -not [string]$task.backgroundSession.id) {

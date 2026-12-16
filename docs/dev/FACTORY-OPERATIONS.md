@@ -37,6 +37,11 @@ all Factory Codex terminals under that home connect to it as clients.
 
 ## 2. Safe startup
 
+In a fresh clone, run `factory init` **before** startup or commands that
+create the private project context. See [project profiles](PROJECT-CONFIG.md#project-profiles).
+For an existing factory continue using its saved settings. The steps below
+also cover the legacy setup path.
+
 Start the factory from the target Git repository:
 
 ```powershell
@@ -706,6 +711,22 @@ command turn:
 !factory new "Fix the profile export"
 !factory new
 ```
+
+### Create a task from GitHub
+
+Use `factory add https://github.com/example/plugin/issues/42` with an authenticated
+gh client. This reads the open issue and up to 50 comments, each limited to
+4,000 characters including attribution. Use a reviewed file with `factory new`
+if the discussion exceeds intake limits. Check the target clone first. A
+different repository requires an explicit `--force`. Repeating a link
+(including a comment fragment) does not queue a second task.
+
+A local result stops at `local-ready`. Inspect the retained worktree and
+commit. With `pr-only`, Factory opens the worker PR after review, observes
+checks as `pr-checks`, and reports `pr-ready` or `pr-failed`. Use `factory pr ID`
+to refresh CI for the exact reviewed head. Both modes omit GO. Team members
+decide whether and how to merge. The publication steps below describe
+managed PR merges and direct publication only.
 
 ### Create a task from Asana
 

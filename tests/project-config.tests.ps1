@@ -24,6 +24,10 @@ try {
     Assert-Config ($expanded.publication.developmentPostMergeChecks -is [Array] -and @($expanded.publication.developmentPostMergeChecks).Count -eq 0) 'An empty post-merge check array became null.'
     Assert-Config ($expanded.metricsReporterNames -is [Array]) 'A null legacy list was not normalized.'
 
+    Assert-Config ((Get-FactoryPublicationMode $expanded) -eq 'direct' -and $expanded.developmentBranch -eq 'develop') 'Legacy branch or delivery default changed.'
+    Assert-Config ($expanded.preview.enabled -and $expanded.ide.phpstormWorktreeProject -and '.env' -in $expanded.copyIgnoredFiles) 'Legacy setup changed.'
+    Assert-Config ((Get-FactoryPublicationMode $expanded ([pscustomobject]@{publicationMode='pr'})) -eq 'pr') 'Existing PR task changed mode.'
+    Assert-Config ((Get-FactoryPublicationMode $expanded ([pscustomobject]@{})) -eq 'direct') 'An old task without a mode was rerouted.'
     $compact = Get-FactoryProjectConfigOverrides -Config $expanded
     Assert-Config ($null -eq $compact.PSObject.Properties['concurrency'] -and $null -eq $compact.PSObject.Properties['pollCron']) 'Deprecated keys survived compaction.'
     Assert-Config ($null -eq $compact.PSObject.Properties['preview'] -and $null -eq $compact.PSObject.Properties['metricsReporterNames']) 'Default values survived compaction.'
@@ -80,6 +84,11 @@ try {
         $null = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PluginRoot 'scripts/project-context.ps1') -Repository $repository -Initialize
         if ($LASTEXITCODE -ne 0) { throw 'Project context repeat initialization failed.' }
         Assert-Config ([IO.File]::ReadAllText([string]$context.configPath) -ceq $initialText) 'Repeat initialization changed the compact config.'
+        $originalState = [IO.File]::ReadAllBytes($context.statePath)
+        $output = & pwsh -NoProfile -File (Join-Path $PluginRoot 'factory.ps1') init --mode pr-only --ci-only --yes -Repository $repository
+        Assert-Config ($LASTEXITCODE -eq 0 -and $output -match 'Existing Factory unchanged') 'Setup did not recognize the legacy project.'
+        Assert-Config ([IO.File]::ReadAllText($context.configPath) -ceq $initialText) 'Setup rewrote legacy settings.'
+        Assert-Config ([Linq.Enumerable]::SequenceEqual($originalState,[IO.File]::ReadAllBytes($context.statePath))) 'Setup rewrote the legacy queue.'
 
         $bad = Read-FactoryJson -Path ([string]$context.configPath)
         $bad.testLease.ttlMinutes = 1441

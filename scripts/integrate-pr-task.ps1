@@ -49,7 +49,7 @@ function Assert-PrPull {
 }
 
 function Get-PrCheckDecision {
-    param([string]$Slug, [string]$Head, [string]$MergeHead, [string[]]$Required, [int]$Number)
+    param([string]$Slug, [string]$Head, [string]$MergeHead, [string[]]$Required, [int]$Number, [switch]$Handoff)
     if ($Required.Count -eq 0) {
         $run = Invoke-FactoryNativeProcess gh @('pr', 'checks', [string]$Number, '--repo', $Slug,
             '--json', 'name,bucket,state,workflow,event,link') -WorkingDirectory ([string]$context.repositoryRoot) -TimeoutSeconds 60
@@ -71,12 +71,20 @@ function Get-PrCheckDecision {
         if ($unknown.Count -gt 0) { throw "GitHub returned an unknown check state for PR #$Number." }
         if ($pending.Count -eq 0 -and $failed.Count -eq 0) {
             $prChecks = @($checks | Where-Object { [string]$_.event -eq 'pull_request' })
-            if ($prChecks.Count -eq 0) { $pending += 'Waiting for pull_request CI checks' }
+            # A team handoff can use push workflows or an external CI service.
+            # Keep the existing merge policy strict for managed publication.
+            if ($Handoff -and $prChecks.Count -eq 0) {
+                if (-not @($checks | Where-Object bucket -eq 'pass').Count) { $pending += 'Waiting for a successful PR check' }
+            } elseif ($prChecks.Count -eq 0) { $pending += 'Waiting for pull_request CI checks' }
             elseif (-not @($prChecks | Where-Object { [string]$_.bucket -eq 'pass' }).Count) {
                 $failed += 'No successful pull_request CI check was reported.'
             }
         }
-        return [pscustomobject]@{failed=@($failed);pending=@($pending)}
+        $decision = [pscustomobject]@{failed=@($failed);pending=@($pending)}
+        if ($Handoff) {
+            Set-FactoryProperty $decision 'passed' @($checks | Where-Object bucket -eq 'pass' | ForEach-Object { [string]$_.name })
+        }
+        return $decision
     }
     $observed = New-Object Collections.Generic.List[object]
     $checkShas = @($MergeHead, $Head | Where-Object { $_ -match '^[a-f0-9]{40}$' } | Select-Object -Unique)
@@ -409,6 +417,60 @@ $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScript
 $state = Read-FactoryJson -Path ([string]$context.statePath)
 $task = Get-FactoryTask -State $state -TaskId $TaskId
 $commit = [string]$task.commit
+if ((Get-FactoryPublicationMode $null $task) -eq 'pr-only') {
+    # Never enter the merge pipeline, even for an explicit integration request.
+    if ($PrAction -ne 'observe' -or $task.status -notin @('pr-checks','pr-ready','pr-failed') -or
+        -not (Test-FactoryTaskHasCurrentApprovedReview $task)) { throw 'PR-only delivery permits observation of the reviewed PR only.' }
+    $pr = $task.pr
+    $plan = $task.review.integrationPlan
+    $hash = Assert-FactoryIntegrationPlan $plan $TaskId $commit
+    if ($plan.version -ne 3 -or $plan.publicationMode -ne 'pr-only' -or $pr.commit -cne $commit -or
+        $pr.branch -cne $task.branch -or $pr.base -cne $plan.developmentBranch -or [int]$pr.number -lt 1 -or
+        $pr.repository -notmatch '^[a-z0-9_.-]+/[a-z0-9_.-]+$') { throw 'PR-only handoff identity changed.' }
+    $slug = $pr.repository
+    $next = 'pr-checks'
+    $detail = ''
+    try {
+        $pull = Get-PrPull $slug $pr.number
+        Assert-PrPull $pull $slug $commit $pr.base $pr.branch
+        if ($pull.number -ne $pr.number -or $pull.state -ne 'open') { throw "Expected open PR #$($pr.number). Check its disposition on GitHub." }
+        $checks = Get-PrCheckDecision $slug $commit ([string]$pull.merge_commit_sha) @($plan.developmentChecks) $pr.number -Handoff
+        # gh pr checks selects by number. Check the head again before binding results.
+        $after = Get-PrPull $slug $pr.number
+        Assert-PrPull $after $slug $commit $pr.base $pr.branch
+        if ($after.number -ne $pr.number -or $after.state -ne 'open') { throw 'PR changed while reading CI.' }
+        if ($checks.failed.Count) { $next = 'pr-failed'; $detail = $checks.failed -join ', ' }
+        elseif ($checks.pending.Count) {
+            $detail = $checks.pending -join ', '
+            if ([DateTimeOffset]::UtcNow -gt [DateTimeOffset]::Parse($pr.openedAt).AddMinutes(60)) {
+                $next = 'pr-failed'; $detail = "CI still unconfirmed after 60 minutes: $detail"
+            }
+        } else {
+            $next = 'pr-ready'
+            $passed = if ($plan.developmentChecks.Count) { $plan.developmentChecks } else { $checks.passed }
+            $detail = "Team owns merge. CI passed: $($passed -join ', ')"
+        }
+    } catch { $next = 'pr-failed'; $detail = $_.Exception.Message }
+    $detail = (Remove-FactoryAnsiSequences $detail) -replace '[\x00-\x1f\x7f]', ' '
+    if ($detail.Length -gt 1200) { $detail = $detail.Substring(0,1200) }
+    $lock = Enter-FactoryMutex $context.projectKey
+    try {
+        $latest = Read-FactoryJson $context.statePath
+        $current = Get-FactoryTask $latest $TaskId
+        if ($current.status -ne $task.status -or $current.commit -cne $commit -or $current.pr.number -ne $pr.number -or
+            $current.pr.openedAt -ne $pr.openedAt -or $current.review.integrationPlan.planHash -cne $hash -or
+            $current.updatedAt -cne $task.updatedAt -or
+            (Get-FactoryPublicationMode $null $current) -ne 'pr-only') { throw 'Task changed during PR observation.' }
+        $current.status = $next
+        $current.error = if ($next -eq 'pr-failed') { $detail } else { $null }
+        $current.updatedAt = Get-FactoryUtcTimestamp
+        Set-FactoryProperty $current.pr 'checks' ([pscustomobject]@{commit=$commit;status=$next;summary=$detail;observedAt=$current.updatedAt})
+        $latest.updatedAt = $current.updatedAt
+        Write-FactoryJsonAtomic $context.statePath $latest
+    } finally { Exit-FactoryMutex $lock }
+    [ordered]@{taskId=$TaskId;status=$next;url=$pr.url;commit=$commit;reason=$detail} | ConvertTo-Json -Depth 8
+    return
+}
 if ((Get-FactoryPublicationMode -Config $null -Task $task) -ne 'pr' -or [string]$task.status -notin @('approved', 'integrating', 'production', 'blocked')) {
     throw "Task '$TaskId' is not ready for PR publication."
 }
@@ -416,6 +478,7 @@ $review = Get-FactoryNestedValue $task 'review'
 $plan = Get-FactoryNestedValue $review 'integrationPlan'
 $approval = Get-FactoryNestedValue $task 'approval'
 $planHash = Assert-FactoryIntegrationPlan -Plan $plan -TaskId $TaskId -Commit $commit
+if ($plan.version -ne 2) { throw 'Merge requires a PR publication plan.' }
 if ([string]$approval.commit -cne $commit -or [string]$approval.planHash -cne $planHash -or [string]$review.verdict -ne 'approved') {
     throw "Task '$TaskId' lacks current approval for its PR plan."
 }

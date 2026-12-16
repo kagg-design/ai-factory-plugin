@@ -15,6 +15,10 @@ try {
     try {
         $names = @($archive.Entries | ForEach-Object FullName)
         Assert-Distribution ($names.Count -gt 100) 'Runtime package is unexpectedly small.'
+        foreach ($file in @('scripts/init-project.ps1','scripts/project-checks.ps1','scripts/github-issue.ps1',
+                'scripts/open-task-pr.ps1','scripts/integrate-pr-task.ps1','docs/dev/PROJECT-CONFIG.md','docs/dev/FACTORY-OPERATIONS.md')) {
+            Assert-Distribution ("ai-factory-plugin/$file" -cin $names) "Setup or PR handoff file missing: $file"
+        }
         Assert-Distribution (@($names | Where-Object { $_ -notlike 'ai-factory-plugin/*' }).Count -eq 0) 'Archive root differs from the package name.'
         Assert-Distribution (@($names | Where-Object { $_ -match '(^|/)(runtime|tests|tasks|\.git)(/|$)|(^|/)rock-cycle\.json$|build-distribution\.ps1$' }).Count -eq 0) 'Archive contains state, tests, history, or build tooling.'
 

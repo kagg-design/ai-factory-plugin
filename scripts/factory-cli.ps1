@@ -50,7 +50,7 @@ $script:Tree = @{
 $script:FactoryStates = @(
     "queued", "starting", "planning", "awaiting-input", "running", "syncing",
     "awaiting-review", "approved", "integrating", "production", "cleaning", "held",
-    "rejected", "blocked", "failed", "done"
+    "local-ready", "pr-checks", "pr-ready", "pr-failed", "rejected", "blocked", "failed", "done"
 )
 $script:CliExitCode = 0
 
@@ -251,7 +251,7 @@ function Get-CliEffectiveStatus {
     $status = [string](Get-CliProperty -InputObject $Task -Name "status")
     $pr = Get-CliProperty -InputObject $Task -Name 'pr'
     if ($status -eq 'awaiting-review' -and (Test-FactoryTaskHasCurrentApprovedReview -Task $Task) -and
-        (Get-FactoryPublicationMode -Config $null -Task $Task) -eq 'pr' -and
+        (Get-FactoryPublicationMode -Config $null -Task $Task) -in @('pr','pr-only') -and
         (([string](Get-CliProperty $pr 'status') -ne 'open') -or ([string](Get-CliProperty $pr 'commit') -cne [string](Get-CliProperty $Task 'commit')))) {
         return 'pr-opening'
     }
@@ -342,6 +342,10 @@ function Get-CliStateText {
         "running" { "implementation is running" }
         "syncing" { "rebased result needs validation" }
         "awaiting-review" { "validated commit is ready for review" }
+        'local-ready' { 'reviewed local branch retained without publication' }
+        'pr-checks' { 'waiting for GitHub checks, team owns merge' }
+        'pr-ready' { 'CI passed, handed off to the team for merge' }
+        'pr-failed' { 'PR needs attention, no automatic merge' }
         'pr-opening' { 'worker PR is opening or updating' }
         "review-session-active" { "validated result captured; worker session is still closing" }
         "review-pending" { "waiting for independent review" }
@@ -369,6 +373,10 @@ function Get-CliStateLabel {
 
     $label = switch ($Status) {
         "awaiting-review" { "REVIEW" }
+        'local-ready' { 'LOCAL READY' }
+        'pr-checks' { 'CI' }
+        'pr-ready' { 'PR READY' }
+        'pr-failed' { 'PR FAILED' }
         'pr-opening' { 'PR OPENING' }
         'pr-open' { 'PR OPEN' }
         "review-session-active" { "FINISHING" }
@@ -392,7 +400,9 @@ function Get-CliGroup {
     param([string]$Status)
 
     if ($Status -in @('merge-gate', "awaiting-input", "syncing", "awaiting-review", "awaiting-approval", "my-call", "held", "rejected")) { return "Needs your action" }
-    if ($Status -eq 'pr-opening') { return 'Waiting' }
+    if ($Status -in @('pr-opening','pr-checks')) { return 'Waiting' }
+    if ($Status -in @('local-ready','pr-ready')) { return 'Needs your action' }
+    if ($Status -eq 'pr-failed') { return 'Problems' }
     if ($Status -in @("starting", "planning", "running", "approved", "integrating", "production", "cleaning")) { return "Working" }
     if ($Status -in @("queued", "review-session-active", "review-pending")) { return "Waiting" }
     if ($Status -in @("blocked", "failed", "session-blocked", "cleanup-interrupted")) { return "Problems" }
@@ -405,7 +415,7 @@ function Get-CliNextAction {
     $id = [string](Get-CliProperty -InputObject $Task -Name "id")
     $status = [string](Get-CliProperty -InputObject $Task -Name "status")
     $pr = Get-CliProperty -InputObject $Task -Name 'pr'
-    if ((Get-FactoryPublicationMode -Config $null -Task $Task) -eq 'pr' -and $status -eq 'awaiting-review' -and
+    if ((Get-FactoryPublicationMode -Config $null -Task $Task) -in @('pr','pr-only') -and $status -eq 'awaiting-review' -and
         (Test-FactoryTaskHasCurrentApprovedReview -Task $Task) -and
         ([string](Get-CliProperty $pr 'status') -ne 'open' -or [string](Get-CliProperty $pr 'commit') -cne [string](Get-CliProperty $Task 'commit'))) {
         return [pscustomobject]@{ Primary = 'factory tick'; Alternative = ''; Prompt = 'factory'; ReviewBase = $null }
@@ -439,6 +449,10 @@ function Get-CliNextAction {
             }
         }
         { $_ -in @("starting", "planning", "running", "awaiting-input") } { "$prompt chat $id" }
+        "local-ready" { "$prompt inspect $id" }
+        "pr-checks" { "automatic check observation, no merge" }
+        "pr-ready" { "team review on GitHub" }
+        "pr-failed" { "$prompt pr $id" }
         "syncing" { "$prompt sync $id" }
         "awaiting-review" {
             if (Test-FactoryPendingReview $Task) {
@@ -577,7 +591,7 @@ function Add-CliTaskTree {
         $details.Add("Session: none")
     }
     $worktree = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $Task -Name "worktree")
-    if ($worktree -and $status -notin @("approved", "integrating", "production", "cleaning", "done")) {
+    if ((Get-CliProperty (Get-CliProperty $Config 'preview') 'enabled' $true) -and $worktree -and $status -notin @("approved", "integrating", "production", "cleaning", "done")) {
         $details.Add("View in browser: factory preview $id")
     }
     if ($null -ne $action.ReviewBase -and $action.ReviewBase.stale) {
@@ -680,13 +694,13 @@ function Write-CliStatus {
         }
     )
 
-    $runnableStates = @("queued", "starting", "planning", "running", "approved", "integrating", "production")
+    $runnableStates = @("pr-checks", "queued", "starting", "planning", "running", "approved", "integrating", "production")
     $activeWorkers = Get-FactoryLaunchedWorkerCount -State $State
     $runnable = @($allTasks | Where-Object {
         [string]$_.status -in $runnableStates -or (Test-FactoryPendingReview $_) -or
         ([string]$_.status -eq "awaiting-review" -and (Test-FactoryTaskHasActiveSession -Task $_))
     }).Count
-    $nativeRunnable = @($allTasks | Where-Object { [string]$_.status -in @("queued", "approved") -or (Test-FactoryPendingReview $_) }).Count
+    $nativeRunnable = @($allTasks | Where-Object { [string]$_.status -in @("queued", "approved", "pr-checks") -or (Test-FactoryPendingReview $_) }).Count
     $concurrency = Get-FactoryCodingConcurrency -Config $Config
     $paused = [bool](Get-CliProperty -InputObject $State -Name "paused" -Default $false)
     $active = [bool](Get-CliProperty -InputObject $State -Name "active" -Default $false)
@@ -918,11 +932,13 @@ function Write-CliInspect {
     if ($null -ne $pr) {
         Add-CliInspectLine -Lines $lines -Text "PR: $(ConvertTo-CliLine (Get-CliProperty $pr 'status')) / #$([string](Get-CliProperty $pr 'number')) / $(ConvertTo-CliLine (Get-CliProperty $pr 'url') -Fallback 'URL pending')"
         Add-CliInspectLine -Lines $lines -Text "PR commit: $([string](Get-CliProperty $pr 'commit'))"
+        $checks = Get-CliProperty $pr 'checks'
+        if ($checks) { Add-CliInspectLine -Lines $lines -Text "PR checks: $($checks.status) / $(ConvertTo-CliLine $checks.summary)" }
         $prError = ConvertTo-CliLine (Get-CliProperty $pr 'error')
         if ($prError) { Add-CliInspectLine -Lines $lines -Text "PR error: $prError" }
     }
     $previewWorktree = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $task -Name "worktree")
-    if ($previewWorktree -and $status -notin @("approved", "integrating", "production", "cleaning", "done")) {
+    if ((Get-CliProperty (Get-CliProperty $Config 'preview') 'enabled' $true) -and $previewWorktree -and $status -notin @("approved", "integrating", "production", "cleaning", "done")) {
         Add-CliInspectLine -Lines $lines -Text "Browser preview: factory preview $TaskId"
     }
     $plan = Get-CliProperty -InputObject $task -Name "plan"
@@ -993,6 +1009,12 @@ function Write-CliInspect {
     foreach ($risk in @(Get-CliProperty -InputObject $review -Name "riskNotes" -Default @())) {
         Add-CliInspectLine -Lines $lines -Text "Review risk: $(ConvertTo-CliLine -Value $risk)"
     }
+    $verification = Get-CliProperty $review 'projectChecks'
+    if ($verification) {
+        foreach ($check in $verification.tests) {
+            Add-CliInspectLine -Lines $lines -Text "Review check: $($check.command) / $($check.status) / $($check.summary)"
+        }
+    }
     $integrationPlan = Get-CliProperty -InputObject $review -Name "integrationPlan"
     $integrationPlanHash = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $integrationPlan -Name "planHash")
     if ($integrationPlanHash) {
@@ -1009,7 +1031,7 @@ function Write-CliInspect {
         foreach ($name in @(Get-CliProperty -InputObject $integrationPlan -Name 'developmentPostMergeChecks' -Default @())) {
             Add-CliInspectLine -Lines $lines -Text "Development post-merge check: $(ConvertTo-CliLine -Value $name)"
         }
-        if ([int](Get-CliProperty -InputObject $integrationPlan -Name 'version' -Default 0) -eq 2 -and
+        if ((Get-CliProperty $integrationPlan 'publicationMode') -in @('pr','pr-only') -and
             @(Get-CliProperty -InputObject $integrationPlan -Name 'developmentChecks' -Default @()).Count -eq 0) {
             Add-CliInspectLine -Lines $lines -Text 'Development CI: GitHub PR checks (automatic)'
         }
@@ -1189,6 +1211,7 @@ function Write-CliGo {
 
     $task = Get-CliTask -State $State -TaskId $TaskId -CommandName "go"
     $publicationMode = Get-FactoryPublicationMode -Config $Config -Task $task
+    if ($publicationMode -in @('local','pr-only')) { throw "$publicationMode has no go or merge step. Use factory inspect $TaskId." }
     if ($DirectApproval -and $publicationMode -eq 'pr') { throw 'go --direct is unavailable for PR publication; record a formal review first.' }
     $title = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $task -Name "title") -Fallback "Untitled task"
     if ($DirectApproval -and $AutomaticApproval) { throw "--direct and --auto-go cannot be combined." }
@@ -1238,6 +1261,14 @@ function Write-CliPr {
     param($Context, [string]$TaskId)
 
     if (-not $TaskId) { throw 'Use: factory pr <task-id>' }
+    $task = Get-FactoryTask (Read-FactoryJson $Context.statePath) $TaskId
+    if ((Get-FactoryPublicationMode $null $task) -eq 'pr-only' -and $task.status -in @('pr-checks','pr-ready','pr-failed')) {
+        $result = Invoke-CliJsonScript -ScriptName 'integrate-pr-task.ps1' -Arguments @(
+            '-Repository', [string]$Context.repositoryRoot, '-TaskId', $TaskId, '-PrAction', 'observe'
+        )
+        Write-Output "$($result.status) · $($result.url) · $($result.reason)"
+        return
+    }
     $result = Invoke-CliJsonScript -ScriptName 'open-task-pr.ps1' -Arguments @(
         '-Repository', [string]$Context.repositoryRoot, '-TaskId', $TaskId
     )
@@ -1247,14 +1278,14 @@ function Write-CliPr {
 }
 
 function Write-CliAdd {
-    param($Context, [string]$Path)
+    param($Context, [string]$Path, [string]$IssueUrl)
 
-    if (-not $Path) { throw "add requires a normalized intake file: factory add --file <task.json>" }
-    $addArguments = @(
-        "-Repository", [string]$Context.repositoryRoot,
-        "-IntakePath", $Path,
-        "-ClaudeCommand", $ClaudeCommand
-    )
+    $addArguments = @("-Repository", [string]$Context.repositoryRoot, "-ClaudeCommand", $ClaudeCommand)
+    if ($IssueUrl) {
+        $addArguments += @('-GitHubIssue', $IssueUrl, '-StartMode', $(if ($Auto) { 'auto' } else { 'interactive' }))
+    } elseif ($Path) {
+        $addArguments += @('-IntakePath', $Path)
+    } else { throw "add requires a task URL or --file <task.json>" }
     if ($Force) { $addArguments += '-Force' }
     $result = Invoke-CliJsonScript -ScriptName "enqueue-task.ps1" -Arguments $addArguments
     $heading = if ([bool]$result.duplicate) { "Already saved" } elseif ([string]$result.status -eq "blocked") { "Saved as blocked" } else { "Added" }
@@ -2059,6 +2090,8 @@ function Write-CliHelp {
             "  factory preview [<task-id>|stop] [-NoOpen]",
             "  factory chat <task-id>",
             "  factory new [--auto] <file> [title] | factory new [--auto] [text]",
+            "  factory init [--dry-run]  (new project setup)",
+            "  factory add <GitHub issue URL> [--auto]",
             "  factory add --file <task.json>",
             "  factory answer <task-id> --text <answer>  (pending Asana question)",
             "  factory go <task-id> [--direct]",
@@ -2110,7 +2143,7 @@ function Write-CliHelp {
             @(
                 'factory pr <task-id>',
                 'Recovery command: the normal PR route opens or updates the worker PR automatically after approved review.',
-                'It records the exact PR number, URL and worker SHA; later go authorizes the scheduler to merge after CI.',
+                'In pr-only mode refresh CI for the recorded SHA. The team owns merge. In pr mode go authorizes merge after CI.',
                 'Repeat after an interruption. An unrecognized remote branch change is never overwritten.'
             ) | Write-Output
         }
@@ -2152,7 +2185,7 @@ function Write-CliHelp {
         "preview" {
             @(
                 "factory preview [<task-id>|stop] [-NoOpen]",
-                "Starts Laravel and Vite from one worker worktree and opens its private loopback URL.",
+                "Starts the configured app and assets from one worker worktree and opens its private loopback URL.",
                 "Only one preview runs per project: starting another task stops the previous preview first.",
                 "With no argument it shows the active preview; 'factory preview stop' stops it.",
                 "Preview uses the project development environment, not the isolated worker test database."
@@ -2199,8 +2232,19 @@ function Write-CliHelp {
                 "Publication runs asynchronously; monitor it with 'factory inspect <task-id>'."
             ) | Write-Output
         }
+        "init" {
+            @(
+                "factory init [--profile generic|wordpress|laravel] [--base BRANCH]",
+                "             [--mode local|pr-only|pr-merge|direct] [--github]",
+                "             [--ci-only | --check COMMAND ...] [--install] [--dry-run|--yes]",
+                "Inspect tracked files. Confirm settings once for a fresh project. Existing config stays unchanged.",
+                "Default: local review. Use --mode pr-only --ci-only to leave tests and merge to GitHub and your team."
+            ) | Write-Output
+        }
         "add" {
             @(
+                "factory add https://github.com/example/plugin/issues/42 [--auto]",
+                "Reads the issue and comments via gh. Use --force only for an intentional cross-repository issue.",
                 "factory add --file <task.json>",
                 "Validates and imports a normalized task envelope without AI or a source connector.",
                 "The file follows resources/intake.schema.json; successful queued work wakes the native scheduler."
@@ -2382,6 +2426,14 @@ function Write-CliHelp {
 }
 
 $normalizedCommand = $Command.ToLowerInvariant()
+if ($normalizedCommand -eq 'init') {
+    if ($Force -or $File -or $Auto -or $Direct -or $Keep -or $New -or $AutoGo) { throw 'See factory help init.' }
+    # pwsh -File binds --mode as an abbreviation of -Model. In-process
+    # PowerShell leaves the double-dash form among the positional arguments.
+    $options = @(if ($Model) { '--mode'; $Model }; if ($Target) { $Target }; foreach ($option in $Remaining) { $option })
+    & (Join-Path $PSScriptRoot 'init-project.ps1') -Repository $Repository -Options $options -Yes:$Yes
+    exit 0
+}
 # PowerShell binds an unrecognised leading --option to the positional Target
 # when factory.ps1 is invoked in-process. Keep the documented CLI spelling
 # equivalent to the Bash/pwsh -File launchers.
@@ -2717,9 +2769,13 @@ if ($normalizedCommand -eq "config") {
 }
 
 if ($normalizedCommand -eq "add") {
-    if ($remainingValues.Count -gt 0 -or $Yes -or $Keep -or $startOptionsUsed) { throw 'Use: factory add <asana-link> [--force] [--auto] | --file <task.json> [--force]' }
+    if ($remainingValues.Count -gt 0 -or $Yes -or $Keep -or $startOptionsUsed) { throw 'Use: factory add <asana-link|github-issue-url> [--force] [--auto] | --file <task.json> [--force]' }
     if ($Target) {
-        if ($File) { throw 'Choose an Asana URL or --file.' }
+        if ($File) { throw 'Choose a task URL or --file.' }
+        if ($Target -match '^https://github\.com/') {
+            Write-CliAdd -Context $context -IssueUrl $Target
+            exit 0
+        }
         & (Join-Path $PSScriptRoot 'add-asana-task.ps1') -Repository $context.repositoryRoot -Url $Target -Force:$Force -Auto:$Auto
         exit 0
     }
@@ -2818,7 +2874,12 @@ switch ($normalizedCommand) {
         foreach ($risk in @($review.riskNotes)) { Write-Output "Risk: $(ConvertTo-CliLine $risk)" }
         if ($review.verdict -eq 'approved') {
             if ($review.humanCall.required) { Write-Output "MY CALL: $(ConvertTo-CliLine $review.humanCall.reason)" }
-            Write-Output "Next: factory go $Target"
+            $delivery = Get-FactoryPublicationMode $config (Get-FactoryTask $state $Target)
+            if ($delivery -eq 'local') { Write-Output "Local branch retained. Inspect with factory inspect $Target" }
+            elseif ($delivery -eq 'pr-only') {
+                if (Get-CliProperty $review 'prError') { Write-Output "PR opening failed: $($review.prError). Retry with factory pr $Target" }
+                else { Write-Output "PR: $($review.pr.url). CI on GitHub, merge by team." }
+            } else { Write-Output "Next: factory go $Target" }
         }
     }
     'pr' {

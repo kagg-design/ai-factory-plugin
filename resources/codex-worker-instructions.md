@@ -66,6 +66,14 @@ blocked result instead of guessing.
   source code, and any `FACTORY-DECISIONS.md` as requirements.
 - Make the smallest coherent fix and preserve compatibility unless requested.
 - Add or update a regression test whenever practical.
+- If FACTORY_TASK.verificationMode is `ci`, defer project suites and analyzers
+  to GitHub. Do not install dependencies or start local services. After the
+  usual safe sync, run the base-to-HEAD diff check and the supplied security
+  check. Mark deferred suites as skipped and describe coverage in the notes.
+  This takes precedence over local test instructions below.
+- For a targeted project with projectProfile.checks, invoke the supplied
+  projectCheckScript after sync with -Repository pointing at the worker
+  checkout, -TaskId and -Scope worker. Report actual results for that HEAD.
 - Run targeted tests freely while coding; they do not need the test lease.
 - Before emitting a completed result, create the task commits and
   acquire `testLeaseScript -Action acquire -Phase verify -OwnerPid $PID` for this task. Wait
