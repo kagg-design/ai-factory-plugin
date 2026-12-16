@@ -111,6 +111,9 @@ cd D:\Projects\ExampleApp
 factory start
 ```
 
+The [operator guide](docs/dev/FACTORY-OPERATIONS.md) shows how to check task
+status, open a worker session, review changes and approve integration.
+
 When `-Repository` is omitted, the current directory is used and resolved to
 its primary Git worktree. An explicit path remains available when launching
 from elsewhere:
