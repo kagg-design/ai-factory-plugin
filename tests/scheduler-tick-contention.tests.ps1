@@ -55,8 +55,27 @@ try {
         throw 'A skipped tick changed the scheduler failure status or recorded a completed tick.'
     }
 
-    $tickMutex.ReleaseMutex()
-    $ownsTick = $false
+    # Deny reads before the first tick can enter. Keep the handle open across
+    # multiple attempts so the reader's short retry window cannot mask the race.
+    $ledgerHandle = [IO.File]::Open($context.statePath, 'Open', 'Read', 'None')
+    try {
+        $tickMutex.ReleaseMutex()
+        $ownsTick = $false
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            Start-Sleep -Milliseconds 100
+            $stderrLog = [string](Get-Content -LiteralPath $stderrPath -Raw)
+            if ($stderrLog -match '"event":"(loop-error|tick-exception)"') {
+                throw "State file contention caused a scheduler error. $stderrLog"
+            }
+            $stdoutLog = [string](Get-Content -LiteralPath $stdoutPath -Raw)
+            $fileSkips = [regex]::Matches($stdoutLog, '"reason":"factory state file is busy"').Count
+        } while ($fileSkips -lt 2 -and [DateTime]::UtcNow -lt $deadline)
+        if ($fileSkips -lt 2 -or $stdoutLog -match '"event":"tick"') {
+            throw 'The scheduler did not defer and retry while the ledger was exclusively open.'
+        }
+    } finally { $ledgerHandle.Dispose() }
+
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     do {
         Start-Sleep -Milliseconds 100
@@ -64,8 +83,9 @@ try {
     } while ($stdoutLog -notmatch '"event":"tick"' -and [DateTime]::UtcNow -lt $deadline)
     $recovered = (Get-Content -LiteralPath $context.statePath -Raw | ConvertFrom-Json -DateKind String).scheduler
     if ($stdoutLog -notmatch '"event":"tick"' -or $recovered.pid -ne $started.scheduler.pid -or
-        $recovered.status -ne 'running' -or -not $recovered.lastTickAt) {
-        throw 'The same scheduler did not complete a tick after the mutex was released.'
+        $recovered.status -ne 'running' -or -not $recovered.lastTickAt -or
+        $recovered.failureCount -ne 0 -or $recovered.lastError -or $recovered.lastFailureAt) {
+        throw 'The same scheduler did not recover cleanly after tick and state file contention.'
     }
     if ((Get-Content -LiteralPath $stderrPath -Raw) -match '"event":"loop-error"') {
         throw 'The scheduler logged a loop error while recovering from tick contention.'

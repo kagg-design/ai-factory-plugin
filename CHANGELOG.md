@@ -2,6 +2,14 @@
 
 ## Unreleased — 4.0.0
 
+- Add `factory status --json [--all]`: one versioned, read-only JSON document
+  for the current project or every factory on this machine, with scheduler
+  health, state freshness, worker capacity, unfinished tasks with stage, age,
+  waiting reason and owner, and operator and orchestrator items. It reuses the
+  text status classification and attention events, scans the legacy runtime
+  home too, takes no lock and reports a broken project as an error entry. See
+  `docs/status-json.md`.
+
 - Add opt-in `factory init` profiles for generic, WordPress and Laravel
   projects, local handoff and team-owned PRs. Keep existing private
   configuration, legacy task modes and publication plan hashes unchanged.
@@ -28,6 +36,8 @@
   Deduplicate cross-project reports, bound attempts, preserve isolated evidence,
   independently run tests and return an immutable candidate for development
   review without installing it or changing application factories.
+  Permit incident candidates to change the exact `factory`, `agents/worker.md`
+  and `start-factory.ps1` paths while keeping controller and runtime paths protected.
 
 - Let the shared ROCK coordinator publish through its existing Asana access
   after affected factories approve or correct the exact proposal. Native events

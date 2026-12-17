@@ -18,6 +18,7 @@ try{
     $null=New-Item -ItemType Directory -Path (Join-Path $source 'scripts'),(Join-Path $source 'tests'),(Join-Path $source 'docs/tasks') -Force
     Write-FactoryJsonAtomic (Join-Path $source 'MANIFEST.json') @{name='ai-factory-plugin'}
     [IO.File]::WriteAllText((Join-Path $source 'factory.ps1'),'# Fixture')
+    [IO.File]::WriteAllText((Join-Path $source 'start-factory.ps1'),'# Original launcher')
     [IO.File]::WriteAllText((Join-Path $source 'scripts/value.ps1'),"function Get-FixtureValue { 'broken' }")
     [IO.File]::WriteAllText((Join-Path $source 'tests/value.tests.ps1'),"param([string]`$PluginRoot)`n. (Join-Path `$PluginRoot 'scripts/value.ps1')`nif((Get-FixtureValue) -cne 'fixed'){throw 'Regression failed.'}")
     [IO.File]::WriteAllText((Join-Path $source 'docs/tasks/TASK-loop.md'),'Repair the fixture value.')
@@ -34,17 +35,42 @@ try{
     $policyPath=Join-Path $fixture 'policy.json'
     Write-FactoryJsonAtomic $policyPath @{version=1;enabled=$true;autoDispatch=$false;autoInstall=$true;sourceRepository=$source;codexCommand='unused';maxAttempts=2;timeoutSeconds=60;validationScripts=@('tests/value.tests.ps1')}
     $null=Set-FactoryIncidentPolicy $one $policyPath
+    # Same checkout, independent task state and review identities, one owner.
+    $peerHome=Join-Path $fixture 'other runtime'
+    try {
+        $env:CLAUDE_FACTORY_HOME=$peerHome
+        $peer=& (Join-Path $PluginRoot 'scripts/project-context.ps1') -Repository $one.repositoryRoot -Initialize|ConvertFrom-Json -DateKind String
+    } finally { $env:CLAUDE_FACTORY_HOME=$one.runtimeHome }
+    Assert-Loop ($peer.projectKey -eq $one.projectKey -and $peer.statePath -ne $one.statePath) 'Peer task state is not isolated.'
+    $link=Join-Path $fixture 'link.json'
+    Write-FactoryJsonAtomic $link @{version=1;sharedRuntimeHome=$one.runtimeHome}
+    $route=Set-FactoryIncidentPolicy $peer $link
+    Assert-Loop ($route.policyPath -eq (Get-FactoryIncidentPaths $one.runtimeHome).policy) 'Wrong shared policy.'
+    Assert-LoopThrows {Set-FactoryIncidentPolicy $peer $policyPath} 'owning runtime'
+    Assert-LoopThrows {Set-FactoryIncidentPolicy $one $link} 'different runtime'
     $report=[pscustomobject]@{version=1;component='attention';errorCode='event-loop-fixture';summary='Fixture remains broken';observed='Value is broken.';expected='Value is fixed.';reproduction='Run the native regression.';evidenceReferences=@();existingReport='docs/tasks/TASK-loop.md'}
     $incident=Add-FactoryIncident $one $report
     Assert-Loop (Add-FactoryIncident $two $report).duplicate 'Second origin did not attach.'
+    Assert-Loop (Add-FactoryIncident $peer $report).duplicate 'Linked report did not deduplicate.'
+    $snapshot=@(Get-FactoryIncidents $one.runtimeHome)[0]
+    Assert-Loop (@($snapshot.projects).Count -eq 3 -and -not (Test-Path (Get-FactoryIncidentPaths $peerHome).queue)) 'Reports split the queue or lost an origin.'
+    $peerConfig=Read-FactoryJson $peer.configPath
+    $peerConfig.allowedProviders=@('claude')
+    Write-FactoryJsonAtomic $peer.configPath $peerConfig
+    Assert-Loop (-not (Test-FactoryIncidentCodexAllowed $one.runtimeHome $snapshot)) 'Dispatch ignored a linked origin provider restriction.'
+    $peerConfig.allowedProviders=@('codex','claude')
+    Write-FactoryJsonAtomic $peer.configPath $peerConfig
     $repair={param($request)
         [IO.File]::WriteAllText((Join-Path $request.worktree 'scripts/value.ps1'),"function Get-FixtureValue { 'fixed' }")
+        [IO.File]::WriteAllText((Join-Path $request.worktree 'start-factory.ps1'),'# Repaired launcher')
         Write-FactoryJsonAtomic $request.resultFile @{version=1;status='candidate';summary='Value repaired.'}
     }
     $first=Invoke-FactoryIncidentRepair $one.runtimeHome $incident.id -RepairInvoker $repair
     Assert-Loop ($first.status -eq 'ready-for-review') "First candidate failed: $($first.error)"
+    Assert-Loop (@($first.result.changedFiles) -ccontains 'start-factory.ps1') 'Launcher change did not reach independent review.'
     $record=@(Get-FactoryIncidents $one.runtimeHome|Where-Object id -eq $incident.id)[0]
-    Assert-Loop ($record.reviewRequest.attemptId -ceq $record.attemptId -and @($record.reviewRequest.origins).Count -eq 2) 'Durable review request is incomplete.'
+    Assert-Loop ($record.reviewRequest.attemptId -ceq $record.attemptId -and @($record.reviewRequest.origins).Count -eq 3) 'Durable review request is incomplete.'
+    Assert-Loop (@((Read-FactoryJson $peer.attentionPath).events|Where-Object kind -eq 'factory-incident-review').Count -eq 1) 'No immediate review in linked runtime.'
     Assert-Loop (@(Get-FactoryIncidentAttentionEvents $one|Where-Object kind -eq 'factory-incident-review').Count -eq 1) 'Origin did not receive a review edge.'
     $receiptPath=Join-Path $fixture 'review.json'
     Write-FactoryJsonAtomic $receiptPath @{version=1;attemptId=$record.attemptId;patchHash=$record.result.patchHash;verdict='changes-required';summary='Cover the delayed completion path.';restartScope='none';restartReason=''}
@@ -60,12 +86,16 @@ try{
     $approved=Submit-FactoryIncidentReview $one $incident.id $receiptPath
     Assert-Loop ($approved.status -eq 'ready-for-review' -and -not $approved.installRequested) 'One origin approval installed before consensus.'
     Assert-Loop (Submit-FactoryIncidentReview $one $incident.id $receiptPath).alreadyReviewed 'Identical review is not idempotent.'
+    Assert-Loop (@(Get-FactoryIncidentAttentionEvents $peer|Where-Object kind -eq 'factory-incident-review').Count -eq 1) 'Owner approval counted for an independent peer.'
+    $peerApproval=Submit-FactoryIncidentReview $peer $incident.id $receiptPath
+    Assert-Loop ($peerApproval.status -eq 'ready-for-review' -and -not $peerApproval.installRequested) 'Peer lost its independent approval.'
     Write-FactoryJsonAtomic $receiptPath @{version=1;attemptId=$current.attemptId;patchHash=$current.result.patchHash;verdict='approved';summary='Second origin confirms behavior.';restartScope='scheduler';restartReason='Scheduler loaded the old hook.'}
     $cli=Invoke-FactoryNativeProcess pwsh @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PluginRoot 'factory.ps1'),'incident','review',$incident.id,'--file',$receiptPath,'-Repository',$two.repositoryRoot) -TimeoutSeconds 120
     Assert-Loop ($cli.exitCode -eq 0) "Review CLI failed: $($cli.output)"
     $installed=@(Get-FactoryIncidents $one.runtimeHome|Where-Object id -eq $incident.id)[0]
     Assert-Loop ($installed.status -eq 'resolved' -and $installed.result.installed -and $installed.completionNotice.restartScope -eq 'scheduler') "Approved candidate did not install: $($installed.error)"
     Assert-Loop ((Get-Content (Join-Path $source 'scripts/value.ps1') -Raw) -match "'fixed'") 'Factory main was not updated.'
+    Assert-Loop ((Get-Content (Join-Path $source 'start-factory.ps1') -Raw) -match 'Repaired launcher') 'Approved launcher change was not installed.'
     $message=& git -C $source log -1 --format=%B
     Assert-Loop (@($message|Where-Object {$_ -ceq 'Co-authored-by: Codex <noreply@openai.com>'}).Count -eq 1) 'Installation commit attribution is missing or duplicated.'
     Assert-Loop (@(Get-FactoryIncidentAttentionEvents $two|Where-Object kind -eq 'factory-incident-installed').Count -eq 1) 'Origin missed installed/restart notice.'

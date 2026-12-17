@@ -5,7 +5,7 @@
 if (-not (Get-Command Read-FactoryJson -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'factory-common.ps1') }
 $script:FactoryUtf8NoBom=New-Object Text.UTF8Encoding($false)
 
-function Get-FactoryIncidentRuntimeHome {
+function Get-FactoryLocalIncidentHome {
     param($Context)
     # Project task state can remain in a legacy checkout. Incident routing is
     # shared across projects and must not silently split with that placement.
@@ -14,6 +14,66 @@ function Get-FactoryIncidentRuntimeHome {
     $recommended=[string](Get-FactoryNestedValue $Context 'recommendedRuntimeHome')
     if($recommended){return $recommended}
     return [string](Get-FactoryNestedValue $Context 'runtimeHome')
+}
+
+function Get-FactoryIncidentRuntimeHome {
+    param($Context)
+    $local = Get-FactoryLocalIncidentHome $Context
+    if (-not $local) { return $local }
+    $route = Join-Path $local 'incidents/shared.json'
+    if (-not [IO.File]::Exists($route)) { return $local }
+    $null = Get-FactoryIncidentPaths $local
+    if ((Get-Item -Force -LiteralPath $route).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Incident routing cannot be a reparse point.'
+    }
+    $link = Read-FactoryJson $route
+    if ($link.version -ne 1 -or -not [IO.Path]::IsPathFullyQualified([string]$link.sharedRuntimeHome)) {
+        throw 'Invalid shared incident home.'
+    }
+    return [string]$link.sharedRuntimeHome
+}
+
+function Set-FactorySharedIncidentHome {
+    param($Context, $Link)
+    $local = Get-FactoryLocalIncidentHome $Context
+    $paths = Get-FactoryIncidentPaths $local
+    if ($Link.version -ne 1 -or $Link.sharedRuntimeHome -isnot [string] -or
+        -not [IO.Path]::IsPathFullyQualified($Link.sharedRuntimeHome) -or
+        @($Link.PSObject.Properties.Name | Where-Object { $_ -cnotin 'version','sharedRuntimeHome' }).Count) {
+        throw 'Supply only version 1 and an absolute sharedRuntimeHome.'
+    }
+    $owner = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Link.sharedRuntimeHome))
+    $target = Get-FactoryIncidentPaths $owner
+    if ((Test-FactorySamePath $local $owner) -or (Test-Path -LiteralPath (Join-Path $target.root 'shared.json')) -or
+        $null -eq (Get-FactoryIncidentPolicy $owner)) {
+        throw 'Choose a different runtime with its own enabled incident policy.'
+    }
+    $mutex = Enter-FactoryMutex $paths.mutex
+    try {
+        $route = Join-Path $paths.root 'shared.json'
+        if ((Test-Path -LiteralPath $paths.policy) -or (Test-Path -LiteralPath $paths.queue) -or
+            ((Test-Path -LiteralPath $route) -and -not (Test-FactorySamePath (Get-FactoryIncidentRuntimeHome $Context) $owner))) {
+            throw 'Cannot redirect an existing local policy, queue or shared incident home.'
+        }
+        Write-FactoryJsonAtomic $route @{version=1;sharedRuntimeHome=$owner}
+    } finally { Exit-FactoryMutex $mutex }
+    [pscustomobject]@{enabled=$true;sharedRuntimeHome=$owner;policyPath=$target.policy}
+}
+
+function Get-FactoryIncidentOrigin {
+    param($Context,[string]$IncidentHome)
+    $origin = [ordered]@{projectKey=$Context.projectKey;repository=$Context.repositoryRoot}
+    $local = Get-FactoryLocalIncidentHome $Context
+    if (-not (Test-FactorySamePath $local $IncidentHome)) {
+        # Two independent orchestrators can run the same checkout. They must
+        # never acknowledge or approve each other's review requests.
+        $origin.runtimeHome = $local
+        $origin.localProjectKey = $Context.projectKey
+        $identity = [IO.Path]::TrimEndingDirectorySeparator($local)
+        if ($IsWindows) { $identity = $identity.ToLowerInvariant() }
+        $origin.projectKey = "$($Context.projectKey)-$((Get-FactoryTextSha256 $identity).Substring(0,16))"
+    }
+    return [pscustomobject]$origin
 }
 
 function Get-FactoryIncidentPaths {
@@ -45,6 +105,18 @@ function Read-FactoryIncidentRestartAdvice {
     return [pscustomobject]@{scope=$scope;reason=(Protect-FactoryIncidentText $reason 300)}
 }
 
+function Assert-FactoryIncidentPublicMirrorSnapshot {
+    param([string]$Repository,[int]$TimeoutSeconds,[switch]$Required)
+    $snapshot=Join-Path $Repository 'maintenance/public_snapshot.py'
+    if(-not (Test-Path -LiteralPath $snapshot -PathType Leaf)){
+        if($Required){throw 'Candidate removed the Public mirror snapshot check.'}
+        return
+    }
+    $python=if($IsWindows){'python'}else{'python3'}
+    $check=Invoke-FactoryNativeProcess $python @('-I',$snapshot,'--ref','HEAD') -WorkingDirectory $Repository -TimeoutSeconds ([Math]::Min($TimeoutSeconds,600)) -KillProcessTreeOnTimeout
+    if($check.exitCode){throw "Public mirror snapshot validation failed: $(Get-FactoryIncidentOutputExcerpt ([string]$check.output))"}
+}
+
 function Get-FactoryIncidentRestartMessage {
     param($Notice)
     $scope=[string](Get-FactoryNestedValue $Notice 'restartScope' 'unknown')
@@ -67,6 +139,10 @@ function Get-FactoryIncidentPolicy {
     if (-not (Test-Path -LiteralPath $paths.policy)) { return $null }
     $policy=Read-FactoryJson $paths.policy
     if (-not [bool]$policy.enabled -and -not $IncludeDisabled) { return $null }
+    if ($policy.PSObject.Properties['businessCodexHome'] -and
+        ($policy.businessCodexHome -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($policy.businessCodexHome))) {
+        throw 'Incident businessCodexHome must be an absolute Codex profile directory.'
+    }
     if ([int]$policy.maxAttempts -lt 1 -or [int]$policy.maxAttempts -gt 2 -or [int]$policy.timeoutSeconds -lt 60 -or [int]$policy.timeoutSeconds -gt 3600) { throw 'Invalid incident attempt/time budget.' }
     $source=[IO.Path]::GetFullPath([string]$policy.sourceRepository)
     $manifest=Read-FactoryJson (Join-Path $source 'MANIFEST.json')
@@ -83,14 +159,16 @@ function Get-FactoryIncidentPolicy {
 function Set-FactoryIncidentPolicy {
     param($Context, [string]$File)
     $policy=Read-FactoryJson ([IO.Path]::GetFullPath($File))
-    foreach ($key in @($policy.PSObject.Properties.Name)) { if ($key -cnotin @('version','enabled','autoDispatch','autoInstall','notifyInCodex','sourceRepository','codexCommand','maxAttempts','timeoutSeconds','validationScripts')) { throw 'Unknown incident policy field.' } }
+    if ($policy.PSObject.Properties['sharedRuntimeHome']) { return Set-FactorySharedIncidentHome $Context $policy }
+    foreach ($key in @($policy.PSObject.Properties.Name)) { if ($key -cnotin @('version','enabled','autoDispatch','autoInstall','notifyInCodex','sourceRepository','codexCommand','businessCodexHome','maxAttempts','timeoutSeconds','validationScripts')) { throw 'Unknown incident policy field.' } }
     if ([int]$policy.version -ne 1 -or $policy.enabled -isnot [bool] -or $policy.autoDispatch -isnot [bool]) { throw 'Incident policy requires version 1 and explicit boolean switches.' }
     if($null -ne (Get-FactoryNestedValue $policy 'autoInstall') -and $policy.autoInstall -isnot [bool]){throw 'Incident autoInstall must be a boolean.'}
     if($null -ne (Get-FactoryNestedValue $policy 'notifyInCodex') -and $policy.notifyInCodex -isnot [bool]){throw 'Incident notifyInCodex must be a boolean.'}
     $policy.sourceRepository=[IO.Path]::GetFullPath([string]$policy.sourceRepository)
-    $paths=Get-FactoryIncidentPaths (Get-FactoryIncidentRuntimeHome $Context)
+    $paths=Get-FactoryIncidentPaths (Get-FactoryLocalIncidentHome $Context)
     $mutex=Enter-FactoryMutex $paths.mutex
     try {
+        if (Test-Path -LiteralPath (Join-Path $paths.root 'shared.json')) { throw 'Configure the incident policy in its owning runtime.' }
         $previous=if(Test-Path -LiteralPath $paths.policy){Read-FactoryJson $paths.policy}else{$null}
         # Validate in a separate policy namespace before replacing the live file.
         $validationHome=Join-Path $paths.root ('policy-check-'+[Guid]::NewGuid().ToString('N'))
@@ -142,6 +220,7 @@ function Add-FactoryIncident {
     $head=Invoke-FactoryNativeProcess git @('-C',[string]$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
     if ($head.exitCode -or $head.stdout -cnotmatch '^[a-f0-9]{40}$') { throw 'Cannot identify the Factory source revision.' }
     $id=Get-FactoryTextSha256 "factory/$($clean.component)/$($clean.errorCode)/$($head.stdout)"
+    $origin=Get-FactoryIncidentOrigin $Context $incidentHome
     $paths=Get-FactoryIncidentPaths $incidentHome
     $mutex=Enter-FactoryMutex $paths.mutex
     try {
@@ -158,8 +237,8 @@ function Add-FactoryIncident {
         if (Test-Path -LiteralPath $path) {
             $item=Read-FactoryJson $path
             $item.occurrences=[int]$item.occurrences+1;$item.lastSeenAt=Get-FactoryUtcTimestamp
-            $item.projects=@(@($item.projects)+@([string]$Context.projectKey)|Sort-Object -Unique)
-            if (-not @($item.origins|Where-Object projectKey -eq $Context.projectKey).Count) { $item.origins=@($item.origins)+@([pscustomobject]@{projectKey=$Context.projectKey;repository=$Context.repositoryRoot}) }
+            $item.projects=@(@($item.projects)+@([string]$origin.projectKey)|Sort-Object -Unique)
+            if (-not @($item.origins|Where-Object projectKey -eq $origin.projectKey).Count) { $item.origins=@($item.origins)+@($origin) }
             Write-FactoryJsonAtomic $path $item
             return [pscustomobject]@{accepted=$true;duplicate=$true;id=$id;status=$item.status;reportPath=$item.reportPath}
         }
@@ -175,7 +254,7 @@ function Add-FactoryIncident {
             if (Test-Path -LiteralPath $reportPath) { throw 'Incident report destination already exists without a queue receipt.' }
             [IO.File]::WriteAllText($reportPath,$body,(New-Object Text.UTF8Encoding($false)))
         }
-        $item=[pscustomobject][ordered]@{version=1;id=$id;component=$clean.component;errorCode=$clean.errorCode;summary=$clean.summary;sourceRepository=[string]$policy.sourceRepository;baseCommit=$head.stdout;report=[pscustomobject]$clean;reportPath=$reportPath;projects=@([string]$Context.projectKey);origins=@([pscustomobject]@{projectKey=$Context.projectKey;repository=$Context.repositoryRoot});occurrences=1;createdAt=Get-FactoryUtcTimestamp;lastSeenAt=Get-FactoryUtcTimestamp;status='queued';attempts=0;attemptId='';runner=$null;worktree='';result=$null;error=''}
+        $item=[pscustomobject][ordered]@{version=1;id=$id;component=$clean.component;errorCode=$clean.errorCode;summary=$clean.summary;sourceRepository=[string]$policy.sourceRepository;baseCommit=$head.stdout;report=[pscustomobject]$clean;reportPath=$reportPath;projects=@([string]$origin.projectKey);origins=@($origin);occurrences=1;createdAt=Get-FactoryUtcTimestamp;lastSeenAt=Get-FactoryUtcTimestamp;status='queued';attempts=0;attemptId='';runner=$null;worktree='';result=$null;error=''}
         Write-FactoryJsonAtomic $path $item
     } finally { Exit-FactoryMutex $mutex }
     [pscustomobject]@{accepted=$true;duplicate=$false;id=$id;status='queued';reportPath=$reportPath}
@@ -185,7 +264,7 @@ function Test-FactoryIncidentCandidatePath {
     param([string]$Path)
     if ($Path -match '(?:^|/)\.\.(?:/|$)|[\\:\r\n]' -or $Path -match '^(runtime/|\.git/|\.factory-incident)' -or $Path -match '(^|/)\.env') { return $false }
     if ($Path -match '^scripts/(factory-incidents|incident-control|incident-runner)\.ps1$' -or $Path -eq 'resources/incident-result.schema.json') { return $false }
-    return $Path -cmatch '^(scripts/|tests/|resources/|docs/|standalone/|skills/|factory\.ps1$|config\.default\.json$|MANIFEST\.json$|CHANGELOG\.md$|README\.md$)'
+    return $Path -cmatch '^(scripts/|tests/|resources/|docs/|standalone/|skills/|factory$|factory\.ps1$|agents/worker\.md$|start-factory\.ps1$|config\.default\.json$|MANIFEST\.json$|CHANGELOG\.md$|README\.md$)'
 }
 
 function Save-FactoryIncidentValidationProgress {
@@ -221,11 +300,54 @@ function Test-FactoryIncidentCodexAllowed {
     foreach ($key in @(Get-FactoryNestedValue $Item 'projects' @())) {
         if ($key -notmatch '\A[a-z0-9_.-]+\z' -or $key -in @('.','..')) { return $false }
         $path = Join-Path $RuntimeHome "projects/$key/config.json"
+        $origin = @(Get-FactoryNestedValue $Item 'origins' @() | Where-Object projectKey -eq $key | Select-Object -First 1)
+        if ($origin.Count -and $origin[0].PSObject.Properties['runtimeHome']) {
+            $local = [string]$origin[0].runtimeHome
+            $project = [string]$origin[0].localProjectKey
+            if ($project -notmatch '\A[a-z0-9_.-]+\z' -or $project -in @('.','..') -or
+                -not [IO.Path]::IsPathFullyQualified($local)) { return $false }
+            $linked = [pscustomobject]@{runtimeSource='explicit';runtimeHome=$local}
+            if (-not (Test-FactorySamePath (Get-FactoryIncidentRuntimeHome $linked) $RuntimeHome)) { return $false }
+            $path = Join-Path $local "projects/$project/config.json"
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+        }
         if ((Test-Path -LiteralPath $path) -and -not (Test-FactoryProviderAllowed (Read-FactoryJson $path) 'codex')) {
             return $false
         }
     }
     return $true
+}
+
+function Get-FactoryIncidentRepairEnvironment {
+    param($Policy, [string]$Command, [string]$Worktree)
+    $child = @{ CLAUDE_FACTORY_HOME = Join-Path $Worktree '.factory-incident-private' }
+    if (-not $Policy.PSObject.Properties['businessCodexHome']) { return $child }
+    $directory = [string]$Policy.businessCodexHome
+    if (-not [IO.Path]::IsPathFullyQualified($directory) -or -not [IO.Directory]::Exists($directory)) {
+        throw 'The configured Codex Business profile is unavailable. Repair cancelled.'
+    }
+    # Probe the same executable, checkout and child environment used by exec.
+    # Never switch the caller, the notification server or ordinary workers.
+    $child.CODEX_HOME = $directory
+    foreach ($key in 'CODEX_API_KEY','OPENAI_API_KEY','CODEX_ACCESS_TOKEN','OPENAI_BASE_URL') {
+        $child[$key] = $null
+    }
+    . (Join-Path $PSScriptRoot 'codex-orchestrator.ps1')
+    $client = $null
+    try {
+        $client = Start-FactoryCodexAppServerClient -CodexCommand $Command -WorkingDirectory $Worktree -Environment $child
+        Initialize-FactoryCodexAppServerClient $client
+        $id = Send-FactoryCodexAppServerRequest $client 'account/read' @{refreshToken=$false}
+        $response = Receive-FactoryCodexAppServerResponse $client $id -TimeoutSeconds 15
+        if ($response.account.type -cne 'chatgpt' -or
+            $response.account.planType -cnotmatch '^(self_serve_)?business(_prolite)?$') {
+            throw 'Unexpected account.'
+        }
+    } catch {
+        # A failed RPC can contain private server output. Keep it out of the queue.
+        throw 'Codex did not confirm a Business subscription. Repair cancelled. Check the configured Business login.'
+    } finally { Stop-FactoryCodexAppServerClient $client }
+    return $child
 }
 
 function Invoke-FactoryIncidentRepair {
@@ -287,7 +409,8 @@ Do not commit, merge, push, install or launch another agent. Do not operate anot
 Stage new source/test files if needed. The native driver independently runs the configured tests and captures the exact diff.
 Return the requested JSON result: candidate, not-a-factory-defect, or needs-human. Your claimed success is not native validation.
 "@
-            $process=Invoke-FactoryNativeProcess $command @('exec','--json','--approve-for-me','-C',$item.worktree,'--output-schema',$schemaFile,'--output-last-message',$resultFile,$prompt) -WorkingDirectory $item.worktree -TimeoutSeconds ([int]$policy.timeoutSeconds) -KillProcessTreeOnTimeout -Environment @{CLAUDE_FACTORY_HOME=(Join-Path $item.worktree '.factory-incident-private')}
+            $repairEnvironment=Get-FactoryIncidentRepairEnvironment $policy $command $item.worktree
+            $process=Invoke-FactoryNativeProcess $command @('exec','--json','--approve-for-me','-C',$item.worktree,'--output-schema',$schemaFile,'--output-last-message',$resultFile,$prompt) -WorkingDirectory $item.worktree -TimeoutSeconds ([int]$policy.timeoutSeconds) -KillProcessTreeOnTimeout -Environment $repairEnvironment
             # The final structured result and native receipts are sufficient;
             # do not copy arbitrary model tool output into the shared queue.
             if ($process.exitCode) { throw "Codex repair process failed with exit code $($process.exitCode)." }
@@ -386,25 +509,29 @@ function Get-FactoryIncidentAttentionEvents {
     param($Context)
     $incidentHome=Get-FactoryIncidentRuntimeHome $Context
     if(-not [IO.Path]::IsPathRooted($incidentHome)){return}
-    foreach($item in @(Get-FactoryIncidents $incidentHome)){
+    $items=@(Get-FactoryIncidents $incidentHome)
+    if (-not $items.Count) { return }
+    $originKey=(Get-FactoryIncidentOrigin $Context $incidentHome).projectKey
+    foreach($item in $items){
+        $isSource=$originKey -ceq $Context.projectKey -and (Test-FactorySamePath $Context.repositoryRoot $item.sourceRepository)
         if($item.status -eq 'resolved'){
             $notice=Get-FactoryNestedValue $item 'completionNotice'
             $installedCommit=[string](Get-FactoryNestedValue $notice 'installedCommit')
             if([int](Get-FactoryNestedValue $notice 'version' 0) -ne 1 -or $installedCommit -cnotmatch '^[a-f0-9]{40}$'){continue}
-            if($Context.projectKey -cnotin @($item.projects) -and -not (Test-FactorySamePath $Context.repositoryRoot $item.sourceRepository)){continue}
+            if($originKey -cnotin @($item.projects) -and -not $isSource){continue}
             $restartScope=[string](Get-FactoryNestedValue $notice 'restartScope' 'none')
             [pscustomobject]@{kind='factory-incident-installed';taskId=$null;title=$item.summary;status='resolved';identity="$($item.id)/$installedCommit";audience='orchestrator';aiActionable=($restartScope -ne 'none');humanDecision=($restartScope -ne 'none');includeInDefaultWait=($restartScope -ne 'none');reason="Factory repair '$($item.summary)' is installed and verified at commit $installedCommit. If no restart is needed, record completion quietly. $(Get-FactoryIncidentRestartMessage $notice)";occurredAt=[string](Get-FactoryNestedValue $notice 'createdAt');command="factory incident status $($item.id)"}
             continue
         }
         if($item.status -notin @('ready-for-review','failed','interrupted','needs-human','not-a-factory-defect')){continue}
-        if($Context.projectKey -cnotin @($item.projects) -and -not (Test-FactorySamePath $Context.repositoryRoot $item.sourceRepository)){continue}
-        if($item.status -eq 'ready-for-review' -and @($item.origins|Where-Object { $_.projectKey -ceq $Context.projectKey -and (Test-FactorySamePath $_.repository $Context.repositoryRoot) }).Count -and
-            -not @((Get-FactoryNestedValue $item 'reviews' @())|Where-Object { $_.projectKey -ceq $Context.projectKey -and $_.attemptId -ceq $item.attemptId }).Count){
+        if($originKey -cnotin @($item.projects) -and -not $isSource){continue}
+        if($item.status -eq 'ready-for-review' -and @($item.origins|Where-Object { $_.projectKey -ceq $originKey -and (Test-FactorySamePath $_.repository $Context.repositoryRoot) }).Count -and
+            -not @((Get-FactoryNestedValue $item 'reviews' @())|Where-Object { $_.projectKey -ceq $originKey -and $_.attemptId -ceq $item.attemptId }).Count){
             $hash=[string](Get-FactoryNestedValue $item.result 'patchHash')
-            [pscustomobject]@{kind='factory-incident-review';taskId=$null;title=$item.summary;status='awaiting-review';identity="$($item.id)/$($item.attemptId)/$hash/$($Context.projectKey)";audience='orchestrator';aiActionable=$true;humanDecision=$false;includeInDefaultWait=$true;reason="Review the Factory candidate against the original failure in this project. Inspect factory incident status $($item.id), its report, exact attemptId and patchHash. Submit a version 1 receipt with attemptId, patchHash, verdict approved, changes-required or needs-human, and bounded summary using factory incident review $($item.id) --file RECEIPT. A notification acknowledgement is not a review. Do not install the patch or change this application repository.";occurredAt=[string](Get-FactoryNestedValue (Get-FactoryNestedValue $item 'reviewRequest') 'requestedAt' $item.lastSeenAt);command="factory incident review $($item.id) --file RECEIPT"}
+            [pscustomobject]@{kind='factory-incident-review';taskId=$null;title=$item.summary;status='awaiting-review';identity="$($item.id)/$($item.attemptId)/$hash/$originKey";audience='orchestrator';aiActionable=$true;humanDecision=$false;includeInDefaultWait=$true;reason="Review the Factory candidate against the original failure in this project. Inspect factory incident status $($item.id), its report, exact attemptId and patchHash. Submit a version 1 receipt with attemptId, patchHash, verdict approved, changes-required or needs-human, and bounded summary using factory incident review $($item.id) --file RECEIPT. A notification acknowledgement is not a review. Do not install the patch or change this application repository.";occurredAt=[string](Get-FactoryNestedValue (Get-FactoryNestedValue $item 'reviewRequest') 'requestedAt' $item.lastSeenAt);command="factory incident review $($item.id) --file RECEIPT"}
             continue
         }
-        if($item.status -eq 'ready-for-review' -and -not (Test-FactorySamePath $Context.repositoryRoot $item.sourceRepository)){continue}
+        if($item.status -eq 'ready-for-review' -and -not $isSource){continue}
         [pscustomobject]@{kind='factory-incident-result';taskId=$null;title=$item.summary;status=$item.status;identity="$($item.id)/$($item.attemptId)/$($item.status)";audience='orchestrator';aiActionable=$true;humanDecision=$false;includeInDefaultWait=$true;reason="Codex Factory diagnosis finished: $($item.status). Read the native receipt. A candidate is retained for independent review and has not been installed. Never apply it from the application factory or change application state to fix the plugin. $($item.error)";occurredAt=$item.lastSeenAt;command="factory incident status $($item.id)"}
     }
 }
@@ -412,9 +539,24 @@ function Get-FactoryIncidentAttentionEvents {
 function Sync-FactoryIncidentResultAttention {
     param([string]$RuntimeHome,$Incident)
     . (Join-Path $PSScriptRoot 'attention-state.ps1')
-    foreach($repository in @(@($Incident.origins|ForEach-Object {$_.repository})+@($Incident.sourceRepository)|Sort-Object -Unique)){
+    $targets = @($Incident.origins)
+    if (-not @($targets | Where-Object { $_.repository -eq $Incident.sourceRepository -and -not $_.PSObject.Properties['runtimeHome'] }).Count) {
+        $targets += [pscustomobject]@{repository=$Incident.sourceRepository}
+    }
+    foreach($target in $targets){
         try{
-            $context=& (Join-Path $PSScriptRoot 'project-context.ps1') -Repository $repository|ConvertFrom-Json -DateKind String
+            $homeOverride = [string](Get-FactoryNestedValue $target 'runtimeHome')
+            if (-not $homeOverride -and $env:CLAUDE_FACTORY_HOME -and -not (Test-FactorySamePath $env:CLAUDE_FACTORY_HOME $RuntimeHome)) {
+                $homeOverride = $RuntimeHome
+            }
+            $contextScript = Join-Path $PSScriptRoot 'project-context.ps1'
+            if ($homeOverride) {
+                $probe = Invoke-FactoryNativeProcess pwsh @('-NoProfile','-File',$contextScript,'-Repository',$target.repository) -Environment @{CLAUDE_FACTORY_HOME=$homeOverride} -TimeoutSeconds 30
+                if ($probe.exitCode) { throw 'Cannot load reporting runtime.' }
+                $context = $probe.stdout | ConvertFrom-Json -DateKind String
+            } else {
+                $context = & $contextScript -Repository $target.repository | ConvertFrom-Json -DateKind String
+            }
             if(-not (Test-FactorySamePath (Get-FactoryIncidentRuntimeHome $context) $RuntimeHome) -or -not (Test-Path -LiteralPath $context.configPath) -or -not (Test-Path -LiteralPath $context.statePath)){continue}
             $null=Sync-FactoryAttentionState $context (Read-FactoryJson $context.statePath) (Read-FactoryJson $context.configPath)
         }catch{Write-Warning 'Factory repair result remains in the incident queue; attention reconciliation will read it later.'}
@@ -780,6 +922,11 @@ function Confirm-FactoryIncidentNotification {
 
 function Publish-FactoryIncidentCodexNotifications {
     param([string]$RuntimeHome,[switch]$ForceRetry)
+    # A linked runtime must not launch the owner's notification server with its own Codex login.
+    if ($env:CLAUDE_FACTORY_HOME -and -not (Test-FactorySamePath $env:CLAUDE_FACTORY_HOME $RuntimeHome) -and
+        [IO.File]::Exists((Join-Path $env:CLAUDE_FACTORY_HOME 'incidents/shared.json'))) {
+        return [pscustomobject]@{sent=0;deferredToOwner=$true}
+    }
     $policy=Get-FactoryIncidentPolicy $RuntimeHome
     if($null -eq $policy -or -not [bool](Get-FactoryNestedValue $policy 'notifyInCodex' $false)){return [pscustomobject]@{sent=0;disabled=$true}}
     $paths=Get-FactoryIncidentPaths $RuntimeHome
@@ -1006,16 +1153,17 @@ function Set-FactoryIncidentReviewDeliveryNeedsHuman {
     if($Identity -cnotmatch '^([a-f0-9]{64})/([a-f0-9]{32})/[a-f0-9]{64}/') { return $false }
     $id=$Matches[1];$attempt=$Matches[2]
     $homePath=Get-FactoryIncidentRuntimeHome $Context
+    $originKey=(Get-FactoryIncidentOrigin $Context $homePath).projectKey
     $paths=Get-FactoryIncidentPaths $homePath
     $mutex=Enter-FactoryMutex $paths.mutex
     $changed=$false;$item=$null
     try{
         $item=Read-FactoryJson (Join-Path $paths.queue "$id.json")
         if($item.status -eq 'ready-for-review' -and $item.attemptId -ceq $attempt -and
-            @($item.origins|Where-Object {$_.projectKey -ceq $Context.projectKey -and (Test-FactorySamePath $_.repository $Context.repositoryRoot)}).Count -and
-            -not @((Get-FactoryNestedValue $item 'reviews' @())|Where-Object {$_.projectKey -ceq $Context.projectKey -and $_.attemptId -ceq $attempt}).Count){
+            @($item.origins|Where-Object {$_.projectKey -ceq $originKey -and (Test-FactorySamePath $_.repository $Context.repositoryRoot)}).Count -and
+            -not @((Get-FactoryNestedValue $item 'reviews' @())|Where-Object {$_.projectKey -ceq $originKey -and $_.attemptId -ceq $attempt}).Count){
             $item.status='needs-human'
-            $item.error="Origin $($Context.projectKey) did not submit a review after three delivered Codex turns. Candidate and delivery evidence are retained."
+            $item.error="Origin $originKey did not submit a review after three delivered Codex turns. Candidate and delivery evidence are retained."
             Write-FactoryJsonAtomic (Join-Path $paths.queue "$id.json") $item
             $changed=$true
         }
@@ -1058,6 +1206,7 @@ function Submit-FactoryIncidentReview {
     }
     $restart=Read-FactoryIncidentRestartAdvice $receipt
     $homePath=Get-FactoryIncidentRuntimeHome $Context
+    $originKey=(Get-FactoryIncidentOrigin $Context $homePath).projectKey
     $policy=Get-FactoryIncidentPolicy $homePath
     if($null -eq $policy){throw 'Incident handoff is disabled.'}
     $paths=Get-FactoryIncidentPaths $homePath
@@ -1067,14 +1216,14 @@ function Submit-FactoryIncidentReview {
         $item=@(Get-FactoryIncidents $homePath|Where-Object id -CEQ $Id|Select-Object -First 1)
         if(-not $item.Count){throw 'Incident not found.'}
         $item=$item[0]
-        if(-not @($item.origins|Where-Object {$_.projectKey -ceq $Context.projectKey -and (Test-FactorySamePath $_.repository $Context.repositoryRoot)}).Count){throw 'Only a reporting Factory orchestrator may review this candidate.'}
+        if(-not @($item.origins|Where-Object {$_.projectKey -ceq $originKey -and (Test-FactorySamePath $_.repository $Context.repositoryRoot)}).Count){throw 'Only a reporting Factory orchestrator may review this candidate.'}
         if($item.status -ne 'ready-for-review' -or $item.attemptId -cne $attemptId -or [string](Get-FactoryNestedValue $item.result 'patchHash') -cne $hash){throw 'Review belongs to a stale or unavailable candidate.'}
-        $prior=@((Get-FactoryNestedValue $item 'reviews' @())|Where-Object {$_.projectKey -ceq $Context.projectKey -and $_.attemptId -ceq $attemptId})
+        $prior=@((Get-FactoryNestedValue $item 'reviews' @())|Where-Object {$_.projectKey -ceq $originKey -and $_.attemptId -ceq $attemptId})
         if($prior.Count){
             if($prior[0].verdict -cne $verdict -or $prior[0].summary -cne $summary -or $prior[0].restartScope -cne $restart.scope -or $prior[0].restartReason -cne $restart.reason){throw 'This origin already submitted a different review for the attempt.'}
             return [pscustomobject]@{reviewed=$true;alreadyReviewed=$true;id=$Id;status=$item.status}
         }
-        $review=[pscustomobject][ordered]@{version=1;projectKey=[string]$Context.projectKey;repository=[string]$Context.repositoryRoot;attemptId=$attemptId;patchHash=$hash;verdict=$verdict;summary=$summary;restartScope=$restart.scope;restartReason=$restart.reason;reviewedAt=(Get-FactoryUtcTimestamp)}
+        $review=[pscustomobject][ordered]@{version=1;projectKey=[string]$originKey;repository=[string]$Context.repositoryRoot;attemptId=$attemptId;patchHash=$hash;verdict=$verdict;summary=$summary;restartScope=$restart.scope;restartReason=$restart.reason;reviewedAt=(Get-FactoryUtcTimestamp)}
         Set-FactoryProperty $item 'reviews' @(@(Get-FactoryNestedValue $item 'reviews' @())+@($review))
         if($verdict -eq 'needs-human'){
             $item.status='needs-human';$item.error="Origin review needs an operator: $summary"
@@ -1183,6 +1332,9 @@ function Install-FactoryIncidentCandidate {
             if($commit.exitCode){throw 'Cannot commit reviewed candidate with the configured human author.'}
             $installed=Invoke-FactoryNativeProcess git @('-C',$installWorktree,'rev-parse','HEAD') -TimeoutSeconds 30
             if($installed.exitCode -or $installed.stdout -cnotmatch '^[a-f0-9]{40}$'){throw 'Cannot identify reviewed installation commit.'}
+            if(Test-Path -LiteralPath (Join-Path $policy.sourceRepository 'maintenance/public_snapshot.py') -PathType Leaf){
+                Assert-FactoryIncidentPublicMirrorSnapshot -Repository $installWorktree -TimeoutSeconds ([int]$policy.timeoutSeconds) -Required
+            }
             $headAgain=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
             $statusAgain=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'status','--porcelain=v1','--untracked-files=all') -TimeoutSeconds 30
             if($headAgain.exitCode -or $headAgain.stdout -cne $sourceHead.stdout -or $statusAgain.exitCode -or $statusAgain.stdout.Trim()){throw 'Factory main changed during installation validation.'}
@@ -1287,6 +1439,15 @@ function Resolve-FactoryIncident {
     $receipt=Read-FactoryJson ([IO.Path]::GetFullPath($File))
     $commit=[string](Get-FactoryNestedValue $receipt 'installedCommit')
     if($commit -cnotmatch '^[a-f0-9]{40}$'){throw 'Resolve requires the exact installed commit.'}
+    $manualMerge=(Get-FactoryNestedValue $receipt 'manualMerge' $false) -ceq $true
+    $merged=@(Get-FactoryNestedValue $receipt 'mergedPaths' @())
+    $verificationScript=[string](Get-FactoryNestedValue $receipt 'verificationScript')
+    if($manualMerge){
+        if(-not $merged.Count -or $merged.Count -gt 16 -or @($merged|Sort-Object -Unique).Count -ne $merged.Count -or
+            $verificationScript -cnotmatch '^tests/[A-Za-z0-9._-]+\.tests\.ps1$'){
+            throw 'Manual merge resolve requires distinct mergedPaths and a tracked verificationScript.'
+        }
+    }elseif($merged.Count -or $verificationScript){throw 'Merged paths and verificationScript require manualMerge true.'}
     $paths=Get-FactoryIncidentPaths $incidentHome
     $mutex=Enter-FactoryMutex $paths.mutex
     try{
@@ -1302,7 +1463,16 @@ function Resolve-FactoryIncident {
             [string](Get-FactoryNestedValue $installation 'patchHash') -ceq $item.result.patchHash -and
             [string](Get-FactoryNestedValue $item 'reviewApprovedAt') -and
             @($required|Where-Object {$approved -cnotcontains $_}).Count -eq 0)
-        if(($item.status -ne 'ready-for-review' -and -not $failedReviewedInstall) -or [string]$receipt.patchHash -cne [string]$item.result.patchHash){throw 'Resolve requires the exact independently validated candidate.'}
+        $manualReviews=@((Get-FactoryNestedValue $item 'reviews' @())|Where-Object {
+            $_.verdict -cin @('approved','needs-human') -and $_.attemptId -ceq $item.attemptId -and $_.patchHash -ceq $item.result.patchHash
+        })
+        $manualReviewedMerge=($manualMerge -and $item.status -eq 'needs-human' -and
+            @($manualReviews|Where-Object verdict -CEQ 'needs-human').Count -gt 0 -and
+            @($required|Where-Object { @($manualReviews|ForEach-Object projectKey) -cnotcontains $_ }).Count -eq 0)
+        if(($item.status -ne 'ready-for-review' -and -not $failedReviewedInstall -and -not $manualReviewedMerge) -or
+            ($manualMerge -and -not $manualReviewedMerge) -or [string]$receipt.patchHash -cne [string]$item.result.patchHash){
+            throw 'Resolve requires the exact independently validated candidate and a current review.'
+        }
         $ancestor=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'merge-base','--is-ancestor',$commit,'HEAD') -TimeoutSeconds 30
         if($ancestor.exitCode){throw 'Installed commit is not reachable in the Factory source checkout.'}
         $diffArgs=@('-C',$item.worktree,'diff','--binary','HEAD','--')
@@ -1314,6 +1484,14 @@ function Resolve-FactoryIncident {
         $reportRelative=[IO.Path]::GetRelativePath([string]$policy.sourceRepository,[string]$item.reportPath).Replace('\','/')
         if($omitted.Count -gt 16 -or @($omitted|Sort-Object -Unique).Count -ne $omitted.Count){throw 'Resolve has duplicate or excessive omitted paths.'}
         if($rebased.Count -gt 16 -or @($rebased|Sort-Object -Unique).Count -ne $rebased.Count){throw 'Resolve has duplicate or excessive rebased paths.'}
+        foreach($filePath in $merged){
+            if($rebased -cnotcontains $filePath -or @($item.result.changedFiles) -cnotcontains $filePath){throw "Manual merge path is not a rebased candidate path: $filePath"}
+            $installedBlob=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','--verify',"$commit`:$filePath") -TimeoutSeconds 30
+            $parentBlob=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','--verify',"$commit^`:$filePath") -TimeoutSeconds 30
+            if($installedBlob.exitCode -or (-not $parentBlob.exitCode -and $installedBlob.stdout -ceq $parentBlob.stdout)){
+                throw "Manual merge did not change candidate path: $filePath"
+            }
+        }
         foreach($filePath in $omitted){
             if($filePath -cnotmatch '^docs/tasks/TASK-[^/]+\.md$' -or $filePath -ceq $reportRelative -or @($item.result.changedFiles) -cnotcontains $filePath){
                 throw "Resolve cannot omit reviewed candidate path: $filePath"
@@ -1336,6 +1514,7 @@ function Resolve-FactoryIncident {
             if($head.exitCode -or $head.stdout -cne $commit -or $index.exitCode){throw 'Rebased resolve requires the installed commit at HEAD with a clean index.'}
             $reverseArgs=@('-C',$policy.sourceRepository,'apply','--cached','--reverse','--check')
             foreach($filePath in $omitted){$reverseArgs+="--exclude=$filePath"}
+            foreach($filePath in $merged){$reverseArgs+="--exclude=$filePath"}
             $reverse=Invoke-FactoryNativeProcess git ($reverseArgs+@([string]$item.result.patchPath)) -TimeoutSeconds 60
             if($reverse.exitCode){throw 'Installed code does not contain the full reviewed patch after rebasing.'}
         }
@@ -1348,11 +1527,34 @@ function Resolve-FactoryIncident {
                 if($candidate.exitCode -or $installed.exitCode -or ($candidate.stdout -cne $installed.stdout -and $rebased -cnotcontains $filePath)){throw "Installed file does not match the validated candidate: $filePath"}
             }elseif(-not $installed.exitCode){throw 'A candidate deletion is absent from the installed commit.'}
         }
+        $nativeInstall=([string](Get-FactoryNestedValue $installation 'status') -ceq 'running' -and
+            [string](Get-FactoryNestedValue $installation 'attemptId') -ceq $item.attemptId -and
+            [string](Get-FactoryNestedValue $installation 'patchHash') -ceq $item.result.patchHash)
+        $priorSnapshot=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'cat-file','-e',"$commit^`:maintenance/public_snapshot.py") -TimeoutSeconds 30
+        if(-not $nativeInstall -and ((Test-Path -LiteralPath (Join-Path $policy.sourceRepository 'maintenance/public_snapshot.py') -PathType Leaf) -or -not $priorSnapshot.exitCode)){
+            $currentHead=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
+            if($currentHead.exitCode -or $currentHead.stdout -cne $commit){throw 'Public mirror verification requires the installed commit at Factory main HEAD.'}
+            Assert-FactoryIncidentPublicMirrorSnapshot -Repository $policy.sourceRepository -TimeoutSeconds ([int]$policy.timeoutSeconds) -Required
+        }
+        if($manualMerge){
+            $tracked=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'cat-file','-e',"$commit`:$verificationScript") -TimeoutSeconds 30
+            if($tracked.exitCode){throw 'Manual merge verificationScript is not tracked in the installed commit.'}
+            $validation=Invoke-FactoryNativeProcess (Get-FactoryPowerShellCommand) @('-NoProfile','-File',(Join-Path $policy.sourceRepository $verificationScript),'-PluginRoot',$policy.sourceRepository) -WorkingDirectory $policy.sourceRepository -TimeoutSeconds ([int]$policy.timeoutSeconds) -KillProcessTreeOnTimeout
+            if($validation.exitCode){throw 'Manual merge regression failed; repair stays unresolved.'}
+            $currentHead=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
+            if($currentHead.exitCode -or $currentHead.stdout -cne $commit){throw 'Factory main advanced during manual merge verification.'}
+        }
         $completedAt=Get-FactoryUtcTimestamp
         $item.status='resolved';$item.result.installed=$true
         Set-FactoryProperty $item.result 'installedCommit' $commit
         if($omitted.Count){Set-FactoryProperty $item.result 'omittedIgnoredPaths' $omitted}
         if($rebased.Count){Set-FactoryProperty $item.result 'rebasedPaths' $rebased}
+        if($manualMerge){
+            Set-FactoryProperty $item.result 'manualMerge' $true
+            Set-FactoryProperty $item.result 'mergedPaths' $merged
+            Set-FactoryProperty $item.result 'verificationScript' $verificationScript
+            Set-FactoryProperty $item.result 'verificationExitCode' 0
+        }
         Set-FactoryProperty $item.result 'resolvedAt' $completedAt
         Set-FactoryProperty $item 'completionNotice' ([ordered]@{version=1;installedCommit=$commit;createdAt=$completedAt;restartScope=$restart.scope;restartReason=$restart.reason})
         Write-FactoryJsonAtomic $path $item

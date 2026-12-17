@@ -36,6 +36,7 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "codex-runtime.ps1")
 . (Join-Path $PSScriptRoot "codex-orchestrator.ps1")
 . (Join-Path $PSScriptRoot "publication-ci.ps1")
+. (Join-Path $PSScriptRoot "factory-status-json.ps1")
 
 $script:Tree = @{
     Top = [char]0x256D
@@ -410,7 +411,8 @@ function Get-CliGroup {
 }
 
 function Get-CliNextAction {
-    param($Task, $State, $Config)
+    # Status of another factory passes its own repository for read-only Git refs.
+    param($Task, $State, $Config, [string]$RepositoryRoot = $Repository)
 
     $id = [string](Get-CliProperty -InputObject $Task -Name "id")
     $status = [string](Get-CliProperty -InputObject $Task -Name "status")
@@ -435,7 +437,7 @@ function Get-CliNextAction {
         [string](Get-CliProperty -InputObject $review -Name 'verdict') -eq 'approved' -and
         [string](Get-CliProperty -InputObject $review -Name 'commit') -eq $commit -and
         $null -ne (Get-CliProperty -InputObject $review -Name 'integrationPlan')) {
-        Get-FactoryKnownReviewBase -RepositoryRoot $Repository -Plan (Get-CliProperty -InputObject $review -Name 'integrationPlan')
+        Get-FactoryKnownReviewBase -RepositoryRoot $RepositoryRoot -Plan (Get-CliProperty -InputObject $review -Name 'integrationPlan')
     } else { $null }
     $cleanup = Get-CliProperty -InputObject $Task -Name "cleanup"
     $cleanupFailed = [string](Get-CliProperty -InputObject $cleanup -Name "status") -eq "failed"
@@ -510,7 +512,7 @@ function Get-CliNextAction {
     elseif ($status -eq "awaiting-review" -and -not $reviewSessionActive) {
         $review = Get-CliProperty -InputObject $Task -Name "review"
         $reviewVerdict = [string](Get-CliProperty -InputObject $review -Name "verdict")
-        $directReadiness = Get-FactoryDirectApprovalReadiness -Config $Config -State $State -Task $Task -RepositoryRoot ([string]$Repository)
+        $directReadiness = Get-FactoryDirectApprovalReadiness -Config $Config -State $State -Task $Task -RepositoryRoot $RepositoryRoot
         if ($reviewVerdict -notin @("approved", "changes-required", "blocked") -and [bool]$directReadiness.ready) {
             $alternative = "!factory go $id --direct"
         }
@@ -519,7 +521,7 @@ function Get-CliNextAction {
     elseif ($status -eq "held" -and $commit -and $resultCommit -eq $commit) {
         $review = Get-CliProperty -InputObject $Task -Name "review"
         $reviewVerdict = [string](Get-CliProperty -InputObject $review -Name "verdict")
-        $directReadiness = Get-FactoryDirectApprovalReadiness -Config $Config -State $State -Task $Task -RepositoryRoot ([string]$Repository)
+        $directReadiness = Get-FactoryDirectApprovalReadiness -Config $Config -State $State -Task $Task -RepositoryRoot $RepositoryRoot
         if ($reviewVerdict -notin @("approved", "changes-required", "blocked") -and [bool]$directReadiness.ready) {
             $alternative = "!factory go $id --direct"
         }
@@ -528,6 +530,13 @@ function Get-CliNextAction {
     elseif ($status -eq "rejected") { $alternative = "$prompt reject $id" }
 
     return [pscustomobject]@{ Primary = $primary; Alternative = $alternative; Prompt = $prompt; ReviewBase = $reviewBase }
+}
+
+function Get-CliTaskLabel {
+    param($Task, $Action)
+
+    if ($null -ne $Action -and $null -ne $Action.ReviewBase -and $Action.ReviewBase.stale -and $Action.Primary -match '\bsync\b') { return 'SYNC' }
+    return Get-CliStateLabel -Status (Get-CliEffectiveStatus -Task $Task)
 }
 
 function Add-CliTaskTree {
@@ -544,7 +553,7 @@ function Add-CliTaskTree {
     $status = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $Task -Name "status") -Fallback "unknown"
     $effectiveStatus = Get-CliEffectiveStatus -Task $Task
     $action = Get-CliNextAction -Task $Task -State $State -Config $Config
-    $label = if ($null -ne $action.ReviewBase -and $action.ReviewBase.stale -and $action.Primary -match '\bsync\b') { 'SYNC' } else { Get-CliStateLabel -Status $effectiveStatus }
+    $label = Get-CliTaskLabel -Task $Task -Action $action
     $taskConnector = if ($IsLast) { "$($script:Tree.Last)$($script:Tree.Horizontal)" } else { "$($script:Tree.Branch)$($script:Tree.Horizontal)" }
     $detailPrefix = if ($IsLast) { "$($script:Tree.Vertical)     " } else { "$($script:Tree.Vertical)  $($script:Tree.Vertical)  " }
     Add-CliWrappedLine `
@@ -671,29 +680,11 @@ function Add-CliCiLines {
     if (-not $Detail) { $Lines.Add("$($script:Tree.Vertical)  Details: factory ci (push completion is not CI success)") }
 }
 
-function Write-CliStatus {
-    param($Context, $Config, $State, [string]$Filter, [string]$ReconcileWarning, $TestLease, [string]$TestLeaseError)
+function Get-CliStatusSummary {
+    param($Context, $Config, $State)
 
-    if ($Filter -and $Filter -ne "all" -and $Filter -notin $script:FactoryStates) {
-        throw "Unknown status filter '$Filter'. Use one of: $($script:FactoryStates -join ', '), all."
-    }
-
+    # One project summary shared by the text status and `status --json`.
     $allTasks = @($State.tasks)
-    $history = Get-FactoryCompletedHistory -Context $Context -State $State -Config $Config
-    $unfinished = @($allTasks | Where-Object { [string]$_.status -ne "done" })
-    $showDoneRows = $Filter -in @("done", "all")
-    $selected = @(
-        if ($Filter -eq "done") {
-            # Completed rows are rendered separately below.
-        } elseif ($Filter -and $Filter -ne "all") {
-            $unfinished | Where-Object {
-                [string]$_.status -eq $Filter -or ($Filter -eq "blocked" -and (Get-CliEffectiveStatus -Task $_) -eq "session-blocked")
-            }
-        } else {
-            $unfinished | ForEach-Object { $_ }
-        }
-    )
-
     $runnableStates = @("pr-checks", "queued", "starting", "planning", "running", "approved", "integrating", "production")
     $activeWorkers = Get-FactoryLaunchedWorkerCount -State $State
     $runnable = @($allTasks | Where-Object {
@@ -741,6 +732,47 @@ function Write-CliStatus {
         "native stopped"
     }
     $schedulerProblem = $runnable -gt 0 -and ($paused -or -not $schedulerAlive)
+    return [pscustomobject][ordered]@{
+        activeWorkers = $activeWorkers; runnable = $runnable; nativeRunnable = $nativeRunnable; concurrency = $concurrency
+        paused = $paused; active = $active; schedulerStatus = $schedulerStatus; schedulerPid = $schedulerPid
+        schedulerActivity = $schedulerActivity; schedulerError = $schedulerError; schedulerFailureAt = $schedulerFailureAt
+        schedulerAlive = $schedulerAlive; schedulerTickProblem = $schedulerTickProblem; attentionEvents = $attentionEvents
+        aiActions = $aiActions; humanDecisions = $humanDecisions; blockedTaskCount = $blockedTaskCount; cronId = $cronId
+        activity = $activity; scheduler = $scheduler; schedulerProblem = $schedulerProblem
+    }
+}
+
+function Write-CliStatus {
+    param($Context, $Config, $State, [string]$Filter, [string]$ReconcileWarning, $TestLease, [string]$TestLeaseError, $ClaudeRemoteControl)
+
+    if ($Filter -and $Filter -ne "all" -and $Filter -notin $script:FactoryStates) {
+        throw "Unknown status filter '$Filter'. Use one of: $($script:FactoryStates -join ', '), all."
+    }
+
+    $allTasks = @($State.tasks)
+    $history = Get-FactoryCompletedHistory -Context $Context -State $State -Config $Config
+    $unfinished = @($allTasks | Where-Object { [string]$_.status -ne "done" })
+    $showDoneRows = $Filter -in @("done", "all")
+    $selected = @(
+        if ($Filter -eq "done") {
+            # Completed rows are rendered separately below.
+        } elseif ($Filter -and $Filter -ne "all") {
+            $unfinished | Where-Object {
+                [string]$_.status -eq $Filter -or ($Filter -eq "blocked" -and (Get-CliEffectiveStatus -Task $_) -eq "session-blocked")
+            }
+        } else {
+            $unfinished | ForEach-Object { $_ }
+        }
+    )
+
+    $summary = Get-CliStatusSummary -Context $Context -Config $Config -State $State
+    $activeWorkers = $summary.activeWorkers; $nativeRunnable = $summary.nativeRunnable; $concurrency = $summary.concurrency
+    $paused = $summary.paused; $active = $summary.active; $schedulerStatus = $summary.schedulerStatus
+    $schedulerPid = $summary.schedulerPid; $schedulerError = $summary.schedulerError
+    $schedulerFailureAt = $summary.schedulerFailureAt; $schedulerTickProblem = $summary.schedulerTickProblem
+    $attentionEvents = $summary.attentionEvents; $aiActions = $summary.aiActions; $humanDecisions = $summary.humanDecisions
+    $blockedTaskCount = $summary.blockedTaskCount; $cronId = $summary.cronId; $activity = $summary.activity
+    $scheduler = $summary.scheduler; $schedulerProblem = $summary.schedulerProblem
     $projectName = Split-Path ([string]$Context.repositoryRoot) -Leaf
 
     $lines = New-Object Collections.Generic.List[string]
@@ -756,6 +788,11 @@ function Write-CliStatus {
     if ($Config.allowedProviders.Count -lt 3) { $runtimeLabel += " / allowed $($Config.allowedProviders -join ', ')" }
     $lines.Add("$($script:Tree.Vertical)  $activity $($script:Tree.Horizontal) $runtimeLabel $($script:Tree.Horizontal) coding slots $activeWorkers/$concurrency $($script:Tree.Horizontal) scheduler $scheduler")
     $lines.Add("$($script:Tree.Vertical)  attention $($script:Tree.Horizontal) AI actions $($aiActions.Count) $($script:Tree.Horizontal) human decisions $($humanDecisions.Count) $($script:Tree.Horizontal) blocked tasks $blockedTaskCount")
+    if ($null -ne $ClaudeRemoteControl) {
+        foreach ($line in (Format-FactoryClaudeRemoteControl $ClaudeRemoteControl)) {
+            $lines.Add("$($script:Tree.Vertical)  $line")
+        }
+    }
     try {
         if ($TestLeaseError) { throw $TestLeaseError }
         if ($null -eq $TestLease) { throw "Test lease status returned no data." }
@@ -1325,7 +1362,11 @@ function Write-CliNew {
         # Resolve against the caller's location before starting a child process.
         $resolvedFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TaskFile)
         $arguments += @("-LocalFile", $resolvedFile)
-        if ($TaskTitle) { $arguments += @("-FileTitle", $TaskTitle) }
+        if ($TaskTitle) { $arguments += "-FileTitle:$TaskTitle" }
+    } elseif ($Text.StartsWith('--', [StringComparison]::Ordinal)) {
+        # Keep a literal such as --force attached to its value parameter in
+        # the child pwsh process too.
+        $arguments += "-LocalText:$Text"
     } else {
         $arguments += @("-LocalText", $Text)
     }
@@ -1405,6 +1446,9 @@ function Write-CliReject {
         $title = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $result -Name "title") -Fallback "Untitled task"
         Write-Output "$($script:Tree.Top)$($script:Tree.Horizontal) Reject preview $($script:Tree.Horizontal) $TaskId $($script:Tree.Horizontal) $title"
         Write-Output "$($script:Tree.Branch)$($script:Tree.Horizontal) State: $([string]$result.status)"
+        if (Get-CliProperty -InputObject $result -Name 'legacyWorktree') {
+            Write-Output "$($script:Tree.Branch)$($script:Tree.Horizontal) $(ConvertTo-CliLine -Value $result.result)"
+        }
         foreach ($field in @(
             [pscustomobject]@{ Label = "Session"; Value = Get-CliProperty -InputObject $result -Name "sessionId" },
             [pscustomobject]@{ Label = "Worktree"; Value = Get-CliProperty -InputObject $result -Name "worktree" },
@@ -2081,6 +2125,7 @@ function Write-CliHelp {
             "  factory agents",
             "  factory codex-server [status|start|stop|restart]",
             "  factory status [state|all] [-Limit 50]",
+            "  factory status --json [--all]",
             "  factory stats [--days N]",
             "  factory ci [status|acknowledge <full-published-sha> <reason>]",
             "  factory pr <task-id>  (recover an interrupted automatic PR opening)",
@@ -2118,7 +2163,7 @@ function Write-CliHelp {
             "",
             "PowerShell completes commands, status filters, and saved task IDs with Tab.",
             "AI is used for planning, implementation, conflict-aware sync, and normal review; direct approval and publication are native.",
-            "Run 'factory help <command>' for command-specific details."
+            "Run 'factory help <command>' or 'factory <command> --help' for command-specific details."
         ) | Write-Output
         return
     }
@@ -2150,11 +2195,13 @@ function Write-CliHelp {
         "status" {
             @(
                 "factory status [state|all] [-NoReconcile] [-Limit 50]",
+                "factory status --json [--all]",
                 "Shows the actionable workflow tree from private factory state.",
                 "COMPLETED counts distinct produced task IDs across archive and live state; rejected outcomes are excluded.",
                 "Default hides completed rows; use 'factory status done --limit 25' for newest history rows.",
                 "Missing archives are reported explicitly; use 'factory archive:seed' to recover history.",
-                "Reconciliation updates session-derived state first unless -NoReconcile is supplied."
+                "Reconciliation updates session-derived state first unless -NoReconcile is supplied.",
+                "--json prints the versioned read-only document from docs/status-json.md; --all covers every factory on this machine."
             ) | Write-Output
         }
         "stats" {
@@ -2243,10 +2290,9 @@ function Write-CliHelp {
         }
         "add" {
             @(
-                "factory add https://github.com/example/plugin/issues/42 [--auto]",
-                "Reads the issue and comments via gh. Use --force only for an intentional cross-repository issue.",
-                "factory add --file <task.json>",
-                "Validates and imports a normalized task envelope without AI or a source connector.",
+                "factory add --file <task.json> [--force]",
+                "factory add <asana-link> [--force] [--auto]",
+                "--file imports a normalized task envelope without AI or a source connector.",
                 "The file follows resources/intake.schema.json; successful queued work wakes the native scheduler."
             ) | Write-Output
         }
@@ -2254,6 +2300,7 @@ function Write-CliHelp {
             @(
                 "factory new [--auto] <file> [title]",
                 "factory new [--auto] [text]",
+                "Use -- before text beginning with two dashes, e.g. factory new -- --help",
                 "Creates a native local task without AI, Asana, or an intermediate JSON file.",
                 "File first, optional quoted title second. By default the title is the filename without its extension.",
                 "Reads the UTF-8 file verbatim (up to 50000 characters), without modifying or deleting it.",
@@ -2423,29 +2470,72 @@ function Write-CliHelp {
         "help" { Write-CliHelp -Topic "" }
         default { throw "Unknown help topic '$Topic'. Run 'factory help' for available commands." }
     }
+    if ($Topic -eq 'add') {
+        @(
+            "factory add https://github.com/example/plugin/issues/42 [--auto]",
+            "Reads the issue and comments via gh. Use --force only for an intentional cross-repository issue."
+        ) | Write-Output
+    }
 }
 
 $normalizedCommand = $Command.ToLowerInvariant()
-if ($normalizedCommand -eq 'init') {
-    if ($Force -or $File -or $Auto -or $Direct -or $Keep -or $New -or $AutoGo) { throw 'See factory help init.' }
-    # pwsh -File binds --mode as an abbreviation of -Model. In-process
-    # PowerShell leaves the double-dash form among the positional arguments.
-    $options = @(if ($Model) { '--mode'; $Model }; if ($Target) { $Target }; foreach ($option in $Remaining) { $option })
-    & (Join-Path $PSScriptRoot 'init-project.ps1') -Repository $Repository -Options $options -Yes:$Yes
+# Depending on the PowerShell host, the first option can land in either slot.
+# Help must precede even project initialization and command-specific parsing.
+if ($Target -eq '--help' -or (-not $Target -and $Remaining.Count -and $Remaining[0] -eq '--help')) {
+    Write-CliHelp -Topic $normalizedCommand
     exit 0
 }
-# PowerShell binds an unrecognised leading --option to the positional Target
-# when factory.ps1 is invoked in-process. Keep the documented CLI spelling
-# equivalent to the Bash/pwsh -File launchers.
-if ($normalizedCommand -in @('add', 'new') -and $Target.StartsWith('--', [StringComparison]::Ordinal)) {
-    $Remaining = @($Target) + @($Remaining)
+$remainingValues = New-Object Collections.Generic.List[string]
+if ($normalizedCommand -in @('add', 'new')) {
+    $literal = $false
+    $literalTaskText = $false
+    $importFile = $false
+    $tokens = if ($Target) { @($Target) + @($Remaining) } else { $Remaining }
     $Target = ''
+    foreach ($value in $tokens) {
+        if ($literal -or -not $value.StartsWith('--', [StringComparison]::Ordinal)) {
+            $remainingValues.Add($value)
+        } elseif ($value -eq '--help') {
+            Write-CliHelp -Topic $normalizedCommand
+            exit 0
+        } elseif ($value -eq '--auto') { $Auto = $true }
+        elseif ($normalizedCommand -eq 'new' -and $value -eq '--') {
+            $literal = $true
+            $literalTaskText = $remainingValues.Count -eq 0
+        }
+        elseif ($normalizedCommand -eq 'add' -and $value -eq '--force') { $Force = $true }
+        elseif ($normalizedCommand -eq 'add' -and $value -eq '--file') {
+            if ($File -or $importFile -or $remainingValues.Count) { throw 'Use: factory add --file <task.json> [--force]' }
+            $importFile = $true
+        } elseif ($normalizedCommand -eq 'new') {
+            throw "Unknown option '$value' for factory new. Accepted options: --auto, --help. Use -- before literal task text."
+        } else {
+            throw "Unknown option '$value' for factory add. Accepted options: --file <task.json>, --force, --auto, --help."
+        }
+    }
+    if ($literalTaskText -and -not ($remainingValues -join ' ').Trim()) {
+        throw 'factory new -- requires literal task text.'
+    }
+    if ($importFile) {
+        if ($remainingValues.Count -ne 1 -or -not $remainingValues[0]) { throw 'factory add --file requires one task.json path.' }
+        $File = $remainingValues[0]
+        $remainingValues.Clear()
+    } elseif ($normalizedCommand -eq 'add' -and -not $File -and $remainingValues.Count -eq 1) {
+        $Target = $remainingValues[0]
+        $remainingValues.Clear()
+    }
+    # Never pass literal text through the shared switch parser below.
+    $Remaining = @()
 }
 if ($normalizedCommand -eq 'status') {
     $statusTokens = @($Target) + @($Remaining)
     $statusPositionals = New-Object 'Collections.Generic.List[string]'
+    $statusJson = $false
+    $statusAll = $false
     for ($index = 0; $index -lt $statusTokens.Count; $index++) {
-        if ($statusTokens[$index] -eq '--limit') {
+        if ($statusTokens[$index] -eq '--json') { $statusJson = $true }
+        elseif ($statusTokens[$index] -eq '--all') { $statusAll = $true }
+        elseif ($statusTokens[$index] -eq '--limit') {
             if ($index + 1 -ge $statusTokens.Count -or -not [int]::TryParse($statusTokens[$index + 1], [ref]$Limit) -or $Limit -lt 1 -or $Limit -gt 1000) {
                 throw 'status --limit requires an integer from 1 to 1000.'
             }
@@ -2453,8 +2543,18 @@ if ($normalizedCommand -eq 'status') {
         } elseif ($statusTokens[$index]) { $statusPositionals.Add($statusTokens[$index]) }
     }
     if ($statusPositionals.Count -gt 1) { throw 'status accepts one state filter and --limit <rows>.' }
+    if ($statusAll -and -not $statusJson) { throw 'status --all requires --json.' }
+    if ($statusJson -and $statusPositionals.Count) { throw 'status --json does not accept a state filter.' }
     $Target = if ($statusPositionals.Count) { $statusPositionals[0] } else { '' }
     $Remaining = @()
+}
+if ($normalizedCommand -eq 'init') {
+    if ($Force -or $File -or $Auto -or $Direct -or $Keep -or $New -or $AutoGo) { throw 'See factory help init.' }
+    # pwsh -File binds --mode as an abbreviation of -Model. In-process
+    # PowerShell leaves the double-dash form among the positional arguments.
+    $options = @(if ($Model) { '--mode'; $Model }; if ($Target) { $Target }; foreach ($option in $Remaining) { $option })
+    & (Join-Path $PSScriptRoot 'init-project.ps1') -Repository $Repository -Options $options -Yes:$Yes
+    exit 0
 }
 $waitCursor = -1L
 if ($normalizedCommand -eq "wait") {
@@ -2476,7 +2576,6 @@ if ($normalizedCommand -eq "wait") {
     $Target = if ($positionalWait.Count -eq 1) { [string]$positionalWait[0] } else { "" }
     $Remaining = @()
 }
-$remainingValues = New-Object Collections.Generic.List[string]
 $rockAnswerTextValue = $false
 foreach ($value in @($Remaining)) {
     if ($rockAnswerTextValue) { $remainingValues.Add([string]$value); $rockAnswerTextValue = $false; continue }
@@ -2492,14 +2591,6 @@ foreach ($value in @($Remaining)) {
     elseif ($value -eq "--direct") { $Direct = $true }
     elseif ($value -eq "--no-open") { $NoOpen = $true }
     else { $remainingValues.Add([string]$value) }
-}
-if ($normalizedCommand -eq 'add' -and -not $File -and $remainingValues.Count -gt 0 -and $remainingValues[0] -ceq '--file') {
-    if ($remainingValues.Count -ne 2 -or -not [string]$remainingValues[1]) { throw 'factory add --file requires one task.json path.' }
-    $File = [string]$remainingValues[1]
-    $remainingValues.Clear()
-} elseif ($normalizedCommand -eq 'add' -and -not $Target -and -not $File -and $remainingValues.Count -eq 1) {
-    $Target = [string]$remainingValues[0]
-    $remainingValues.Clear()
 }
 $startOptionsUsed = [bool]($New -or $ResumeSession -or $Continue -or $ResolvePendingLaunch -or $Model -or $Name -or $Agent)
 $anyDestructiveOptionsUsed = [bool]($Yes -or $Keep -or $Force)
@@ -2536,13 +2627,19 @@ if ($normalizedCommand -eq "completion") {
 
 if ($normalizedCommand -eq "status") {
     if ($remainingValues.Count -gt 0 -or $anyDestructiveOptionsUsed -or $startOptionsUsed) { throw "status accepts at most one state filter." }
+    if ($statusJson) {
+        # Read-only by contract: no reconciliation, initialization or lock.
+        Write-FactoryStatusJson -PluginRoot $pluginRoot -Repository $Repository -All:$statusAll
+        exit 0
+    }
     $statusArguments = @("-Repository", $Repository, "-ClaudeCommand", $ClaudeCommand)
     if ($CodexCommand) { $statusArguments += @("-CodexCommand", $CodexCommand) }
     if ($NoReconcile) { $statusArguments += "-NoReconcile" }
     $liveStatus = Invoke-CliJsonScript -ScriptName "get-factory-status.ps1" -Arguments $statusArguments
     Write-CliStatus -Context $liveStatus.context -Config $liveStatus.config -State $liveStatus.state `
         -Filter $Target.ToLowerInvariant() -ReconcileWarning $liveStatus.reconcileWarning `
-        -TestLease $liveStatus.testLease -TestLeaseError $liveStatus.testLeaseError
+        -TestLease $liveStatus.testLease -TestLeaseError $liveStatus.testLeaseError `
+        -ClaudeRemoteControl $liveStatus.claudeRemoteControl
     exit 0
 }
 
@@ -2789,15 +2886,13 @@ if ($normalizedCommand -eq 'merge') {
 }
 if ($normalizedCommand -eq "new") {
     if ($anyDestructiveOptionsUsed -or $startOptionsUsed -or $fileOptionUsed) { throw "new accepts optional --auto and <file> [title] or task text." }
-    $textParts = New-Object Collections.Generic.List[string]
-    if ($Target) { $textParts.Add($Target) }
-    foreach ($value in $remainingValues) { $textParts.Add([string]$value) }
-    if ($textParts.Count -gt 0 -and (Test-CliLocalFileArgument -Value $textParts[0])) {
+    $textParts = $remainingValues
+    if (-not $literalTaskText -and $textParts.Count -gt 0 -and (Test-CliLocalFileArgument -Value $textParts[0])) {
         if ($textParts.Count -gt 2) { throw 'Use: factory new <file> ["title"]. Quote the title if it contains spaces.' }
         $taskTitle = if ($textParts.Count -eq 2) { [string]$textParts[1] } else { "" }
         Write-CliNew -Context $context -TaskFile $textParts[0] -TaskTitle $taskTitle -Automatic $autoOptionUsed
     } else {
-        if ($textParts.Count -eq 2 -and (Test-CliLocalFileArgument -Value $textParts[1])) {
+        if (-not $literalTaskText -and $textParts.Count -eq 2 -and (Test-CliLocalFileArgument -Value $textParts[1])) {
             throw 'The file goes first: factory new <file> ["title"].'
         }
         Write-CliNew -Context $context -Text (($textParts.ToArray() -join " ").Trim()) -Automatic $autoOptionUsed

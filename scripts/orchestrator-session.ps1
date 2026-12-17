@@ -75,6 +75,96 @@ function Write-FactoryOrchestratorIdentity {
     })
 }
 
+function Get-FactoryClaudeOrchestratorJob {
+    param($Row, $Context)
+
+    $id = [string](Get-FactoryNestedValue $Row 'id')
+    $sessionId = [string](Get-FactoryNestedValue $Row 'sessionId')
+    if ($id -cnotmatch '^[A-Za-z0-9_-]+\z' -or -not $sessionId) { return $null }
+    $root = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.claude' }
+    $path = Join-Path $root "jobs/$id/state.json"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    $job = Read-FactoryJson $path
+    $cwd = [string](Get-FactoryNestedValue $job 'cwd')
+    if ([string](Get-FactoryNestedValue $job 'sessionId') -eq $sessionId -and $cwd -and
+        (Test-FactorySamePath $cwd $Context.repositoryRoot)) {
+        return $job
+    }
+}
+
+function Get-FactoryClaudeRemoteControlStatus {
+    param($Context, $Config, [string]$ClaudeCommand = 'claude', [object[]]$AgentRows)
+
+    if ((Get-FactoryRuntimeSelection $Config).orchestrator -ne 'claude') { return $null }
+    $path = Get-FactoryOrchestratorIdentityPath $Context 'claude'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+
+    $result = [pscustomobject]@{
+        processState = 'unknown'
+        backgroundId = ''
+        url = ''
+        detail = 'Claude Remote Control unknown. Check the saved orchestrator in claude agents locally.'
+    }
+    try {
+        # A pending launch may replace the saved conversation. Never follow a
+        # display name or the calling shell's bridge to a different session.
+        if (Test-Path -LiteralPath (Join-Path $Context.projectData 'orchestrator-launch.json')) {
+            $result.detail = 'Claude Remote Control unknown. Run factory start locally to resolve the pending launch.'
+            return $result
+        }
+        $identity = Read-FactoryJson $path
+        $sessionId = [string](Get-FactoryNestedValue $identity 'sessionId')
+        $savedId = [string](Get-FactoryNestedValue $identity 'backgroundId')
+        $uuid = [Guid]::Empty
+        if (-not [Guid]::TryParseExact($sessionId, 'D', [ref]$uuid) -or
+            -not (Test-FactorySamePath $identity.repositoryRoot $Context.repositoryRoot)) { return $result }
+        if ($null -eq $AgentRows) { $AgentRows = @(Get-FactoryClaudeAgentRows -ClaudeCommand $ClaudeCommand) }
+        $rows = @($AgentRows | Where-Object {
+            $id = [string](Get-FactoryNestedValue $_ 'id')
+            $cwd = [string](Get-FactoryNestedValue $_ 'cwd')
+            [string](Get-FactoryNestedValue $_ 'kind') -eq 'background' -and
+            [string](Get-FactoryNestedValue $_ 'sessionId') -eq $sessionId -and
+            $id -cmatch '^[A-Za-z0-9_-]+\z' -and (-not $savedId -or $id -ceq $savedId) -and
+            $cwd -and (Test-FactorySamePath $cwd $Context.repositoryRoot)
+        })
+        if ($rows.Count -ne 1) { return $result }
+        $row = $rows[0]
+        $result.backgroundId = $row.id
+        if (Test-FactoryRecordedProcess $row) {
+            $result.processState = 'running'
+            $result.detail = "Claude Remote Control [$($row.id)] process running (PID $($row.pid)). Connection unverified."
+        } elseif ((Test-FactoryTerminalAgentRow $row) -or [long](Get-FactoryNestedValue $row 'pid' 0) -gt 0) {
+            $result.processState = 'stopped'
+            $result.detail = "Claude Remote Control [$($row.id)] offline (background process stopped). Run factory start locally to wake it."
+        }
+
+        # Agent View normally omits the bridge. Claude stores its tagged ID
+        # in the job and uses the same suffix with session_ in the web URL.
+        $url = [string](Get-FactoryNestedValue $row 'remoteControlUrl')
+        if ($url -cmatch '^https://claude\.ai/code/session_[A-Za-z0-9]+/?\z') {
+            $result.url = $url
+        } else {
+            $job = Get-FactoryClaudeOrchestratorJob $row $Context
+            $bridge = [string](Get-FactoryNestedValue $job 'bridgeSessionId')
+            if ($bridge -cmatch '^(?:cse|session)_([A-Za-z0-9]+)\z') {
+                $result.url = "https://claude.ai/code/session_$($Matches[1])"
+            }
+        }
+    } catch {
+        # A failed listing or a torn job file must not abort diagnostics or
+        # disclose native output. Preserve any independently verified PID.
+    }
+    return $result
+}
+
+function Format-FactoryClaudeRemoteControl {
+    param($Status)
+
+    $Status.detail
+    if ($Status.url) { "Remote Control URL: $($Status.url)" }
+    else { 'Remote Control URL unavailable. Check /remote-control in the local session.' }
+}
+
 function Test-FactoryClaudeOrchestratorTranscriptMissing {
     param([Parameter(Mandatory = $true)]$Row,[Parameter(Mandatory = $true)]$Context)
     $sessionId=[string](Get-FactoryNestedValue $Row 'sessionId' '')
@@ -82,16 +172,9 @@ function Test-FactoryClaudeOrchestratorTranscriptMissing {
     $paths=New-Object 'Collections.Generic.List[string]'
     $rowPath=[string](Get-FactoryNestedValue $Row 'transcriptPath' '')
     if($rowPath){$paths.Add($rowPath)}
-    $claudeRoot=if($env:CLAUDE_CONFIG_DIR){$env:CLAUDE_CONFIG_DIR}else{Join-Path ([Environment]::GetFolderPath('UserProfile')) '.claude'}
-    $nativeStatePath=Join-Path $claudeRoot "jobs\$([string]$Row.id)\state.json"
-    if(Test-Path -LiteralPath $nativeStatePath -PathType Leaf){
-        $nativeState=Read-FactoryJson $nativeStatePath
-        if([string](Get-FactoryNestedValue $nativeState 'sessionId' '') -eq $sessionId -and
-            (Test-FactorySamePath ([string](Get-FactoryNestedValue $nativeState 'cwd' '')) ([string]$Context.repositoryRoot))){
-            $nativePath=[string](Get-FactoryNestedValue $nativeState 'linkScanPath' '')
-            if($nativePath){$paths.Add($nativePath)}
-        }
-    }
+    $job = Get-FactoryClaudeOrchestratorJob $Row $Context
+    $nativePath = [string](Get-FactoryNestedValue $job 'linkScanPath')
+    if ($nativePath) { $paths.Add($nativePath) }
     if($paths.Count -eq 0){return $false}
     foreach($path in $paths){
         if([IO.Path]::GetFileNameWithoutExtension($path) -cne $sessionId -or
@@ -286,15 +369,8 @@ function Assert-FactoryClaudeOrchestratorTranscript {
     $sessionId = [string]$Row.sessionId
     $transcript = [string](Get-FactoryNestedValue $Row 'transcriptPath' '')
     if (-not $transcript -or -not (Test-Path -LiteralPath $transcript -PathType Leaf)) {
-        $claudeConfigRoot = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.claude' }
-        $nativeStatePath = Join-Path $claudeConfigRoot "jobs\$backgroundId\state.json"
-        if (Test-Path -LiteralPath $nativeStatePath -PathType Leaf) {
-            $nativeState = Read-FactoryJson $nativeStatePath
-            if ([string](Get-FactoryNestedValue $nativeState 'sessionId' '') -eq $sessionId -and
-                (Test-FactorySamePath ([string](Get-FactoryNestedValue $nativeState 'cwd' '')) ([string]$Context.repositoryRoot))) {
-                $transcript = [string](Get-FactoryNestedValue $nativeState 'linkScanPath' '')
-            }
-        }
+        $job = Get-FactoryClaudeOrchestratorJob $Row $Context
+        $transcript = [string](Get-FactoryNestedValue $job 'linkScanPath')
     }
     if (-not $transcript -or -not (Test-Path -LiteralPath $transcript -PathType Leaf) -or
         [IO.Path]::GetFileNameWithoutExtension($transcript) -ne $sessionId -or

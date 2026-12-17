@@ -1031,9 +1031,13 @@ function Invoke-SchedulerTick {
         return $tickResult
     } catch {
         $failure = $_.Exception.Message
-        if ($Action -eq "run" -and $_.Exception -is [TimeoutException] -and
-            $_.Exception.Data["FactoryMutexProjectKey"] -ceq [string]$context.projectKey) {
-            $reason = "factory state lock is busy"
+        # A failed read of this ledger cannot be recorded by reopening it.
+        # Let the resident loop retry just as it does for the project mutex.
+        $mutexBusy = $_.Exception -is [TimeoutException] -and
+            $_.Exception.Data["FactoryMutexProjectKey"] -ceq [string]$context.projectKey
+        $fileBusy = $_.Exception.Data['FactoryJsonBusyPath'] -ceq [string]$context.statePath
+        if ($Action -eq "run" -and ($mutexBusy -or $fileBusy)) {
+            $reason = if ($fileBusy) { "factory state file is busy" } else { "factory state lock is busy" }
             Write-SchedulerLog -Stream stdout -Event "tick-skipped" -Values @{ reason = $reason; error = $failure }
             return [ordered]@{ skipped = $true; reason = $reason; launched = @(); errors = @() }
         }

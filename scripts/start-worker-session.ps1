@@ -57,11 +57,24 @@ $reworkRequestedAt = ""
 $reworkCause = ""
 $existingCommit = ""
 $launchedSession = $null
+$historyBlock = $null
 
 try {
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
     $state = Read-FactoryJson -Path $context.statePath
     $task = Get-FactoryTask -State $state -TaskId $TaskId
+    if (
+        [string]$task.status -ne 'queued' -and
+        -not ($null -ne $task.backgroundSession -and [string]$task.backgroundSession.id)
+    ) {
+        [ordered]@{
+            taskId = $TaskId
+            deferred = $true
+            status = [string]$task.status
+            reason = 'task is no longer queued'
+        } | ConvertTo-Json -EscapeHandling EscapeHtml
+        return
+    }
     $dependencyCheck = Test-FactoryRockTaskLaunchPrerequisites $context $config $task
     if (-not $dependencyCheck.ready) {
         [ordered]@{ taskId = $TaskId; deferred = $true; status = [string]$task.status; reason = $dependencyCheck.blockers -join '; ' } | ConvertTo-Json -EscapeHandling EscapeHtml
@@ -153,6 +166,7 @@ $existingCommit = [string](Get-FactoryNestedValue -Target $task -Name "commit" -
 }
 
 try {
+    Assert-FactoryWorkerLocation $context $TaskId $worktree $branch
     $sourceAdapter = [string](Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $task -Name 'source') -Name 'adapter' -Default '')
     $asanaMode = [bool](Get-FactoryNestedValue -Target $task -Name 'asanaMode' -Default $false)
     $asanaNotes = ''
@@ -248,29 +262,16 @@ try {
     & git -C $context.repositoryRoot rev-parse --verify "$baseRef^{commit}" *> $null
     if ($LASTEXITCODE -ne 0) { throw "Base branch not found: $baseRef" }
 
-    $registeredPath = $null
-    foreach ($line in @(& git -C $context.repositoryRoot worktree list --porcelain)) {
-        if ($line -like "worktree *") {
-            $candidate = [IO.Path]::GetFullPath($line.Substring(9))
-            if ($candidate.Equals([IO.Path]::GetFullPath($worktree), [StringComparison]::OrdinalIgnoreCase)) {
-                $registeredPath = $candidate
-                break
-            }
-        }
+    $registered = Test-FactoryWorkerWorktree $context $TaskId $worktree $branch -AllowCreation
+    $branchExists = $registered -or (Test-FactoryWorkerBranchExists $context.repositoryRoot $branch)
+    if ($branchExists) {
+        # A retained branch must share development history even when the brief
+        # specifies a different starting commit or its checkout needs recreating.
+        $historyBlock = Get-FactoryWorkerHistoryBlock $context $config $TaskId $branch
+        if ($historyBlock) { throw $historyBlock }
     }
-
-    if ($registeredPath) {
-        $registeredBranch = (& git -C $registeredPath branch --show-current).Trim()
-        if ($registeredBranch -ne $branch) {
-            throw "Existing worktree '$registeredPath' uses '$registeredBranch', expected '$branch'."
-        }
-    } else {
-        if (Test-Path -LiteralPath $worktree) {
-            throw "Worker path exists but is not a registered Git worktree: $worktree"
-        }
-
-        & git -C $context.repositoryRoot show-ref --verify --quiet "refs/heads/$branch"
-        if ($LASTEXITCODE -eq 0) {
+    if (-not $registered) {
+        if ($branchExists) {
             & git -C $context.repositoryRoot worktree add $worktree $branch 1> $null
         } else {
             & git -C $context.repositoryRoot worktree add -b $branch $worktree $baseRef 1> $null
@@ -805,7 +806,7 @@ verification|ci|stage|prod|external, and Regression: yes when applicable.
         if ($pendingInstructions -and -not [string](Get-FactoryNestedValue -Target $task -Name "pendingInstructions" -Default "")) {
             Set-FactoryProperty -Target $task -Name "pendingInstructions" -Value $pendingInstructions
         }
-        Set-FactoryProperty -Target $task -Name "status" -Value "failed"
+        Set-FactoryProperty -Target $task -Name "status" -Value $(if ($historyBlock) { "blocked" } else { "failed" })
         Set-FactoryProperty -Target $task -Name "launchFailedAt" -Value (Get-FactoryUtcTimestamp)
         Set-FactoryProperty -Target $task -Name "launchProcessId" -Value $null
         Set-FactoryProperty -Target $task -Name "launchProcessStartTimeUtc" -Value $null

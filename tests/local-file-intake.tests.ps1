@@ -27,7 +27,8 @@ function Invoke-DirectPowerShellFactory {
     param([string]$Arguments)
     $factory = (Join-Path $PluginRoot 'factory.ps1').Replace("'", "''")
     $repo = $repository.Replace("'", "''")
-    $command = "& '$factory' $Arguments -Repository '$repo'"
+    # PowerShell treats everything following an unquoted -- as positional.
+    $command = "& '$factory' -Repository '$repo' $Arguments"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     return Invoke-FactoryNativeProcess pwsh @('-NoProfile', '-EncodedCommand', $encoded) -WorkingDirectory $inputDirectory
 }
@@ -51,6 +52,76 @@ try {
     $config.nativeScheduler.enabled = $false
     $config.nativeScheduler.startWithOrchestrator = $false
     Write-FactoryJsonAtomic $context.configPath $config
+
+    $before = [IO.File]::ReadAllText($context.statePath)
+    $help = Invoke-DirectPowerShellFactory 'new --help'
+    Assert-LocalIntake ($help.exitCode -eq 0 -and $help.stdout -match 'factory new \[--auto\]' -and $help.stdout -notmatch 'Local task added') "new --help did not show usage: $($help.output)"
+    Assert-LocalIntake ([IO.File]::ReadAllText($context.statePath) -ceq $before) 'new --help changed the task ledger.'
+    # Help and invalid options must resolve before project discovery or intake.
+    $entry = Join-Path $PluginRoot 'factory.ps1'
+    $noProject = @('-NoProfile', '-File', $entry, '-Repository', $inputDirectory)
+    foreach ($topic in @('new', 'add', 'status', 'wait', 'reject')) {
+        $help = Invoke-FactoryNativeProcess pwsh ($noProject + @($topic, '--help'))
+        Assert-LocalIntake ($help.exitCode -eq 0 -and $help.stdout -match "factory $topic\b") "No offline help for $topic --help: $($help.output)"
+    }
+    foreach ($case in @(
+        @{ tokens = @('new', '--typo'); usage = '--auto' },
+        @{ tokens = @('new', 'some text', '--typo'); usage = '--auto' },
+        @{ tokens = @('new', '--limit', '3'); usage = '--auto'; option = '--limit' },
+        @{ tokens = @('add', '--typo'); usage = '--file' },
+        @{ tokens = @('add', '--file', 'missing.json', '--typo'); usage = '--force' }
+    )) {
+        $result = Invoke-FactoryNativeProcess pwsh ($noProject + $case.tokens)
+        $option = if ($case.ContainsKey('option')) { $case.option } else { '--typo' }
+        Assert-LocalIntake ($result.exitCode -ne 0 -and $result.output.Contains($option) -and $result.output.Contains($case.usage)) "Bad option did not list valid options: $($case.tokens) => $($result.output)"
+    }
+    $invalid = Invoke-DirectPowerShellFactory 'new --auto --typo'
+    Assert-LocalIntake ($invalid.exitCode -ne 0 -and $invalid.output -match '--typo' -and $invalid.output -match '--auto') 'PowerShell accepted a typo after --auto.'
+    Assert-LocalIntake ([IO.File]::ReadAllText($context.statePath) -ceq $before) 'Invalid options changed the task ledger.'
+
+    $task = Get-AddedLocalTask (Invoke-DirectPowerShellFactory 'new -- --help')
+    Assert-LocalIntake ($task.brief -ceq '--help' -and $task.startMode -eq 'interactive') 'PowerShell lost a literal --help.'
+    $task = Get-AddedLocalTask (Invoke-DirectPowerShellFactory 'new --auto -- --typo --force')
+    Assert-LocalIntake ($task.brief -ceq '--typo --force' -and $task.startMode -eq 'auto') 'PowerShell did not stop option parsing after --.'
+    $task = Get-AddedLocalTask (Invoke-LocalNew -Tokens @('--', '--auto', '-Keep', '--help'))
+    Assert-LocalIntake ($task.brief -ceq '--auto -Keep --help' -and $task.startMode -eq 'interactive') 'pwsh -File changed literal options into switches.'
+    $task = Get-AddedLocalTask (Invoke-LocalNew -Tokens @('--', '--force'))
+    Assert-LocalIntake ($task.brief -ceq '--force') 'The enqueue process interpreted literal text as a switch.'
+
+    # Simulate the sessionless interval while the launcher prepares a worktree.
+    # The test process stands in for the launcher. No agent executable is used.
+    $worktree = Join-Path $context.worktreeRoot 'preparing'
+    $null = New-Item -ItemType Directory -Path $worktree
+    $marker = Join-Path $worktree 'keep.txt'
+    [IO.File]::WriteAllText($marker, 'preparing')
+    $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
+    try {
+        $state = Read-FactoryJson $context.statePath
+        $launch = Get-FactoryTask $state $task.id
+        $launch.worktree = $worktree
+        $launch.status = 'starting'
+        $launch.launchStartedAt = [DateTime]::UtcNow.AddMinutes(-10).ToString('o')
+        $launch.launchProcessId = $PID
+        $launch.launchProcessStartTimeUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+        Write-FactoryJsonAtomic $context.statePath $state
+    } finally { Exit-FactoryMutex $mutex }
+    $stub = Join-Path $fixtureRoot 'no-agent.exe'
+    $reject = @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/reject-task.ps1'),
+        '-Repository', $repository, '-TaskId', $task.id, '-ClaudeCommand', $stub, '-CodexCommand', $stub)
+    foreach ($reconcile in @($false, $true)) {
+        if ($reconcile) {
+            # The CLI reconciles first. A timeout alone cannot prove that the launcher exited.
+            $null = & (Join-Path $PluginRoot 'scripts/reconcile-worker-sessions.ps1') -Repository $repository -ProjectContext $context -ClaudeCommand $stub -CodexCommand $stub
+            $timedOut = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
+            Assert-LocalIntake ($timedOut.status -eq 'failed' -and $timedOut.launchProcessId -eq $PID) 'Timeout did not preserve the live launcher identity.'
+        }
+        $before = [IO.File]::ReadAllText($context.statePath)
+        $result = Invoke-FactoryNativeProcess pwsh ($reject + '-Yes')
+        Assert-LocalIntake ($result.exitCode -ne 0 -and $result.output -match 'active launcher') "Reject did not refuse a live launcher: $($result.output)"
+        Assert-LocalIntake ([IO.File]::ReadAllText($context.statePath) -ceq $before -and [IO.File]::ReadAllText($marker) -ceq 'preparing') 'Reject disturbed a preparing task.'
+    }
+    $timedOut.launchProcessStartTimeUtc = [DateTime]::UtcNow.AddDays(-1).ToString('o')
+    Assert-LocalIntake (-not (Test-FactoryTaskLauncherActive -Task $timedOut)) 'A reused PID was mistaken for a live launcher.'
 
     $specPath = Join-Path $inputDirectory 'TASK-REPORTS-UI-011.md'
     # Avoid source-file encoding assumptions in Windows PowerShell 5.1 tests.
@@ -144,7 +215,8 @@ try {
         @{ tokens = @($invalidUtf8Path); message = 'Unable to translate|Unable to decode' },
         @{ tokens = @('old title', $specPath); message = 'file goes first' },
         @{ tokens = @($specPath, 'unquoted', 'title'); message = 'Quote the title' },
-        @{ tokens = @('--auto'); message = 'requires text or a file' }
+        @{ tokens = @('--auto'); message = 'requires text or a file' },
+        @{ tokens = @('--'); message = 'requires literal task text' }
     )
     foreach ($case in $invalidCases) {
         $result = Invoke-LocalNew -Tokens $case.tokens
@@ -152,7 +224,7 @@ try {
         Assert-LocalIntake ([IO.File]::ReadAllText($context.statePath) -ceq $before) 'Invalid file intake changed the task ledger.'
     }
 
-    Write-Host 'Local file intake tests passed (file-first title, verbatim UTF-8, relative paths, auto, large specs, invalid input and text/blank compatibility).'
+    Write-Host 'Local intake tests passed (help, options, literal text, rejection during launch, file-first title, verbatim UTF-8, relative paths, auto, large specs, invalid input and blank tasks).'
 } finally {
     $env:CLAUDE_FACTORY_HOME = $savedRuntime
     # Only isolated fixture state is created; no scheduler or real worker runs.

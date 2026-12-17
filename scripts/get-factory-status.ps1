@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-. (Join-Path $PSScriptRoot "factory-common.ps1")
+. (Join-Path $PSScriptRoot "orchestrator-session.ps1")
 
 # One request-local context, with the same native checks and PowerShell 7
 # runtime as the standalone commands. Only paths are reused: every status
@@ -23,10 +23,12 @@ if (
 }
 $repositoryRoot = [string]$context.repositoryRoot
 $reconcileWarning = ""
+$claudeRows = $null
 if (-not $NoReconcile) {
     try {
         $null = & (Join-Path $PSScriptRoot "reconcile-worker-sessions.ps1") `
-            -Repository $repositoryRoot -ClaudeCommand $ClaudeCommand -CodexCommand $CodexCommand -ProjectContext $context
+            -Repository $repositoryRoot -ClaudeCommand $ClaudeCommand -CodexCommand $CodexCommand -ProjectContext $context `
+            -ClaudeRowsOut ([ref]$claudeRows)
     } catch {
         $reconcileWarning = "Session reconciliation failed: $($_.Exception.Message); showing saved state."
     }
@@ -45,10 +47,12 @@ try {
     $testLeaseError = $_.Exception.Message
 }
 
+$config = Read-FactoryJson -Path ([string]$context.configPath)
 [ordered]@{
     context = $context
     state = Read-FactoryJson -Path ([string]$context.statePath)
-    config = Read-FactoryJson -Path ([string]$context.configPath)
+    config = $config
+    claudeRemoteControl = Get-FactoryClaudeRemoteControlStatus -Context $context -Config $config -ClaudeCommand $ClaudeCommand -AgentRows $claudeRows
     reconcileWarning = $reconcileWarning
     testLease = $testLease
     testLeaseError = $testLeaseError

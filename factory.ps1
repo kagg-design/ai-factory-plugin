@@ -36,7 +36,8 @@ param(
                     "all", "queued", "starting", "planning", "awaiting-input",
                     "running", "syncing", "awaiting-review", "approved",
                     "integrating", "production", "held", "rejected", "blocked",
-                    "local-ready", "pr-checks", "pr-ready", "pr-failed", "failed", "done"
+                    "local-ready", "pr-checks", "pr-ready", "pr-failed", "failed", "done",
+                    "--json", "--all"
                 )
             }
             "init" { "--mode", "--profile", "--base", "--ci-only", "--check", "--install", "--dry-run", "--github", "--yes" }
@@ -128,6 +129,8 @@ param(
     [Parameter(Position = 2, ValueFromRemainingArguments = $true)]
     [string[]]$Remaining = @(),
 
+    # pwsh -File binds a standalone -- as a parameter with an empty name.
+    [Parameter(DontShow = $true)][Alias('')][switch]$EndOfOptions,
     [switch]$Yes,
     [switch]$Keep,
     [switch]$Force,
@@ -157,6 +160,56 @@ $pluginRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cliScript = Join-Path $pluginRoot "scripts\factory-cli.ps1"
 
 try {
+    if ($Command -in @('new', 'add') -and -not $MyInvocation.Statement) {
+        # With -File, PowerShell can silently bind --limit, --auto, etc. as
+        # named parameters, even after --. Keep long options in argv order
+        # and forward only explicit PowerShell parameters as named values.
+        $argv = [Environment]::GetCommandLineArgs()
+        $scriptIndex = 1
+        while ($scriptIndex -lt $argv.Count -and [IO.Path]::GetFileName($argv[$scriptIndex]) -ne $MyInvocation.MyCommand.Name) {
+            $scriptIndex++
+        }
+        if ($scriptIndex -lt $argv.Count -and $argv -like '--*') {
+            $named = @{ Repository = (Get-Location).Path; Remaining = @() }
+            $tokens = [Collections.Generic.List[string]]::new()
+            $literal = $false
+            for ($i = $scriptIndex + 1; $i -lt $argv.Count; $i++) {
+                $arg = $argv[$i]
+                if ($arg -eq '--') { $literal = $true }
+                # -Repository selects the host project even when appended by
+                # a pwsh -File caller. Never redirect intake via --repository.
+                if ((-not $literal -or $arg -eq '-Repository') -and $arg -match '^-(?!-)([^:]+)(:.*)?$') {
+                    $name = $MyInvocation.MyCommand.ResolveParameter($Matches[1]).Name
+                    $named[$name] = $PSBoundParameters[$name]
+                    if ($named[$name] -isnot [switch] -and -not $Matches[2]) { $i++ }
+                } elseif (-not $named.ContainsKey('Command') -and $arg -eq $Command) {
+                    $named.Command = $Command
+                } else {
+                    $tokens.Add($arg)
+                }
+            }
+            $named.Remaining = $named.Remaining + $tokens.ToArray()
+            & $cliScript @named
+            exit $LASTEXITCODE
+        }
+    } elseif ($Command -eq 'new' -and $MyInvocation.Statement -match '(?<!\S)--(?!\S)') {
+        # In a PowerShell command expression the binder consumes an unquoted
+        # --. Recover its position without evaluating the caller's expressions.
+        $ast = [Management.Automation.Language.Parser]::ParseInput($MyInvocation.Statement, [ref]$null, [ref]$null)
+        $elements = $ast.EndBlock.Statements[0].PipelineElements[0].CommandElements
+        for ($i = 1; $i -lt $elements.Count; $i++) {
+            if ($elements[$i] -is [Management.Automation.Language.CommandParameterAst] -and $elements[$i].Extent.Text -eq '--') {
+                $tokens = [Collections.Generic.List[string]]::new()
+                if ($Target) { $tokens.Add($Target) }
+                $tokens.AddRange($Remaining)
+                $tokens.Insert($tokens.Count - ($elements.Count - $i - 1), '--')
+                $Target = ''
+                $Remaining = $tokens.ToArray()
+                break
+            }
+        }
+    }
+    if ($EndOfOptions) { throw "Use -- only before literal text in factory new." }
     & $cliScript `
         -Command $Command `
         -Target $Target `

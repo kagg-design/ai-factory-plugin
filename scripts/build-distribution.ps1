@@ -28,7 +28,7 @@ $rootFiles = @(
     'install-factory-metrics-task.ps1', 'install-rock-cycle-task.ps1',
     'uninstall-rock-cycle-task.ps1',
     'docs/ASANA-INTEGRATION.md', 'docs/completed-task-archive.md',
-    'docs/state-ledger-safety.md', 'docs/dev/FACTORY-INCIDENT-HANDOFF.md',
+    'docs/state-ledger-safety.md', 'docs/status-json.md', 'docs/dev/FACTORY-INCIDENT-HANDOFF.md',
     'docs/dev/POWERSHELL7-RUNTIME.md', 'docs/dev/PROJECT-CONFIG.md',
     'docs/dev/FACTORY-OPERATIONS.md'
 )

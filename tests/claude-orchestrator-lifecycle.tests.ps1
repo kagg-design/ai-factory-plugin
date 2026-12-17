@@ -64,6 +64,7 @@ $stopsPath = Join-Path $fixtureRoot 'stops.txt'
 $sessionId = '11111111-2222-4333-8444-555555555555'
 $environment = @{
     CLAUDE_FACTORY_HOME = $runtime
+    CLAUDE_CONFIG_DIR = (Join-Path $fixtureRoot 'claude')
     CLAUDE_FACTORY_ORCHESTRATOR = $null
     CLAUDECODE = $null
     CLAUDE_FACTORY_TEST_AGENT_CWD = $repository
@@ -141,8 +142,28 @@ try {
     })[0]
     Assert-Lifecycle ($listed.state -eq 'done' -and $listed.status -eq 'idle' -and $listed.pid -gt 0) 'The fixture did not reproduce the reported Claude row.'
 
+    # Agent View lists the local conversation. Claude stores the bridge ID in
+    # the job even when it has released the process after an idle turn.
+    $jobDirectory = Join-Path $env:CLAUDE_CONFIG_DIR 'jobs/test1234'
+    New-Item -ItemType Directory -Path $jobDirectory -Force | Out-Null
+    $jobPath = Join-Path $jobDirectory 'state.json'
+    $job = [pscustomobject]@{ sessionId = $sessionId; cwd = $repository; bridgeSessionId = 'cse_01CurrentBridge' }
+    $job | ConvertTo-Json | Set-Content -LiteralPath $jobPath -Encoding utf8
+    $url = 'https://claude.ai/code/session_01CurrentBridge'
+    $env:CLAUDE_FACTORY_TEST_LIVE_TERMINAL_ID = ''
+    $env:CLAUDE_FACTORY_TEST_AGENT_STATUS = 'done'
+    $stoppedStatus = Invoke-LifecycleCommand 'status' @('-NoReconcile')
+    Assert-Lifecycle ($stoppedStatus.exitCode -eq 0 -and $stoppedStatus.output -match 'Remote Control.*offline.*stopped.*factory start' -and
+        $stoppedStatus.output.Contains($url)) "Status missed idle shutdown or the bridge URL: $($stoppedStatus.output)"
+    $stoppedDoctor = Invoke-LifecycleCommand 'doctor'
+    Assert-Lifecycle ($stoppedDoctor.output -match '\[WARN\] claudeRemoteControl.*offline.*stopped' -and
+        $stoppedDoctor.output.Contains($url)) "Doctor missed idle shutdown or the bridge URL: $($stoppedDoctor.output)"
+    $env:CLAUDE_FACTORY_TEST_AGENT_STATUS = $null
+    $env:CLAUDE_FACTORY_TEST_LIVE_TERMINAL_ID = 'test1234'
+
     $started = Invoke-LifecycleCommand 'start'
     Assert-Lifecycle ($started.exitCode -eq 0) "Start failed: $($started.output)"
+    Assert-Lifecycle ($started.output -match 'Remote Control.*offline.*factory start' -and $started.output.Contains('Ctrl+T')) 'Start omitted the wake and pin instructions.'
     $argv = [IO.File]::ReadAllLines($argvPath)
     Assert-Lifecycle ($argv[0] -eq 'attach' -and $argv[1] -eq 'test1234') 'Start tried to resume a still-resident conversation instead of attaching it.'
     Assert-Lifecycle (-not [IO.File]::Exists($stopsPath)) 'Start stopped a resident session.'
@@ -157,6 +178,7 @@ try {
 
     $restarted = Invoke-LifecycleCommand 'restart'
     Assert-Lifecycle ($restarted.exitCode -eq 0) "Restart failed: $($restarted.output)"
+    Assert-Lifecycle ($restarted.output -match 'Remote Control.*offline.*factory start' -and $restarted.output.Contains('Ctrl+T')) 'Restart omitted the wake and pin instructions.'
     Assert-Lifecycle ($restarted.output -match 'Stopped:.*test1234') 'Restart omitted the resident done/idle session from the stopped list.'
     Assert-Lifecycle ([IO.File]::ReadAllText($respawnPath).Trim() -eq 'test1234') 'Restart did not respawn the existing background session.'
     Assert-Lifecycle (-not (Test-Path $backgroundArgvPath)) 'Restart used --bg --resume, which forks a registered conversation.'

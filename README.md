@@ -858,6 +858,12 @@ exact next command. Completed rows are collapsed by default. Use
 `/factory status done`, or `/factory status all` to filter the report. Status is
 read-only: it reports commands but never launches or changes a task by itself.
 
+`factory status --json` prints the same classification as one versioned JSON
+document for the current project; `factory status --json --all` covers every
+factory on this machine. It reconciles nothing, writes nothing and takes no
+lock, and it reports a broken project as an error entry. See
+[machine-readable status](docs/status-json.md) for schema version 1.
+
 The COMPLETED figure counts distinct task IDs across the summary archive and
 live completed tasks. Rejected outcomes are archived but excluded from that
 figure. History shows the newest 50 completion rows by default; use

@@ -165,7 +165,11 @@ try {
     Write-Host "Worktrees: $($context.worktreeRoot)" -ForegroundColor Cyan
     Write-Host "Orchestrator runtime: $selectedAgent" -ForegroundColor Cyan
     if ($selectedAgent -eq "claude") {
-        Write-Host "Session view: background orchestrator attached in this terminal; left arrow opens Agent View" -ForegroundColor Cyan
+        if (-not $Resume -and -not $Continue) {
+            Write-Host "Session view: background orchestrator attached in this terminal; left arrow opens Agent View" -ForegroundColor Cyan
+            Write-Host "Claude Remote Control goes offline when the idle background process stops. Run factory start locally to wake it." -ForegroundColor Cyan
+            Write-Host "Pin the session with Ctrl+T in Agent View to keep it running. Use factory status for its Remote Control URL." -ForegroundColor Cyan
+        }
     } elseif ($selectedAgent -eq "codex") {
         Write-Host "Session view: shared Codex app-server (terminal, agents dashboard, and Remote phone)" -ForegroundColor Cyan
         Write-Host "Codex CLI: $resolvedCodexCommand" -ForegroundColor Cyan

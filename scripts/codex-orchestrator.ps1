@@ -214,7 +214,11 @@ function Start-FactoryCodexAppServerClient {
     $startInfo.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
     $startInfo.StandardErrorEncoding = New-Object Text.UTF8Encoding($false)
     foreach ($entry in $Environment.GetEnumerator()) {
-        $startInfo.EnvironmentVariables[[string]$entry.Key] = [string]$entry.Value
+        if ($null -eq $entry.Value) {
+            $startInfo.EnvironmentVariables.Remove([string]$entry.Key)
+        } else {
+            $startInfo.EnvironmentVariables[[string]$entry.Key] = [string]$entry.Value
+        }
     }
     $process = New-Object Diagnostics.Process
     $process.StartInfo = $startInfo

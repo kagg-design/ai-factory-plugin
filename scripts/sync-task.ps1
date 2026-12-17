@@ -194,7 +194,6 @@ try {
     $initialAttempt = [int](Get-FactoryNestedValue -Target $task -Name "attempts" -Default 0)
     $workerVerification = $Action -eq "prepare" -and [string]$task.status -in @("starting", "planning", "running")
     $repositoryRoot = [IO.Path]::GetFullPath([string]$context.repositoryRoot)
-    $worktreeRoot = [IO.Path]::GetFullPath([string]$context.worktreeRoot)
     $worktree = if ([string]$task.worktree) {
         [IO.Path]::GetFullPath([string]$task.worktree)
     } else {
@@ -235,15 +234,7 @@ try {
         Start-Sleep -Milliseconds $testSyncDelay
     }
 
-    if (-not $worktree -or -not (Test-Path -LiteralPath $worktree)) {
-        throw "Task '$TaskId' has no usable worker worktree."
-    }
-    if (-not (Test-FactoryPathInsideRoot -Path $worktree -Root $worktreeRoot)) {
-        throw "Worker path '$worktree' is outside '$worktreeRoot'."
-    }
-    if (-not $branch -or $branch -notlike "factory-worker/*") {
-        throw "Task '$TaskId' uses unsafe branch '$branch'."
-    }
+    $null = Test-FactoryWorkerWorktree $context $TaskId $worktree $branch
     if (
         $null -ne $task.backgroundSession -and
         [string]$task.backgroundSession.state -eq "working" -and
@@ -253,11 +244,7 @@ try {
     }
 
     $head = (& git -C $worktree rev-parse HEAD 2>$null).Trim()
-    $currentBranch = (& git -C $worktree branch --show-current 2>$null).Trim()
     $dirty = @(& git -C $worktree status --porcelain 2>$null)
-    if ($currentBranch -ne $branch) {
-        throw "Worker worktree is on '$currentBranch', expected '$branch'."
-    }
     if ($dirty.Count -gt 0) {
         throw "Worker worktree has uncommitted changes. Sync requires a clean worktree."
     }

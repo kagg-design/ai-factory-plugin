@@ -16,6 +16,7 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 & (Join-Path $PSScriptRoot 'project-config.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'rework-coding-slots.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'scheduler-idle-race.tests.ps1') -PluginRoot $pluginRoot
+& (Join-Path $PSScriptRoot 'held-worker-launch.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'test-database-cleanup.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'phpstorm-worktree-project.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'project-context-output.tests.ps1') -PluginRoot $pluginRoot
@@ -49,6 +50,7 @@ if (-not $RuntimeOnly) {
     & (Join-Path $PSScriptRoot 'orchestrator-name.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'session-project-labels.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'factory-status.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'factory-status-json.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'claude-orchestrator-lifecycle.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'google-orchestrator.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'google-worker.tests.ps1') -PluginRoot $pluginRoot
@@ -65,6 +67,7 @@ if (-not $RuntimeOnly) {
     & (Join-Path $PSScriptRoot 'rock-coordinator-membership.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'rock-publication.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'factory-incidents.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'factory-incident-event-loop.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'incident-ignored-report-install.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'factory-incident-notification-ack.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'rock-migration.tests.ps1') -PluginRoot $pluginRoot
@@ -81,6 +84,8 @@ if (-not $RuntimeOnly) {
     & (Join-Path $PSScriptRoot 'project-profile.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'open-task-pr.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'reject-closed-pr.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'reject-legacy-worktree.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'retained-worker-worktree.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'remote-branch-cleanup.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'blocked-pr-promotion.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'source-attention.tests.ps1') -PluginRoot $pluginRoot

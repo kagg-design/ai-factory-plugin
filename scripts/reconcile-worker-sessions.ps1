@@ -4,7 +4,8 @@ param(
     [string]$ClaudeCommand = "",
     [string]$CodexCommand = "",
     [Parameter(DontShow = $true)][string]$WorkerStopTaskId = "",
-    [Parameter(DontShow = $true)]$ProjectContext = $null
+    [Parameter(DontShow = $true)]$ProjectContext = $null,
+    [Parameter(DontShow = $true)][ref]$ClaudeRowsOut
 )
 
 $ErrorActionPreference = "Stop"
@@ -192,8 +193,12 @@ try {
                     Set-FactoryProperty -Target $task -Name "status" -Value "failed"
                     Set-FactoryProperty -Target $task -Name "error" -Value $failure
                     Set-FactoryProperty -Target $task -Name "launchFailedAt" -Value $timestamp
-                    Set-FactoryProperty -Target $task -Name "launchProcessId" -Value $null
-                    Set-FactoryProperty -Target $task -Name "launchProcessStartTimeUtc" -Value $null
+                    # The deadline fails the launch, but does not stop a process
+                    # that may still be writing to the worktree during reject.
+                    if (-not (Test-FactoryTaskLauncherActive -Task $task)) {
+                        Set-FactoryProperty -Target $task -Name "launchProcessId" -Value $null
+                        Set-FactoryProperty -Target $task -Name "launchProcessStartTimeUtc" -Value $null
+                    }
                     Set-FactoryProperty -Target $task -Name "updatedAt" -Value $timestamp
                     $changes.Add([pscustomobject]@{
                         taskId = $taskId
@@ -952,6 +957,9 @@ try {
         Write-FactoryJsonAtomic -Path $context.statePath -Value $state
     }
 
+    # Share this request's Agent View snapshot with in-process status only.
+    # Never serialize unrelated sessions into reconciliation output.
+    if ($null -ne $ClaudeRowsOut -and $null -ne $claudeListing) { $ClaudeRowsOut.Value = $agentRows }
     [ordered]@{
         changed = $changes.Count
         metadataChanged = $metadataChanged

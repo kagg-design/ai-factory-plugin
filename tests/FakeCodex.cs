@@ -43,6 +43,13 @@ public static class FakeCodex
         }
         if (method == "initialize")
             write("{\"id\":" + requestId + ",\"result\":{\"serverInfo\":{\"name\":\"fake-codex\",\"version\":\"test\"}}}");
+        else if (method == "account/read")
+        {
+            var home = Environment.GetEnvironmentVariable("CODEX_HOME");
+            var plan = home == Environment.GetEnvironmentVariable("FACTORY_TEST_BUSINESS_HOME")
+                && Environment.GetEnvironmentVariable("CODEX_API_KEY") == null ? "self_serve_business_prolite" : "prolite";
+            write("{\"id\":" + requestId + ",\"result\":{\"account\":{\"type\":\"chatgpt\",\"planType\":\"" + plan + "\"}}}");
+        }
         else if (method == "remoteControl/enable")
             write("{\"id\":" + requestId + ",\"result\":{\"status\":\"connected\",\"serverName\":\"Fake Factory\",\"installationId\":\"fake-installation\",\"environmentId\":\"fake-environment\"}}");
         else if (method == "remoteControl/status/read")
@@ -235,6 +242,17 @@ public static class FakeCodex
             File.WriteAllText(resumeStateCapture, File.ReadAllText(resumeStatePath), new UTF8Encoding(false));
         if (args.Length == 0 || args[0] != "exec")
             return 0;
+        if (args.Any(arg => arg.EndsWith(".factory-incident-schema.json")))
+        {
+            var home = Environment.GetEnvironmentVariable("CODEX_HOME");
+            if (home != Environment.GetEnvironmentVariable("FACTORY_TEST_BUSINESS_HOME") ||
+                Environment.GetEnvironmentVariable("CODEX_API_KEY") != null ||
+                !Environment.GetEnvironmentVariable("CLAUDE_FACTORY_HOME").EndsWith(".factory-incident-private"))
+                return 3;
+            File.WriteAllText(args[Array.IndexOf(args, "--output-last-message") + 1],
+                "{\"version\":1,\"status\":\"needs-human\",\"summary\":\"Verified Business repair environment.\"}");
+            return 0;
+        }
 
         var prompt = Console.In.ReadToEnd();
         if (String.IsNullOrWhiteSpace(prompt) && args.Length > 1 && args[args.Length - 1] != "-")

@@ -13,6 +13,7 @@ $rowsPath = Join-Path $fixtureRoot 'claude-rows.json'
 $pwshPath = Get-FactoryPowerShellCommand
 $environment = @{
     CLAUDE_FACTORY_HOME = $runtime
+    CLAUDE_CONFIG_DIR = (Join-Path $fixtureRoot 'claude')
     FACTORY_STATUS_TEST_CALLS = $callsPath
     FACTORY_STATUS_TEST_ROWS = $rowsPath
 }
@@ -155,10 +156,16 @@ public static class StatusRuntime {
     $config = Read-FactoryJson -Path $context.configPath
     $config.codexCommand = 'codex'
     Write-FactoryJsonAtomic -Path $context.configPath -Value $config
+    $identity = [pscustomobject]@{
+        repositoryRoot = $repository; name = 'Factory Fixture'
+        sessionId = '12345678-2222-4333-8444-555555555555'; backgroundId = '12345678'
+    }
+    Write-FactoryJsonAtomic (Join-Path $context.projectData 'orchestrator-session.json') $identity
     [IO.File]::WriteAllText($callsPath, '')
     $withoutCodexProbe = (& (Join-Path $PluginRoot 'scripts\get-factory-status.ps1') -Repository $repository `
         -ClaudeCommand $fakeRuntime) | ConvertFrom-Json -DateKind String
     Assert-Status (-not $withoutCodexProbe.reconcileWarning) "Status without an explicit Codex path failed: $($withoutCodexProbe.reconcileWarning)"
+    Assert-Status ($null -eq $withoutCodexProbe.claudeRemoteControl) 'A previous Claude identity leaked into Codex status.'
     Assert-Status (@(Get-Content -LiteralPath $callsPath | Where-Object { $_ -eq '--version' }).Count -eq 0) 'Status probed a Codex executable during file-backed reconciliation.'
 
     # Mixed and legacy queues still need Claude, and a failed listing must not
@@ -168,12 +175,51 @@ public static class StatusRuntime {
     $claudeTask.backgroundSession = [pscustomobject]@{ id = 'claude-fixture'; sessionId = 'claude-thread'; name = 'claude-fixture'; state = 'working' }
     $state.tasks = @($state.tasks) + @($claudeTask)
     Write-StatusState -Value $state
-    [IO.File]::WriteAllText($rowsPath, '[{"id":"claude-fixture","sessionId":"claude-thread","name":"claude-fixture","state":"working"}]')
+    $mixedConfig = Read-FactoryJson $context.configPath
+    Set-FactoryProperty $mixedConfig 'activeRuntimes' ([pscustomobject]@{ orchestrator = 'claude'; worker = 'codex' })
+    Write-FactoryJsonAtomic $context.configPath $mixedConfig
+    $current = [pscustomobject]@{
+        id = $identity.backgroundId; sessionId = $identity.sessionId; cwd = $repository; name = $identity.name
+        kind = 'background'; state = 'done'; status = 'idle'; pid = $PID
+    }
+    $stale = [pscustomobject]@{
+        id = 'deadbeef'; sessionId = 'older'; cwd = $repository; name = $identity.name
+        kind = 'background'; state = 'stopped'; remoteControlUrl = 'https://claude.ai/code/session_Old'
+    }
+    $worker = [pscustomobject]@{ id = 'claude-fixture'; sessionId = 'claude-thread'; name = 'claude-fixture'; state = 'working' }
+    ConvertTo-Json @($worker, $stale, $current) | Set-Content -LiteralPath $rowsPath
     $mixed = Read-StatusFixture
     Assert-Status (-not $mixed.reconcileWarning) "Mixed reconciliation failed: $($mixed.reconcileWarning)"
+    $remote = $mixed.claudeRemoteControl
+    Assert-Status ($remote.processState -eq 'running' -and $remote.detail -match "PID $PID.*unverified" -and
+        -not $remote.url) 'Status used a stale bridge or mistook a resident done/idle turn for a stopped or connected session.'
     Assert-Status (@(Get-Content -LiteralPath $callsPath | Where-Object { $_ -like 'agents*' }).Count -eq 1) 'Mixed status did not query Claude exactly once.'
     [IO.File]::WriteAllText($rowsPath, 'invalid json')
     $unavailable = Read-StatusFixture
+    Assert-Status ($unavailable.claudeRemoteControl.processState -eq 'unknown' -and -not $unavailable.claudeRemoteControl.url) 'Bad Agent View data reported a definite state.'
+    Assert-Status (@(Get-Content -LiteralPath $callsPath | Where-Object { $_ -like 'agents*' }).Count -eq 2) 'Status repeated a failed Agent View query.'
+
+    $jobRoot = Join-Path $env:CLAUDE_CONFIG_DIR "jobs/$($current.id)"
+    New-Item -ItemType Directory -Path $jobRoot -Force | Out-Null
+    $jobPath = Join-Path $jobRoot 'state.json'
+    $job = [pscustomobject]@{ sessionId = $current.sessionId; cwd = $repository; bridgeSessionId = 'session_Current' }
+    $job | ConvertTo-Json | Set-Content -LiteralPath $jobPath
+    $current.pid = 0
+    Set-FactoryProperty $current 'remoteControlUrl' 'https://claude.ai/code/session_Old?redirect=foreign'
+    ConvertTo-Json @($stale, $current) | Set-Content -LiteralPath $rowsPath
+    $offline = (Read-StatusFixture -NoReconcile).claudeRemoteControl
+    Assert-Status ($offline.processState -eq 'stopped' -and $offline.detail -match 'offline' -and
+        $offline.url -ceq 'https://claude.ai/code/session_Current') 'Stopped status lost the current bridge or trusted an invalid URL.'
+    foreach ($invalid in @(
+        @{ sessionId = 'old'; cwd = $repository; bridgeSessionId = 'session_Old' },
+        @{ sessionId = $current.sessionId; cwd = "$repository-other"; bridgeSessionId = 'session_Foreign' },
+        @{ sessionId = $current.sessionId; cwd = $repository; bridgeSessionId = "cse_Bad`n" }
+    )) {
+        $invalid | ConvertTo-Json | Set-Content -LiteralPath $jobPath
+        $unverified = (Read-StatusFixture -NoReconcile).claudeRemoteControl
+        Assert-Status ($unverified.processState -eq 'stopped' -and -not $unverified.url) 'Unverified job metadata supplied a bridge or hid the stopped process.'
+    }
+    Write-FactoryJsonAtomic $context.configPath $config
     $retained = @($unavailable.state.tasks | Where-Object { $_.id -eq 'claude-fixture' })[0]
     Assert-Status ($retained.status -eq 'running' -and $retained.backgroundSession.state -eq 'working') 'Unavailable Claude listing stopped a worker.'
 

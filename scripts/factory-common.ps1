@@ -335,7 +335,15 @@ function Read-FactoryJson {
             return $value
         } catch {
             if ($attempt -ge $RetryCount) {
-                throw "Could not read valid JSON from '$fullPath' after $RetryCount attempt(s): $($_.Exception.Message)"
+                $message = "Could not read valid JSON from '$fullPath' after $RetryCount attempt(s): $($_.Exception.Message)"
+                $cause = $_.Exception.GetBaseException()
+                # Preserve Windows sharing and lock violations without relying on localized error text.
+                if ($cause -is [IO.IOException] -and $cause.HResult -in 0x80070020, 0x80070021) {
+                    $busy = [System.Management.Automation.RuntimeException]::new($message, $cause)
+                    $busy.Data['FactoryJsonBusyPath'] = $fullPath
+                    throw $busy
+                }
+                throw $message
             }
             Start-Sleep -Milliseconds $RetryDelayMilliseconds
         }
@@ -835,6 +843,15 @@ function Test-FactoryRecordedProcess {
     } catch {
         return $false
     }
+}
+
+function Test-FactoryTaskLauncherActive {
+    param([Parameter(Mandatory = $true)]$Task)
+
+    return Test-FactoryRecordedProcess -ProcessRecord ([pscustomobject]@{
+        pid = Get-FactoryNestedValue -Target $Task -Name 'launchProcessId' -Default 0
+        processStartTimeUtc = Get-FactoryNestedValue -Target $Task -Name 'launchProcessStartTimeUtc'
+    })
 }
 
 function Test-FactoryTaskMergeGatePending {
@@ -1507,6 +1524,23 @@ function Get-FactoryTask {
         throw "Expected exactly one factory task with ID '$TaskId'; found $($matches.Count)."
     }
     return $matches[0]
+}
+
+function Get-FactoryProjectKey {
+    param([Parameter(Mandatory = $true)][string]$RepositoryRoot)
+
+    # The runtime directory name of a canonical main-worktree path.
+    $normalized = $RepositoryRoot.TrimEnd([IO.Path]::DirectorySeparatorChar).ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($normalized)
+        $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant().Substring(0, 8)
+    } finally {
+        $sha.Dispose()
+    }
+    $safeRepoName = ((Split-Path $RepositoryRoot -Leaf) -replace '[^A-Za-z0-9._-]', '-').Trim('-')
+    if (-not $safeRepoName) { $safeRepoName = "repository" }
+    return "$safeRepoName-$hash"
 }
 
 function Get-FactoryUtcTimestamp {
@@ -3680,6 +3714,122 @@ function Test-FactoryPathInsideRoot {
         $fullRoot + [IO.Path]::DirectorySeparatorChar,
         [StringComparison]::OrdinalIgnoreCase
     )
+}
+
+function Assert-FactoryWorkerLocation {
+    param($Context, [string]$TaskId, [string]$Worktree, [string]$Branch)
+
+    if ($Branch -and $Branch -cnotlike 'factory-worker/?*') {
+        throw "Task '$TaskId' uses unsafe branch '$Branch'."
+    }
+    if ($Worktree -and -not (Test-FactoryPathInsideRoot $Worktree $Context.worktreeRoot)) {
+        throw "Worker path '$Worktree' is outside '$($Context.worktreeRoot)'. Run 'factory inspect $TaskId' and restore the worktree under the current project root before retrying."
+    }
+}
+
+function Test-FactoryRegisteredWorktree {
+    param([string]$RepositoryRoot, [string]$Worktree, [string]$Branch)
+
+    # NUL framing keeps quoted, non-ASCII and whitespace-containing paths literal.
+    $list = @(& git -C $RepositoryRoot worktree list --porcelain -z)
+    if ($LASTEXITCODE -ne 0 -or -not $list.Count -or -not $list[0].StartsWith('worktree ')) {
+        throw 'Cannot verify the Git worktree registry.'
+    }
+    foreach ($record in (($list -join "`n") -split "`0`0")) {
+        if (-not $record) { continue }
+        $fields = $record.Split("`0")
+        if (-not $fields[0].StartsWith('worktree ')) { throw 'Cannot parse the Git worktree registry.' }
+        if (-not (Test-FactorySamePath $fields[0].Substring(9) $Worktree)) { continue }
+        if ($Branch -and $fields -cnotcontains "branch refs/heads/$Branch") {
+            throw "Worker path '$Worktree' is not registered on recorded branch '$Branch'."
+        }
+        return $true
+    }
+    return $false
+}
+
+function Test-FactoryWorkerDirectory {
+    param($Context, [string]$Worktree)
+
+    # Inspect path components from the container down. A junction must not
+    # turn an in-root residue check or a new checkout into access elsewhere.
+    $path = [string]$Context.worktreeContainer
+    if (-not (Test-FactoryPathInsideRoot $Worktree $path)) { throw "Worker path '$Worktree' is outside '$path'." }
+    $relative = [IO.Path]::GetRelativePath($path, $Worktree)
+    foreach ($part in @('') + $relative.Split([IO.Path]::DirectorySeparatorChar)) {
+        if ($part) { $path = [IO.Path]::Combine($path, $part) }
+        try { $attributes = [IO.File]::GetAttributes($path) }
+        catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $false }
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or -not ($attributes -band [IO.FileAttributes]::Directory)) {
+            throw "Worker path '$path' is a reparse point or not a directory."
+        }
+    }
+    return $true
+}
+
+function Test-FactoryWorkerWorktree {
+    param($Context, [string]$TaskId, [string]$Worktree, [string]$Branch,
+        [switch]$AllowCreation, [switch]$ForRemoval, [switch]$AllowResidue)
+
+    Assert-FactoryWorkerLocation $Context $TaskId $Worktree $Branch
+    if (-not $Worktree) {
+        if ($AllowCreation -or $ForRemoval) { return $false }
+        throw "Task '$TaskId' has no usable retained worktree."
+    }
+    $registered = Test-FactoryRegisteredWorktree $Context.repositoryRoot $Worktree $Branch
+    if (-not (Test-FactoryWorkerDirectory $Context $Worktree)) {
+        if ($ForRemoval -or ($AllowCreation -and -not $registered)) { return $registered }
+        throw "Task '$TaskId' has no usable retained worktree at '$Worktree'."
+    }
+    if (-not $registered) {
+        # Only an interrupted cleanup or a final discard can remove a leftover
+        # directory. Never treat another Git checkout as residue.
+        if ($ForRemoval -and $AllowResidue -and -not (Test-Path -LiteralPath (Join-Path $Worktree '.git'))) {
+            return $false
+        }
+        throw "Worker path '$Worktree' is not a registered Git worktree. Run 'factory inspect $TaskId'."
+    }
+
+    # The registered directory could have been replaced since Git recorded it.
+    $common = & git -C $Context.repositoryRoot rev-parse --path-format=absolute --git-common-dir
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot verify repository ownership.' }
+    $checkout = @(& git -C $Worktree rev-parse --path-format=absolute --show-toplevel --git-common-dir --symbolic-full-name HEAD)
+    if ($LASTEXITCODE -ne 0 -or $checkout.Count -ne 3 -or
+        -not (Test-FactorySamePath $checkout[0] $Worktree) -or -not (Test-FactorySamePath $checkout[1] $common) -or
+        $checkout[2] -cne "refs/heads/$Branch") {
+        throw "Cannot verify worker worktree '$Worktree' on recorded branch '$Branch'. Run 'factory inspect $TaskId'."
+    }
+    return $true
+}
+
+function Test-FactoryWorkerBranchExists {
+    param([string]$RepositoryRoot, [string]$Branch)
+
+    if (-not $Branch) { return $false }
+    & git -C $RepositoryRoot show-ref --verify --quiet "refs/heads/$Branch"
+    if ($LASTEXITCODE -notin @(0, 1)) { throw "Cannot verify worker branch '$Branch'." }
+    return $LASTEXITCODE -eq 0
+}
+
+function Get-FactoryWorkerHistoryBlock {
+    param($Context, $Config, [string]$TaskId, [string]$Branch, [switch]$AllowLocalBase)
+
+    $remote = if ($Config.remote) { $Config.remote } else { 'origin' }
+    $development = if ($Config.developmentBranch) { $Config.developmentBranch } else { 'develop' }
+    $base = "refs/remotes/$remote/$development"
+    if ($AllowLocalBase) {
+        # Retry is local. Launch repeats the check against the freshly fetched ref.
+        & git -C $Context.repositoryRoot show-ref --verify --quiet $base
+        if ($LASTEXITCODE -eq 1) { $base = "refs/heads/$development" }
+        elseif ($LASTEXITCODE -ne 0) { throw "Cannot verify development ref '$base'." }
+    }
+    $mergeBase = Invoke-FactoryNativeProcess git @('-C', $Context.repositoryRoot, 'merge-base', "refs/heads/$Branch", $base) -TimeoutSeconds 10
+    if ($mergeBase.exitCode -eq 1 -and -not $mergeBase.stdout) {
+        return "Worker branch '$Branch' has no common ancestor with development branch '$base'. Inspect the history break before discarding with 'factory reject $TaskId --yes'."
+    }
+    if ($mergeBase.exitCode -ne 0 -or -not $mergeBase.stdout) {
+        throw "Cannot verify shared history between '$Branch' and '$base'. Run 'factory inspect $TaskId'."
+    }
 }
 
 function Resolve-FactorySyncGit {

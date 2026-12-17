@@ -6,7 +6,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-. (Join-Path $PSScriptRoot "factory-common.ps1")
+. (Join-Path $PSScriptRoot "orchestrator-session.ps1")
 . (Join-Path $PSScriptRoot "worker-launch.ps1")
 . (Join-Path $PSScriptRoot "codex-runtime.ps1")
 $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "project-context.ps1") -Repository $Repository -Initialize) |
@@ -390,24 +390,24 @@ try {
 Add-DoctorCheck -Name "factorySessionLock" -Passed $true -Severity "info" -Detail $(if ($factorySessionActive) { "active" } else { "not active" })
 
 $agentViewOk = $workerRuntime -ne "claude"
+$agentRows = $null
 $agentViewDetail = if ($workerRuntime -ne "claude") { "not used by the $workerRuntime runtime" } else { "unavailable" }
 if ($workerRuntime -eq "claude") {
+    $agentRows = @()
     try {
-        $agentRowsResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @("agents", "--json", "--all")
-        $agentRowsText = ([string]$agentRowsResult.output).Trim()
-        $agentViewOk = [int]$agentRowsResult.exitCode -eq 0
-        if ($agentViewOk) {
-            $parsedAgentRows = if ($agentRowsText) { $agentRowsText | ConvertFrom-Json -DateKind String } else { @() }
-            $agentRows = @($parsedAgentRows | ForEach-Object { $_ })
-            $agentViewDetail = "$($agentRows.Count) known background session(s)"
-        } else {
-            $agentViewDetail = $agentRowsText
-        }
+        $agentRows = @(Get-FactoryClaudeAgentRows -ClaudeCommand $ClaudeCommand)
+        $agentViewOk = $true
+        $agentViewDetail = "$($agentRows.Count) known background session(s)"
     } catch {
         $agentViewDetail = $_.Exception.Message
     }
 }
 Add-DoctorCheck -Name "agentView" -Passed $agentViewOk -Severity $(if ($workerRuntime -ne "claude") { "info" } else { "required" }) -Detail $agentViewDetail
+$claudeRemote = Get-FactoryClaudeRemoteControlStatus -Context $context -Config $config -ClaudeCommand $ClaudeCommand -AgentRows $agentRows
+if ($null -ne $claudeRemote) {
+    Add-DoctorCheck -Name 'claudeRemoteControl' -Severity 'warning' -Passed ($claudeRemote.processState -eq 'running' -and $claudeRemote.url) `
+        -Detail ((Format-FactoryClaudeRemoteControl $claudeRemote) -join ' ')
+}
 
 $connectorCommand = if ($workerRuntime -eq "codex") { $CodexCommand } else { $ClaudeCommand }
 $mcpText = if ($workerRuntime -eq 'google') { '' } else {

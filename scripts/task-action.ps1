@@ -24,6 +24,28 @@ $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScript
 $config = Read-FactoryJson -Path $context.configPath
 $CodexCommand = Resolve-FactoryCodexCommand -Config $config -ExplicitCommand $CodexCommand
 
+function Assert-RetryWorktree {
+    param([switch]$AllowCreation)
+
+    $branch = [string](Get-FactoryNestedValue $task 'branch')
+    $worktree = [string](Get-FactoryNestedValue $task 'worktree')
+    $registered = Test-FactoryWorkerWorktree $context $TaskId $worktree $branch -AllowCreation:$AllowCreation
+    if ($registered -or (Test-FactoryWorkerBranchExists $context.repositoryRoot $branch)) {
+        $reason = Get-FactoryWorkerHistoryBlock $context $config $TaskId $branch -AllowLocalBase
+        if ($reason) {
+            # Keep the stopped session, result and pending delivery intact. Fail
+            # the command after saving the reason so the CLI won't resume work.
+            Set-FactoryProperty $task 'status' 'blocked'
+            Set-FactoryProperty $task 'error' $reason
+            if ($task.holdReason -eq $machineHoldReason) { Set-FactoryProperty $task 'holdReason' $null }
+            Set-FactoryProperty $task 'updatedAt' $now
+            Set-FactoryProperty $state 'updatedAt' $now
+            Write-FactoryJsonAtomic $context.statePath $state
+            throw $reason
+        }
+    }
+}
+
 $mutex = $null
 try {
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
@@ -246,18 +268,11 @@ try {
                 if (Test-FactoryRecordedProcess -ProcessRecord $launchProcess) {
                     throw "Task '$TaskId' still has an active failed-rework launcher process."
                 }
-                $retainedWorktree = [string](Get-FactoryNestedValue -Target $task -Name "worktree" -Default "")
-                $retainedBranch = [string](Get-FactoryNestedValue -Target $task -Name "branch" -Default "")
-                if (-not $retainedWorktree -or -not (Test-Path -LiteralPath $retainedWorktree -PathType Container)) {
-                    throw "Failed rework task '$TaskId' has no usable retained worktree."
-                }
-                if (-not $retainedBranch -or $retainedBranch -notlike "factory-worker/*") {
-                    throw "Failed rework task '$TaskId' has unsafe retained branch '$retainedBranch'."
-                }
+                Assert-RetryWorktree
+                $retainedWorktree = [string]$task.worktree
                 $retainedHead = (& git -C $retainedWorktree rev-parse HEAD 2>$null).Trim()
-                $retainedCurrentBranch = (& git -C $retainedWorktree branch --show-current 2>$null).Trim()
                 $retainedDirty = @(& git -C $retainedWorktree status --porcelain 2>$null)
-                if ($retainedHead -ne [string]$task.commit -or $retainedCurrentBranch -ne $retainedBranch -or $retainedDirty.Count -gt 0) {
+                if ($LASTEXITCODE -ne 0 -or $retainedHead -ne [string]$task.commit -or $retainedDirty.Count -gt 0) {
                     throw "Failed rework task '$TaskId' no longer has its exact clean retained commit and branch."
                 }
 
@@ -284,38 +299,30 @@ try {
             if (-not $retryable) { throw "Task '$TaskId' is not in a retryable machine state." }
             # A failed Vertex attempt can have a terminal marker without a
             # deliverable. Only a manual retry may reuse its clean base branch.
-            if (-not $AutomaticPermissionRecovery -and -not $GoogleSnapshot -and
+            $googleRetry = -not $AutomaticPermissionRecovery -and -not $GoogleSnapshot -and
                 $task.status -eq 'failed' -and -not $task.commit -and -not $task.approval -and -not $task.review -and
                 (Get-FactoryNestedValue $task.backgroundSession 'runtime') -eq 'google' -and
                 (Get-FactoryNestedValue $task.workerResult 'status') -eq 'failed' -and
                 -not (Get-FactoryNestedValue $task.workerResult 'commit') -and
                 $task.backgroundSession.state -in @('done','failed','stopped') -and
-                (Get-FactoryRuntimeSelection $config).worker -eq 'google') {
-                . (Join-Path $PSScriptRoot 'google-worker.ps1')
-                if (-not (Test-FactoryPathInsideRoot $task.worktree $context.worktreeRoot) -or
-                    $task.branch -notlike 'factory-worker/*' -or
-                    (Invoke-GoogleWorkerGit $task.worktree @('branch','--show-current')) -cne $task.branch -or
-                    (Invoke-GoogleWorkerGit $task.worktree @('status','--porcelain')) -or
-                    (Invoke-GoogleWorkerGit $task.worktree @('rev-parse','HEAD')) -cne
-                    (Invoke-GoogleWorkerGit $task.worktree @('rev-parse',"$($config.remote)/$($config.developmentBranch)"))) {
-                    throw 'Google retry requires the original clean worktree on the current development base.'
-                }
-                Set-FactoryProperty $task 'workerResult' $null
-            }
-            if ([string]$task.commit -or $null -ne $task.workerResult) {
+                (Get-FactoryRuntimeSelection $config).worker -eq 'google'
+            if (-not $googleRetry -and ([string]$task.commit -or $null -ne $task.workerResult)) {
                 throw "Task '$TaskId' has a validated result or commit and cannot be retried."
-            }
-            if (
-                -not $missingSessionLaunch -and
-                -not $recordedLaunchFailure -and
-                (-not [string]$task.worktree -or -not (Test-Path -LiteralPath ([string]$task.worktree)))
-            ) {
-                throw "Task '$TaskId' has no usable retained worktree."
             }
             $oldBackgroundId = if ($null -ne $task.backgroundSession) { [string]$task.backgroundSession.id } else { "" }
             $oldBackgroundState = if ($null -ne $task.backgroundSession) { [string]$task.backgroundSession.state } else { "" }
             if ($oldBackgroundState -eq "working") {
                 throw "Task '$TaskId' still has a working background session."
+            }
+            Assert-RetryWorktree -AllowCreation:(($missingSessionLaunch -or $recordedLaunchFailure) -and -not $googleRetry)
+            if ($googleRetry) {
+                . (Join-Path $PSScriptRoot 'google-worker.ps1')
+                if ((Invoke-GoogleWorkerGit $task.worktree @('status','--porcelain')) -or
+                    (Invoke-GoogleWorkerGit $task.worktree @('rev-parse','HEAD')) -cne
+                    (Invoke-GoogleWorkerGit $task.worktree @('rev-parse',"$($config.remote)/$($config.developmentBranch)"))) {
+                    throw 'Google retry requires the original clean worktree on the current development base.'
+                }
+                Set-FactoryProperty $task 'workerResult' $null
             }
             if ($oldBackgroundId -and $oldBackgroundState -notin @("stopped", "done", "failed")) {
                 $sessionCleanup = Close-FactoryTaskWorkerSessions -Config $config `

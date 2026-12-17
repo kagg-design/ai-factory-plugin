@@ -65,9 +65,11 @@ Normal Claude startup creates a fresh orchestrator with `claude --bg`, or
 restarts a registered stopped orchestrator with `claude respawn`. It verifies
 the native background row and conversation UUID, then runs `claude attach` in
 the same terminal. An existing live background orchestrator is attached directly.
-The initial bootstrap only opens the interface and waits
-for the operator; it does not replay the previous command. Plugin loading,
-Remote Control, permission mode, optional model, and rotation handoff are kept.
+The initial bootstrap opens the interface and waits for the operator without
+replaying the previous command. Factory loads the plugin, applies the permission
+mode, optional model and rotation handoff, and requests Remote Control with
+`--remote-control`. Check the [current bridge](#reach-a-claude-orchestrator-from-your-phone)
+after starting or restarting Claude.
 
 The last verified conversation identity is not replaced if Claude unexpectedly
 forks or reports an invalid row. An uncertain launch leaves a private
@@ -192,6 +194,32 @@ background-first interface described here.
 Use `factory start -New` only to deliberately replace the stored
 conversation. The launcher still refuses to create a new one while a matching
 interactive or background orchestrator is live.
+
+### Reach a Claude orchestrator from your phone
+
+Run `factory status` or `factory doctor` in the project. Open the **Remote
+Control URL** shown for the saved background session. After a rotation, older
+entries on claude.ai may still have the same `Factory <alias>` name. Factory
+leaves those remote entries alone. It checks the repository and conversation
+UUID before using the background job's bridge ID for the link.
+
+- **Process running** means the local process exists, even after a completed
+  turn. Check the [Remote Control panel](https://code.claude.com/docs/en/remote-control#check-connection-status)
+  with `/remote-control` in that session to verify the connection or get its
+  URL and QR code if Claude has yet to expose the bridge ID.
+- **Offline** means the local process stopped. Run `factory start` locally
+  from the project to wake it, then check the URL again. A saved link can
+  outlive the connection.
+- **Unknown** means Factory could not verify the process. Inspect
+  `claude agents` locally. If a launch is pending, run `factory start` to
+  resolve it before choosing a remote session.
+
+To keep remote access available while idle, leave the session attached or
+select it in Agent View and press **Ctrl+T** to pin it. Claude's
+[supervisor](https://code.claude.com/docs/en/agent-view#the-supervisor-process)
+can stop an unpinned, unattached process after about an hour of inactivity.
+Remote Control [needs the local process](https://code.claude.com/docs/en/remote-control#limitations)
+even when the conversation is saved.
 
 ### Restart the orchestrator process without losing its conversation
 

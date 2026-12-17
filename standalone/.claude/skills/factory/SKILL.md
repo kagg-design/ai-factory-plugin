@@ -59,7 +59,8 @@ When `factory incident status` reports an enabled operator-configured repair
 policy for this Factory source repository, use `factory incident report --file
 EVIDENCE` to hand the defect to Codex under that standing authorization. The
 status `policyPath` must be in the intended shared runtime home; an explicit
-`CLAUDE_FACTORY_HOME` selects a different, isolated queue. After reporting,
+`CLAUDE_FACTORY_HOME` selects an isolated queue unless the operator linked
+that runtime with `sharedRuntimeHome`. After reporting,
 verify `accepted: true` and the returned incident ID/status with `factory
 incident status ID`. A `docs/tasks` report alone is never a queued repair.
 If the report is not accepted, retain the file and state that handoff failed.
@@ -581,7 +582,9 @@ Default `status` rules:
 4. Start with `╭─ Factory · PROJECT`. Render groups as root children and tasks
    as group children. A non-final task uses `├─`; the final task in a group
    uses `└─`. Every task detail is a nested child, so its connector lines stay
-   attached to that task.
+   attached to that task. When native status includes Claude Remote Control,
+   keep its process state, exact bridge URL if available and wake instructions
+   under the header. A running process alone cannot confirm phone access.
 5. Include for each task:
    - full task ID and untruncated title on the task node; never replace either
      with a session name, slug, status label, or summary;
@@ -716,7 +719,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File "${CLAUDE_SKILL_DIR}/../../../../s
 Report Claude and PowerShell versions, required cmdlet availability, the parsed
 worker-agent definition, active agent-resolution path, plugin manifest,
 repository and remote branches, private runtime JSON, factory session lock,
-worktree registry, Agent View, scheduler, configured test-database isolation
+worktree registry, Agent View, Claude Remote Control status and bridge URL when
+available, scheduler, configured test-database isolation
 and its PostgreSQL prerequisites, and Asana connector warning. An
 `inline-fallback` resolution is an active compatibility workaround, not a
 default-template worker. The launcher supplies both the public skill and its

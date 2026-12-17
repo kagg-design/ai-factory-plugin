@@ -40,12 +40,44 @@ function Get-FactoryRegisteredWorktreePaths {
     param([Parameter(Mandatory = $true)][string]$RepositoryRoot)
 
     $paths = @()
-    foreach ($line in @(& git -C $RepositoryRoot worktree list --porcelain)) {
+    $lines = @(& git -C $RepositoryRoot worktree list --porcelain)
+    if ($LASTEXITCODE -ne 0) { throw "Cannot verify registered worktrees in '$RepositoryRoot'." }
+    foreach ($line in $lines) {
         if ($line -like "worktree *") {
             $paths += [IO.Path]::GetFullPath($line.Substring(9))
         }
     }
+    if (-not $paths.Count) { throw "Git returned no worktrees for '$RepositoryRoot'." }
     return @($paths)
+}
+
+function Assert-FactoryMissingLegacyWorktree {
+    param($Context, [string]$Worktree, [string]$Branch)
+
+    $outside = "Worker path '$Worktree' is outside '$($Context.worktreeRoot)'."
+    $guidance = "Inspect the path and branch '$Branch' manually and back up any work before retrying, or use -Keep to retain the task."
+    # A renamed project leaves a sibling project key in the same container.
+    $candidate = $Worktree.TrimEnd('\', '/')
+    $legacyRoot = [IO.Path]::GetDirectoryName($candidate)
+    $container = [IO.Path]::GetDirectoryName($legacyRoot)
+    if (-not $container -or -not (Test-FactorySamePath $container $Context.worktreeContainer) -or -not $Branch) {
+        throw "$outside $guidance"
+    }
+    try {
+        $null = [IO.File]::GetAttributes($candidate)
+        throw "$outside The path still exists. $guidance"
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        # Access errors and other ambiguous failures must not count as absence.
+    }
+    foreach ($path in @(Get-FactoryRegisteredWorktreePaths $Context.repositoryRoot)) {
+        if (Test-FactorySamePath $path $candidate) { throw "$outside Git still lists this worktree. $guidance" }
+    }
+    & git -C $Context.repositoryRoot check-ref-format "refs/heads/$Branch"
+    if ($LASTEXITCODE -ne 0) { throw "$outside Invalid branch name. $guidance" }
+    & git -C $Context.repositoryRoot show-ref --exists "refs/heads/$Branch" 2>$null
+    # --exists distinguishes a missing ref (2) from a lookup failure (1).
+    if ($LASTEXITCODE -eq 0) { throw "$outside The local branch still exists. $guidance" }
+    if ($LASTEXITCODE -ne 2) { throw "$outside Could not verify the local branch. $guidance" }
 }
 
 function Remove-FactoryReparsePointsInTree {
@@ -161,13 +193,16 @@ try {
     if ([string]$task.status -eq "done") {
         throw "Completed task '$TaskId' is history. It cannot be rejected."
     }
-    $retainPublishedBranch = $null -ne (Get-FactoryNestedValue $task 'pr')
-    if ($retainPublishedBranch) {
-        Assert-FactoryClosedPrForReject -Task $task -RepositoryRoot ([string]$context.repositoryRoot) -TaskId $TaskId
+    if (Test-FactoryTaskLauncherActive -Task $task) {
+        throw "Task '$TaskId' still has an active launcher preparing its worktree. Wait for it to exit before rejecting the task."
     }
 
     $now = Get-FactoryUtcTimestamp
     if ($Keep) {
+        $retainPublishedBranch = $null -ne (Get-FactoryNestedValue $task 'pr')
+        if ($retainPublishedBranch) {
+            Assert-FactoryClosedPrForReject -Task $task -RepositoryRoot ([string]$context.repositoryRoot) -TaskId $TaskId
+        }
         Set-FactoryProperty -Target $task -Name "approval" -Value $null
         Set-FactoryProperty -Target $task -Name "status" -Value "rejected"
         Set-FactoryProperty -Target $task -Name "rejectionReason" -Value $Reason
@@ -187,6 +222,11 @@ try {
         exit 0
     }
 
+    $retainPublishedBranch = $null -ne (Get-FactoryNestedValue $task 'pr')
+    if ($retainPublishedBranch) {
+        Assert-FactoryClosedPrForReject -Task $task -RepositoryRoot ([string]$context.repositoryRoot) -TaskId $TaskId
+    }
+
     $safeTaskId = ConvertTo-FactoryTaskArtifactName -TaskId $TaskId
 
     $repositoryRoot = [IO.Path]::GetFullPath([string]$context.repositoryRoot)
@@ -200,9 +240,15 @@ try {
     if ($branch -and $branch -notlike "factory-worker/*") {
         throw "Task '$TaskId' uses unsafe branch '$branch'."
     }
+    $legacyWorktree = $null
     if ($worktree -and -not (Test-FactoryPathInsideRoot -Path $worktree -Root $worktreeRoot)) {
-        throw "Worker path '$worktree' is outside '$worktreeRoot'."
+        Assert-FactoryMissingLegacyWorktree -Context $context -Worktree $worktree -Branch $branch
+        # Keep the old path for display only, even if it reappears during discard.
+        $legacyWorktree = $worktree
+        $worktree = $null
+        $branch = $null
     }
+    $isRegistered = Test-FactoryWorkerWorktree $context $TaskId $worktree $branch -ForRemoval -AllowResidue
 
     $sessionFiles = @(
         Get-ChildItem -LiteralPath ([string]$context.sessionsPath) -File -Force -ErrorAction SilentlyContinue |
@@ -233,12 +279,9 @@ try {
     $testDatabaseName = if ($null -ne $task.PSObject.Properties["testDatabase"]) {
         [string]$task.testDatabase
     } else { "" }
-    $branchExists = $false
-    if ($branch) {
-        & git -C $repositoryRoot show-ref --verify --quiet "refs/heads/$branch"
-        $branchExists = $LASTEXITCODE -eq 0
-    }
-    $hasArtifacts = [bool](
+    $branchExists = Test-FactoryWorkerBranchExists $repositoryRoot $branch
+    $confirmationRequired = [bool](
+        $legacyWorktree -or
         ($worktree -and (Test-Path -LiteralPath $worktree)) -or
         $branchExists -or
         $sessionId -or
@@ -254,7 +297,7 @@ try {
         title = [string]$task.title
         status = [string]$task.status
         reason = $Reason
-        confirmationRequired = $hasArtifacts
+        confirmationRequired = $confirmationRequired
         willStopSession = [bool]($sessionId -and $sessionState -notin @("stopped", "done", "failed"))
         sessionId = if ($sessionId) { $sessionId } else { $null }
         worktree = $worktree
@@ -265,13 +308,16 @@ try {
         metadataFiles = @($sessionFiles | ForEach-Object { $_.FullName })
         metadataDirectories = @($sessionDirectories | ForEach-Object { $_.FullName })
         eventDirectory = if (Test-Path -LiteralPath $eventDirectory) { $eventDirectory } else { $null }
-        result = if ($retainPublishedBranch) {
+        result = if ($legacyWorktree) {
+            "Legacy worktree '$legacyWorktree' is missing. No worktree or branch will be removed. Discarding the task from factory state cannot be undone."
+        } elseif ($retainPublishedBranch) {
             "Task will be removed from active factory state. Its local published worker branch will be retained. Remote branch cleanup will check closed PRs and exact branch tips. This cannot be undone by the factory."
         } else {
             "Task will be removed from active factory state. This cannot be undone by the factory."
         }
     }
-    if ($hasArtifacts -and -not $Yes) {
+    if ($legacyWorktree) { $preview.legacyWorktree = $legacyWorktree }
+    if ($confirmationRequired -and -not $Yes) {
         $preview | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10
         exit 0
     }
@@ -309,25 +355,14 @@ try {
         -DatabaseName $testDatabaseName
 
     $removedReparsePoints = @()
-    $registeredPaths = @(Get-FactoryRegisteredWorktreePaths -RepositoryRoot $repositoryRoot)
-    $isRegistered = $false
-    if ($worktree) {
-        $isRegistered = @(
-            $registeredPaths | Where-Object {
-                $_.Equals($worktree, [StringComparison]::OrdinalIgnoreCase)
-            }
-        ).Count -gt 0
-    }
     $removedWorktree = $false
-    if ($worktree -and (Test-Path -LiteralPath $worktree)) {
+    if ($worktree -and (Test-FactoryWorkerDirectory $context $worktree)) {
         $removedReparsePoints = @(Remove-FactoryReparsePointsInTree -Path $worktree)
         if ($isRegistered) {
             & git -c core.longpaths=true -C $repositoryRoot worktree remove --force $worktree
-            $stillRegistered = @(
-                Get-FactoryRegisteredWorktreePaths -RepositoryRoot $repositoryRoot |
-                    Where-Object { $_.Equals($worktree, [StringComparison]::OrdinalIgnoreCase) }
-            ).Count -gt 0
-            if ($LASTEXITCODE -ne 0 -and $stillRegistered) {
+            $removeExitCode = $LASTEXITCODE
+            $stillRegistered = Test-FactoryRegisteredWorktree $repositoryRoot $worktree
+            if ($removeExitCode -ne 0 -and $stillRegistered) {
                 throw "Git failed to unregister worker worktree '$worktree'."
             }
         }
@@ -351,11 +386,14 @@ try {
         }
         $deletedBranch = $true
     }
-    & git -C $repositoryRoot worktree prune
-    if ($LASTEXITCODE -ne 0) { throw "Failed to prune worktree metadata." }
-    $remote = if ([string]$config.remote) { [string]$config.remote } else { 'origin' }
-    $remoteBranches = @(Invoke-FactoryRemoteBranchCleanup -RepositoryRoot $repositoryRoot `
-        -Remote $remote -Task $task -Outcome rejected)
+    $remoteBranches = @()
+    if (-not $legacyWorktree) {
+        & git -C $repositoryRoot worktree prune
+        if ($LASTEXITCODE -ne 0) { throw "Failed to prune worktree metadata." }
+        $remote = if ([string]$config.remote) { [string]$config.remote } else { 'origin' }
+        $remoteBranches = @(Invoke-FactoryRemoteBranchCleanup -RepositoryRoot $repositoryRoot `
+            -Remote $remote -Task $task -Outcome rejected)
+    }
 
     foreach ($sessionFile in $sessionFiles) {
         Remove-Item -LiteralPath $sessionFile.FullName -Force

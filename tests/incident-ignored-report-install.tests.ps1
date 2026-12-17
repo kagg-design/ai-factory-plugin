@@ -17,12 +17,29 @@ try{
     & git -C $source config user.name HumanFixture
     & git -C $source config user.email human@example.invalid
     & git -C $source config commit.gpgsign false
-    New-Item -ItemType Directory -Path (Join-Path $source 'scripts'),(Join-Path $source 'tests'),(Join-Path $source 'docs/tasks') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $source 'scripts'),(Join-Path $source 'tests'),(Join-Path $source 'docs/tasks'),(Join-Path $source 'maintenance') -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $source '.gitignore'),"/docs/tasks/TASK-*.md`n/scripts/ignored.ps1`n")
     [IO.File]::WriteAllText((Join-Path $source 'MANIFEST.json'),'{"name":"ai-factory-plugin"}')
     [IO.File]::WriteAllText((Join-Path $source 'factory.ps1'),'# Fixture')
     [IO.File]::WriteAllText((Join-Path $source 'scripts/value.ps1'),"function Get-FixtureValue { 'broken' }")
     [IO.File]::WriteAllText((Join-Path $source 'tests/value.tests.ps1'),"param([string]`$PluginRoot)`n. (Join-Path `$PluginRoot 'scripts/value.ps1')`nif((Get-FixtureValue) -cne 'fixed'){throw 'Regression failed.'}")
+    [IO.File]::WriteAllText((Join-Path $source 'maintenance/public-files.txt'),".gitignore`nMANIFEST.json`nfactory.ps1`nscripts/value.ps1`nscripts/other.ps1`nscripts/manual.ps1`ntests/value.tests.ps1`n")
+    [IO.File]::WriteAllText((Join-Path $source 'maintenance/public_snapshot.py'),@'
+from pathlib import Path
+import subprocess
+import sys
+
+if sys.argv[1:] != ["--ref", "HEAD"]:
+    sys.exit("Snapshot must check the installation commit at HEAD.")
+root = Path(__file__).resolve().parents[1]
+allowed = set((root / "maintenance/public-files.txt").read_text().splitlines())
+tracked = subprocess.check_output(
+    ["git", "ls-tree", "-r", "--name-only", "HEAD"], cwd=root, text=True
+).splitlines()
+unknown = [path for path in tracked if not path.startswith(("maintenance/", "docs/tasks/")) and path not in allowed]
+if unknown:
+    sys.exit(f"Public file list needs review ({len(unknown)} unclassified).")
+'@)
     & git -C $source add .
     & git -C $source commit --quiet -m fixture
     Assert-ReportInstall ($LASTEXITCODE -eq 0) 'Could not initialize source fixture.'
@@ -99,6 +116,24 @@ try{
     $blocked=@(Get-FactoryIncidents $context.runtimeHome|Where-Object id -eq $third.id)[0]
     Assert-ReportInstall ($blocked.status -eq 'needs-human' -and $blocked.error.Contains('gitignored path: scripts/ignored.ps1')) 'The installation guard did not name the ignored candidate path.'
 
+    $existingReport=$report.existingReport
+    $report.existingReport=''
+    $report.errorCode='public-snapshot-unclassified'
+    $mirror=Add-FactoryIncident $context $report
+    $mirrorRepair=Invoke-FactoryIncidentRepair $context.runtimeHome $mirror.id -RepairInvoker {
+        param($request)
+        [IO.File]::WriteAllText((Join-Path $request.worktree 'scripts/unlisted.ps1'),'# Not reviewed for the public mirror')
+        Write-FactoryJsonAtomic $request.resultFile @{version=1;status='candidate';summary='Snapshot fixture candidate.'}
+    }
+    Assert-ReportInstall ($mirrorRepair.status -eq 'ready-for-review') "Mirror candidate failed: $($mirrorRepair.error)"
+    $mirrorRecord=@(Get-FactoryIncidents $context.runtimeHome|Where-Object id -eq $mirror.id)[0]
+    Write-FactoryJsonAtomic $receipt @{version=1;attemptId=$mirrorRecord.attemptId;patchHash=$mirrorRecord.result.patchHash;verdict='approved';summary='Mirror fixture candidate approved.';restartScope='none';restartReason=''}
+    $null=Submit-FactoryIncidentReview $context $mirror.id $receipt
+    $blockedMirror=@(Get-FactoryIncidents $context.runtimeHome|Where-Object id -eq $mirror.id)[0]
+    Assert-ReportInstall ($blockedMirror.status -eq 'needs-human' -and $blockedMirror.error.Contains('Public mirror snapshot validation failed') -and
+        $blockedMirror.error.Contains('1 unclassified') -and -not (Test-Path -LiteralPath (Join-Path $source 'scripts/unlisted.ps1'))) 'Public mirror check did not stop the installation before Factory main changed.'
+    $report.existingReport=$existingReport
+
     # A legacy reviewed patch can still contain an extra ignored task report.
     # Manual resolution must record its omission without accepting missing code.
     $expandedValue=[IO.File]::ReadAllText((Join-Path $source 'scripts/value.ps1'))+"`n"+((1..12|ForEach-Object {"# Stable fixture line $_"}) -join "`n")+"`n"
@@ -158,6 +193,33 @@ try{
     $resolved=Resolve-FactoryIncident $developer $legacy.id $legacyReceipt
     $savedLegacy=Read-FactoryJson $legacyPath
     Assert-ReportInstall ($resolved.resolved -and $savedLegacy.status -eq 'resolved' -and $savedLegacy.result.omittedIgnoredPaths[0] -ceq $extraReport -and $savedLegacy.result.rebasedPaths[0] -ceq 'scripts/value.ps1') 'Code-only installation did not record the omitted report and rebased code.'
+
+    # A needs-human review can close a hand-merged candidate only with a
+    # named merged path and a native regression against the installed commit.
+    $report.errorCode='manual-merge-candidate'
+    $manual=Add-FactoryIncident $context $report
+    $manualPath=Join-Path (Get-FactoryIncidentPaths $context.runtimeHome).queue "$($manual.id).json"
+    $manualRecord=Read-FactoryJson $manualPath
+    $manualRecord.status='needs-human';$manualRecord.attemptId=[Guid]::NewGuid().ToString('N')
+    $manualRecord.baseCommit=$legacyRecord.baseCommit
+    $manualRecord.worktree=$legacyWorktree
+    $manualRecord.result=[pscustomobject]@{patchPath=$legacyPatch;patchHash=$legacyHash;patchFormat='git-standard-prefix-v1';changedFiles=$legacyFiles;installed=$false}
+    Set-FactoryProperty $manualRecord 'reviews' @([pscustomobject]@{projectKey=$context.projectKey;attemptId=$manualRecord.attemptId;patchHash=$legacyHash;verdict='needs-human';summary='Requires a manual merge.'})
+    Write-FactoryJsonAtomic $manualPath $manualRecord
+    [IO.File]::AppendAllText((Join-Path $source 'scripts/value.ps1'),"`n# Preserved newer code after manual merge`n")
+    & git -C $source add -- scripts/value.ps1
+    & git -C $source commit --quiet -m 'Preserve newer code in manual merge'
+    Assert-ReportInstall ($LASTEXITCODE -eq 0) 'Could not commit the manual merge fixture.'
+    $manualCommit=(& git -C $source rev-parse HEAD).Trim()
+    Write-FactoryJsonAtomic $legacyReceipt @{patchHash=$legacyHash;installedCommit=$manualCommit;restartScope='none';restartReason='';omittedIgnoredPaths=@($extraReport);rebasedPaths=@('scripts/value.ps1');mergedPaths=@('scripts/value.ps1');verificationScript='tests/value.tests.ps1'}
+    $rejected=$false
+    try{$null=Resolve-FactoryIncident $developer $manual.id $legacyReceipt}catch{$rejected=$_.Exception.Message.Contains('require manualMerge true')}
+    Assert-ReportInstall $rejected 'A needs-human candidate resolved without explicit manualMerge.'
+    Write-FactoryJsonAtomic $legacyReceipt @{patchHash=$legacyHash;installedCommit=$manualCommit;restartScope='none';restartReason='';omittedIgnoredPaths=@($extraReport);rebasedPaths=@('scripts/value.ps1');mergedPaths=@('scripts/value.ps1');verificationScript='tests/value.tests.ps1';manualMerge=$true}
+    $manualResolved=Resolve-FactoryIncident $developer $manual.id $legacyReceipt
+    $savedManual=Read-FactoryJson $manualPath
+    Assert-ReportInstall ($manualResolved.resolved -and $savedManual.status -eq 'resolved' -and $savedManual.result.manualMerge -and
+        $savedManual.result.mergedPaths[0] -ceq 'scripts/value.ps1' -and $savedManual.result.verificationScript -ceq 'tests/value.tests.ps1') 'Manual merge was not verified and recorded.'
     Write-Output 'Ignored incident report installation tests passed.'
 }finally{
     $env:CLAUDE_FACTORY_HOME=$priorHome

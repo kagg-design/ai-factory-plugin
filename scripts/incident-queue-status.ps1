@@ -69,6 +69,7 @@ if($queued.Count -and $serviceState -ne 'running' -and -not $uncertain.Count -an
 [pscustomobject]@{
     enabled=($null -ne $policy -and [bool]$policy.enabled)
     policyPath=$paths.policy
+    repairAccount=if($null -ne $policy -and $policy.PSObject.Properties['businessCodexHome']){'business'}else{'inherited'}
     policyCheck=$policyCheck
     policyError=$policyError
     incidents=@($all|Where-Object {-not $Id -or $_.id -ceq $Id})

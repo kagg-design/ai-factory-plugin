@@ -22,38 +22,6 @@ if (-not $ClaudeCommand) {
     }
 }
 
-function Test-FactoryPathInsideRoot {
-    param(
-        [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Root
-    )
-
-    $fullPath = [IO.Path]::GetFullPath($Path).TrimEnd(
-        [IO.Path]::DirectorySeparatorChar,
-        [IO.Path]::AltDirectorySeparatorChar
-    )
-    $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd(
-        [IO.Path]::DirectorySeparatorChar,
-        [IO.Path]::AltDirectorySeparatorChar
-    )
-    return $fullPath.StartsWith(
-        $fullRoot + [IO.Path]::DirectorySeparatorChar,
-        [StringComparison]::OrdinalIgnoreCase
-    )
-}
-
-function Get-FactoryRegisteredWorktreePaths {
-    param([Parameter(Mandatory = $true)][string]$RepositoryRoot)
-
-    $paths = @()
-    foreach ($line in @(& git -C $RepositoryRoot worktree list --porcelain)) {
-        if ($line -like "worktree *") {
-            $paths += [IO.Path]::GetFullPath($line.Substring(9))
-        }
-    }
-    return @($paths)
-}
-
 function Remove-FactoryReparsePointsInTree {
     param([Parameter(Mandatory = $true)][string]$Path)
 
@@ -121,7 +89,6 @@ $firstStartedAt = $attemptStartedAt
 $startedFromStatus = ""
 $resumingCleanup = $false
 $repositoryRoot = ""
-$worktreeRoot = ""
 $worktree = $null
 $branch = ""
 $commit = ""
@@ -196,7 +163,6 @@ try {
         }
 
         $repositoryRoot = [IO.Path]::GetFullPath([string]$context.repositoryRoot)
-        $worktreeRoot = [IO.Path]::GetFullPath([string]$context.worktreeRoot)
         $worktree = if ([string]$task.worktree) {
             [IO.Path]::GetFullPath([string]$task.worktree)
         } else {
@@ -214,12 +180,7 @@ try {
         if (-not $commit) {
             throw "Task '$TaskId' has no recorded commit. Cleanup refuses to discard unpublished work."
         }
-        if ($branch -and $branch -notlike "factory-worker/*") {
-            throw "Task '$TaskId' uses unsafe branch '$branch'."
-        }
-        if ($worktree -and -not (Test-FactoryPathInsideRoot -Path $worktree -Root $worktreeRoot)) {
-            throw "Worker path '$worktree' is outside '$worktreeRoot'."
-        }
+        Assert-FactoryWorkerLocation $context $TaskId $worktree $branch
 
         $startedFromStatus = if ($resumingCleanup) {
             [string](Get-FactoryNestedValue -Target $existingCleanup -Name "startedFromStatus" -Default "blocked")
@@ -303,32 +264,18 @@ try {
         }
     }
 
-    $registeredPaths = @(Get-FactoryRegisteredWorktreePaths -RepositoryRoot $repositoryRoot)
-    $isRegistered = $false
-    if ($worktree) {
-        $isRegistered = @(
-            $registeredPaths | Where-Object {
-                $_.Equals($worktree, [StringComparison]::OrdinalIgnoreCase)
-            }
-        ).Count -gt 0
-    }
-
     # Validate every Git/worktree safeguard before changing Agent View or disk.
     # A retry may encounter an unregistered residual directory left after Git
     # successfully removed its metadata but the original process was killed.
-    if ($worktree -and (Test-Path -LiteralPath $worktree)) {
-        if (-not $isRegistered -and -not $resumingCleanup) {
-            throw "Residual worker directory '$worktree' is not a registered worktree. Inspect it manually before cleanup."
+    $isRegistered = Test-FactoryWorkerWorktree $context $TaskId $worktree $branch -ForRemoval -AllowResidue:$resumingCleanup
+    if ($isRegistered -and (Test-Path -LiteralPath $worktree)) {
+        $head = (& git -C $worktree rev-parse HEAD 2>$null).Trim()
+        if ($head -ne $commit) {
+            throw "Worker HEAD '$head' differs from recorded commit '$commit'."
         }
-        if ($isRegistered) {
-            $head = (& git -C $worktree rev-parse HEAD 2>$null).Trim()
-            if ($head -ne $commit) {
-                throw "Worker HEAD '$head' differs from recorded commit '$commit'."
-            }
-            $dirty = @(& git -C $worktree status --porcelain 2>$null)
-            if ($dirty.Count -gt 0) {
-                throw "Worker worktree has uncommitted changes. Cleanup refuses to remove it."
-            }
+        $dirty = @(& git -C $worktree status --porcelain 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $dirty.Count -gt 0) {
+            throw "Worker worktree has uncommitted changes. Cleanup refuses to remove it."
         }
     }
 
@@ -378,7 +325,7 @@ try {
         -TaskId $TaskId `
         -DatabaseName $testDatabaseName
 
-    if ($worktree -and (Test-Path -LiteralPath $worktree)) {
+    if ($worktree -and (Test-FactoryWorkerDirectory $context $worktree)) {
         $removedReparsePoints = @(Remove-FactoryReparsePointsInTree -Path $worktree)
         if ($isRegistered) {
             if ($env:CLAUDE_FACTORY_TEST_FAIL_WORKTREE_REMOVAL -eq $TaskId) {
@@ -386,12 +333,7 @@ try {
             }
             & git -c core.longpaths=true -C $repositoryRoot worktree remove $worktree
             $removeExitCode = $LASTEXITCODE
-            $stillRegistered = @(
-                Get-FactoryRegisteredWorktreePaths -RepositoryRoot $repositoryRoot |
-                    Where-Object {
-                        $_.Equals($worktree, [StringComparison]::OrdinalIgnoreCase)
-                    }
-            ).Count -gt 0
+            $stillRegistered = Test-FactoryRegisteredWorktree $repositoryRoot $worktree
             $unregisteredWorktree = -not $stillRegistered
             if ($removeExitCode -ne 0 -and $stillRegistered) {
                 throw "Git failed to unregister worker worktree '$worktree'."

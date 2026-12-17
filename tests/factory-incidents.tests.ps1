@@ -21,6 +21,7 @@ try{
     $null=New-Item -ItemType Directory -Path (Join-Path $source 'scripts'),(Join-Path $source 'tests'),(Join-Path $source 'docs/tasks') -Force
     Write-FactoryJsonAtomic (Join-Path $source 'MANIFEST.json') @{name='ai-factory-plugin'}
     [IO.File]::WriteAllText((Join-Path $source 'factory.ps1'),'# Factory source fixture')
+    [IO.File]::WriteAllText((Join-Path $source 'start-factory.ps1'),'# Factory start fixture')
     [IO.File]::WriteAllText((Join-Path $source 'scripts/broken.ps1'),"function Get-IncidentFixtureValue { 'broken' }")
     $validation=@'
 param([string]$PluginRoot)
@@ -81,10 +82,12 @@ Write-Output 'Independent native regression passed.'
         $during=Add-FactoryIncident $one $report
         Assert-Incident $during.duplicate 'A repeated failure created another running job.'
         [IO.File]::WriteAllText((Join-Path $request.worktree 'scripts/broken.ps1'),"function Get-IncidentFixtureValue { 'fixed' }")
+        [IO.File]::WriteAllText((Join-Path $request.worktree 'start-factory.ps1'),'# Fixed Factory start fixture')
         Write-FactoryJsonAtomic $request.resultFile @{version=1;status='candidate';summary='Fixed the fixture defect.';tests=@('Model claims are ignored by native validation.')}
     }
     $result=Invoke-FactoryIncidentRepair $one.runtimeHome $first.id -RepairInvoker $repair
     Assert-Incident ($result.status -eq 'ready-for-review' -and $script:repairCalls -eq 1) "Repair failed: $($result.error)"
+    Assert-Incident (@($result.result.changedFiles) -ccontains 'start-factory.ps1') 'An allowed root launcher change did not reach review.'
     Assert-Incident ($result.result.validation.Count -eq 1 -and $result.result.validation[0].exitCode -eq 0 -and -not $result.result.installed) 'No independent native validation receipt.'
     $readyRecord=@(Get-FactoryIncidents $one.runtimeHome|Where-Object id -eq $first.id)[0]
     Assert-Incident ($readyRecord.candidateProduced -and $readyRecord.validationProgress.stage -eq 'validation-passed' -and (Test-Path $readyRecord.validationReceiptPath)) 'Successful validation did not leave a per-script progress receipt.'
@@ -92,6 +95,7 @@ Write-Output 'Independent native regression passed.'
     $patch=Get-Content $result.result.patchPath -Raw
     Assert-Incident ($patch -match "'fixed'" -and $patch -notmatch '\.factory-incident-(input|result|schema)') 'Candidate diff contains metadata or no repair.'
     Assert-Incident ($patch -match 'diff --git a/scripts/broken.ps1 b/scripts/broken.ps1') 'User diff.noprefix made the retained patch non-portable.'
+    Assert-Incident ($patch -match 'diff --git a/start-factory.ps1 b/start-factory.ps1') 'The allowed root launcher was omitted from the candidate patch.'
     Assert-Incident ((Get-FileHash $result.result.patchPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $result.result.patchHash) 'Patch receipt hash is wrong.'
     $events=@(Get-FactoryIncidentAttentionEvents $one)
     Assert-Incident ($events.Count -eq 1 -and $events[0].aiActionable) 'Repair result did not reach the originating factory attention.'
@@ -197,10 +201,18 @@ Write-Output 'Independent native regression passed.'
     $report.errorCode='not-a-plugin-defect';$new=Add-FactoryIncident $one $report
     $diagnosed=Invoke-FactoryIncidentRepair $one.runtimeHome $new.id -RepairInvoker {param($request) Write-FactoryJsonAtomic $request.resultFile @{version=1;status='not-a-factory-defect';summary='Application defect; no Factory change.';tests=@()}}
     Assert-Incident ($diagnosed.status -eq 'not-a-factory-defect' -and -not $diagnosed.result.patchPath) 'Expected application failure became a Factory patch.'
-    Assert-Incident (-not (Test-FactoryIncidentCandidatePath '../runtime/state.json') -and -not (Test-FactoryIncidentCandidatePath 'runtime/README.md')) 'Unsafe repair path was accepted.'
+    foreach($allowedPath in @('factory','agents/worker.md','start-factory.ps1')){
+        Assert-Incident (Test-FactoryIncidentCandidatePath $allowedPath) "Allowed repair path was rejected: $allowedPath"
+    }
+    foreach($rejectedPath in @('agents/other.md','factory-other','Factory','start-factory.ps1.bak',
+        'scripts/factory-incidents.ps1','scripts/incident-control.ps1','scripts/incident-runner.ps1',
+        'resources/incident-result.schema.json','runtime/README.md','../runtime/state.json',
+        'agents/../worker.md','agents\worker.md','start-factory.ps1:stream',"start-factory.ps1`nother",'.env.local')){
+        Assert-Incident (-not (Test-FactoryIncidentCandidatePath $rejectedPath)) "Protected repair path was accepted: $rejectedPath"
+    }
     & git -C $source apply $result.result.patchPath
     if($LASTEXITCODE){throw 'Cannot apply the independently reviewed fixture patch.'}
-    & git -C $source add scripts/broken.ps1
+    & git -C $source add scripts/broken.ps1 start-factory.ps1
     & git -C $source -c user.name=IncidentTest -c user.email=test@example.invalid -c commit.gpgsign=false commit --quiet -m 'Install reviewed fixture repair'
     $installedCommit=(& git -C $source rev-parse HEAD).Trim()
     $resolution=Join-Path $fixture 'resolution.json';Write-FactoryJsonAtomic $resolution @{patchHash=$result.result.patchHash;installedCommit=$installedCommit;restartScope='orchestrator';restartReason='The running orchestrator loaded the changed attention hook.'}
@@ -262,6 +274,44 @@ Write-Output 'Independent native regression passed.'
     Set-FactoryProperty $historicalRecord 'resolution' ([pscustomobject]@{installedCommit=$installedCommit;resolvedAt=Get-FactoryUtcTimestamp})
     Write-FactoryJsonAtomic $historicalPath $historicalRecord
     Assert-Incident (@(Get-FactoryIncidentAttentionEvents $one|Where-Object { $_.kind -eq 'factory-incident-installed' -and $_.identity.StartsWith($historical.id+'/') }).Count -eq 0) 'A pre-existing resolved incident was replayed as a new operator notification.'
+    # Exercise the actual probe and exec boundary without a model turn.
+    . (Join-Path $PSScriptRoot 'test-executable.ps1')
+    $fake=Join-Path $fixture 'incident-codex.exe'
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakeCodex.cs') -OutputAssembly $fake
+    $business=Join-Path $fixture 'Business profile'
+    $null=New-Item -ItemType Directory -Path $business
+    $testPolicy=Read-FactoryJson $policyPath
+    $testPolicy.codexCommand=$fake
+    Set-FactoryProperty $testPolicy 'businessCodexHome' $business
+    $testFile=Join-Path $fixture 'business-policy.json'
+    $saved=@{}
+    foreach($key in 'CODEX_HOME','CODEX_API_KEY','FACTORY_TEST_BUSINESS_HOME','CLAUDE_FACTORY_TEST_CODEX_LOG'){
+        $saved[$key]=[Environment]::GetEnvironmentVariable($key)
+    }
+    try {
+        $env:CODEX_HOME=$fixture
+        $env:CODEX_API_KEY='fixture'
+        $env:FACTORY_TEST_BUSINESS_HOME=$business
+        $env:CLAUDE_FACTORY_TEST_CODEX_LOG=Join-Path $fixture 'repair.tsv'
+        foreach($profile in $business,$fixture,(Join-Path $fixture 'missing')){
+            $testPolicy.businessCodexHome=$profile
+            Write-FactoryJsonAtomic $testFile $testPolicy
+            $null=Set-FactoryIncidentPolicy $one $testFile
+            $report.errorCode='business-'+[Guid]::NewGuid().ToString('N')
+            $case=Add-FactoryIncident $one $report
+            $attempt=Invoke-FactoryIncidentRepair $one.runtimeHome $case.id
+            if($profile -eq $business){
+                Assert-Incident ($attempt.status -eq 'needs-human' -and $attempt.result.summary -eq 'Verified Business repair environment.') "Wrong repair environment: $($attempt.error)"
+            }else{
+                Assert-Incident ($attempt.status -eq 'failed' -and $attempt.error -match 'Business') 'Unverified repair should fail closed.'
+            }
+        }
+        Assert-Incident (@(Select-String -LiteralPath $env:CLAUDE_FACTORY_TEST_CODEX_LOG -Pattern '^exec\t').Count -eq 1) 'Unexpected Codex exec count.'
+        Assert-Incident ($env:CODEX_HOME -eq $fixture -and $env:CODEX_API_KEY -eq 'fixture') 'Repair switched the parent account.'
+    } finally {
+        foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key])}
+        $null=Set-FactoryIncidentPolicy $one $policyPath
+    }
     $report.errorCode='interrupted-runner';$new=Add-FactoryIncident $one $report
     $paths=Get-FactoryIncidentPaths $one.runtimeHome
     $mutex=Enter-FactoryMutex $paths.mutex

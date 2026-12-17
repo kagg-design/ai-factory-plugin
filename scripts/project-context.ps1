@@ -23,19 +23,7 @@ $repoRoot = if ($mainWorktreeLine) {
     $currentWorktree
 }
 
-$normalized = $repoRoot.TrimEnd([IO.Path]::DirectorySeparatorChar).ToLowerInvariant()
-$sha = [System.Security.Cryptography.SHA256]::Create()
-try {
-    $bytes = [Text.Encoding]::UTF8.GetBytes($normalized)
-    $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant().Substring(0, 8)
-} finally {
-    $sha.Dispose()
-}
-
-$repoName = Split-Path $repoRoot -Leaf
-$safeRepoName = ($repoName -replace '[^A-Za-z0-9._-]', '-').Trim('-')
-if (-not $safeRepoName) { $safeRepoName = "repository" }
-$projectKey = "$safeRepoName-$hash"
+$projectKey = Get-FactoryProjectKey -RepositoryRoot $repoRoot
 $legacyRuntimeHome = [IO.Path]::GetFullPath((Join-Path $pluginRoot "runtime"))
 $recommendedRuntimeHome = if ($env:LOCALAPPDATA) {
     [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA "ClaudeFactory"))

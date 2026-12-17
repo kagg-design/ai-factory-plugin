@@ -30,7 +30,8 @@ handoff existed, inspect each against current code: submit still-open defects;
 use `incident supersede` with a verified installed regression for already fixed
 queue entries. Do not infer queue state from filenames. Check the `policyPath`
 returned by `factory incident status` to ensure the CLI is reading the intended
-shared runtime home; an explicit `CLAUDE_FACTORY_HOME` selects an isolated queue.
+shared runtime home. An explicit `CLAUDE_FACTORY_HOME` selects an isolated
+queue by default.
 
 An operator configures this shared policy once with `factory incident configure
 --file POLICY`, from an initialized Factory repository:
@@ -44,11 +45,36 @@ An operator configures this shared policy once with `factory incident configure
                       "tests/worker-chat-attention-amend.tests.ps1"]}
 ```
 
+To run repairs on a dedicated ChatGPT Business account, add the optional
+`businessCodexHome` field to the owner's policy. Supply the absolute path to the
+signed-in CLI profile directory. Before each repair, Factory asks a temporary
+local Codex process for its account type. A missing directory, unavailable
+login or non-Business plan fails the attempt before `codex exec`. Inspect the
+incident before retrying. The probe and repair use the same child-only
+`CODEX_HOME` and omit inherited API credentials. Ordinary workers and the
+notification server keep their own profiles. Without this field, repairs
+inherit the caller's profile. `factory incident status` shows the configured
+mode in `repairAccount`. It does not perform a login check.
+
 The incident queue uses the shared external runtime home even when a project's
 existing task state still lives in a legacy repository `runtime/` directory.
-An explicit `CLAUDE_FACTORY_HOME` remains an isolation boundary. Reporting,
-attention and installed-repair resolution use the same queue; task state is not
-moved or recreated.
+To join an additional runtime to the existing incident queue, run
+`factory incident configure --file LINK` from that runtime with this file.
+
+```json
+{"version":1,"sharedRuntimeHome":"C:\\FactoryRuntime"}
+```
+
+Use the absolute runtime directory that owns the enabled policy. A link
+cannot replace a local queue, an existing policy or a link to another owner.
+Configure repairs and notifications from the owner. Check that
+`factory incident status` reports the same `policyPath` from both runtimes.
+Restart the linked scheduler in its original environment if it was already
+running when support for shared homes was installed.
+
+Only incidents are shared. Each reporting runtime retains its own project
+configuration, task queue and independent review, even for the same checkout.
+The owner's scheduler handles maintenance chat notifications.
 
 The policy authorizes diagnosis and a candidate Factory repair. Explicit
 `autoInstall: true` additionally authorizes the guarded installation after
@@ -107,6 +133,9 @@ test failure or an interrupted installation leaves the artifacts for inspection
 and raises a critical notice. With `autoInstall` absent or false, review is
 recorded without automatic installation. The controller, live runtime,
 environment files and application repositories remain outside candidate scope.
+The root launcher `start-factory.ps1` also stays outside automatic repairs.
+Changes to this entry point can affect every project at startup. Hand them
+to the Factory development chat for explicit review and testing.
 
 After native resolution verifies an installed commit, each originating factory
 gets one `factory-incident-installed` attention edge. Routine completion is
