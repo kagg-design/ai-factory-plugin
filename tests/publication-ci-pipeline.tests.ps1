@@ -26,8 +26,9 @@ function Invoke-CiScript { param([string]$Name, [string[]]$Arguments = @())
 function New-CiApprovedTask { param([string]$Id, [string[]]$Checks = @('git diff --check'), [switch]$MyCall, [switch]$AutoGo)
     $branch = "factory-worker/$Id"
     $worktree = Join-Path $context.worktreeRoot $Id
-    $null = Invoke-CiGit $repository @('fetch', 'origin', 'develop')
-    $null = Invoke-CiGit $repository @('worktree', 'add', '-b', $branch, $worktree, 'origin/develop')
+    $development = (Read-FactoryJson $context.configPath).developmentBranch
+    $null = Invoke-CiGit $repository @('fetch', 'origin', $development)
+    $null = Invoke-CiGit $repository @('worktree', 'add', '-b', $branch, $worktree, "origin/$development")
     [IO.File]::WriteAllText((Join-Path $worktree "$Id.txt"), "Regression fixture $Id`n")
     $null = Invoke-CiGit $worktree @('add', '.')
     $null = Invoke-CiGit $worktree @('commit', '-m', "fix: $Id")
@@ -233,6 +234,34 @@ try {
     $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
     $savedTask = Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $task.id
     Assert-PipelineCi ($result.status -eq 'done' -and $savedTask.mergeGate.via -eq 'terminal' -and $savedTask.security.summary -eq 'Summary: clean') 'Confirmed clean result was not published with gate evidence.'
+
+    # Model a local Factory installation during candidate checks using two
+    # existing fixture commits. The worker and review still agree on origin/main.
+    $installed = Invoke-CiGit $remote @('rev-parse', 'refs/heads/develop')
+    $base = Invoke-CiGit $remote @('rev-parse', 'refs/heads/develop^1')
+    $null = Invoke-CiGit $remote @('update-ref', 'refs/heads/main', $base)
+    $null = Invoke-CiGit $repository @('update-ref', 'refs/heads/main', $base)
+    Write-FactoryJsonAtomic (Join-Path $repository 'MANIFEST.json') @{ name = 'ai-factory-plugin' }
+    [IO.File]::WriteAllText((Join-Path $repository 'factory.ps1'), '# Factory source fixture')
+    $config.developmentBranch = 'main'
+    Write-FactoryJsonAtomic $context.configPath $config
+    $task = New-CiApprovedTask 'unpublished-main' @("git update-ref refs/heads/main $installed $base")
+    $approved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
+    $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
+    $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
+    Assert-PipelineCi ($result.status -eq 'source-unpublished' -and $saved.integration.status -eq 'validated' -and
+        (Invoke-CiGit $remote @('rev-parse', 'refs/heads/main')) -ceq $base) 'Publication missed a local advance during checks.'
+    Assert-PipelineCi ($null -eq (Invoke-CiScript 'test-lease.ps1' @('-Action', 'status')).holder) 'Waiting for Factory main retained the test lane.'
+
+    # Retrying while still ahead must stop before preparing the integrator.
+    $integrator = Join-Path $context.worktreeRoot 'factory-integrator'
+    $before = Invoke-CiGit $integrator @('rev-parse', 'HEAD')
+    $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
+    $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
+    Assert-PipelineCi ($result.status -eq 'source-unpublished' -and $result.error -match 'ahead of origin/main') 'Pipeline missed unpublished Factory main.'
+    Assert-PipelineCi ($saved.status -eq 'approved' -and $saved.approval.planHash -ceq $approved.approval.planHash) 'Waiting for Factory main changed approval.'
+    Assert-PipelineCi ((Invoke-CiGit $integrator @('rev-parse', 'HEAD')) -ceq $before -and
+        (Invoke-CiGit $remote @('rev-parse', 'refs/heads/main')) -ceq $base) 'Pipeline built or published a candidate excluding the installed repair.'
 } finally {
     if ($null -eq $previousRuntime) { Remove-Item Env:CLAUDE_FACTORY_HOME -ErrorAction SilentlyContinue }
     else { $env:CLAUDE_FACTORY_HOME = $previousRuntime }

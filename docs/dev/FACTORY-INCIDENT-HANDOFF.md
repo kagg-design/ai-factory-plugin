@@ -137,6 +137,18 @@ The root launcher `start-factory.ps1` also stays outside automatic repairs.
 Changes to this entry point can affect every project at startup. Hand them
 to the Factory development chat for explicit review and testing.
 
+Automatic installation advances local Factory `main`. Publishing those commits
+is an operator step. When the Factory source project uses direct delivery to
+`main`, its attention journal raises one notice while local commits are missing
+from the configured tracking branch. `factory status` shows the same warning.
+Review all unpublished commits before using the displayed non-force push
+command. If someone published elsewhere, refresh the tracking ref first
+(for example, `git fetch origin main`). Diverged branches require reconciliation.
+
+Direct publication waits before preparing a candidate and checks again before
+push. Waiting preserves the worker's approval for its exact reviewed base.
+Once the remote advances, the usual sync and review rules apply.
+
 Before automatic installation and during manual resolution, Factory runs
 `maintenance/public_snapshot.py --ref HEAD --check-only` when the source has
 the public mirror policy. It checks the committed file list, modes and text

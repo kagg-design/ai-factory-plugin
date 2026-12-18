@@ -25,6 +25,48 @@ function Save-CiFixture { param($Journal)
     finally { Exit-FactoryMutex $mutex }
 }
 try {
+    # An installation can advance Factory main without changing the tracking
+    # ref. The source project must notify even when no worker is publishing.
+    & {
+        $source = [pscustomobject]@{ repositoryRoot = $ciTestRoot; pluginRoot = $ciTestRoot
+            projectKey = 'source-' + [Guid]::NewGuid().ToString('N'); projectData = Join-Path $ciTestRoot 'source' }
+        $config = [pscustomobject]@{ remote = 'upstream'; developmentBranch = 'main'; publication = [pscustomobject]@{ mode = 'direct' } }
+        $state = [pscustomobject]@{ tasks = @(); active = $false; paused = $false }
+        $counts = "5`t0"
+        $expectedRef = 'refs/remotes/upstream/main'
+        function Invoke-FactoryNativeProcess {
+            param($Command, $Arguments, $TimeoutSeconds, $Environment)
+            Assert-Ci ($Command -eq 'git' -and $Arguments[1] -eq $ciTestRoot -and
+                $Environment.GIT_NO_LAZY_FETCH -eq '1' -and
+                ($Arguments[2..($Arguments.Count-1)] -join ' ') -eq "rev-list --left-right --count refs/heads/main...$expectedRef --") 'Expected a local comparison against the exact Factory publication base.'
+            [pscustomobject]@{ exitCode = 0; stdout = $counts }
+        }
+        $first = Sync-FactoryAttentionState $source $state $config
+        $repeat = Sync-FactoryAttentionState $source $state $config
+        $notices = @(Get-FactoryClaudeDeliverableEvents $repeat | Where-Object kind -eq 'factory-source-publication')
+        Assert-Ci ($notices.Count -eq 1 -and $first.revision -eq $repeat.revision -and $repeat.events.Count -eq 1) 'Unpublished Factory main must raise one operator notice.'
+        Assert-Ci ($notices[0].humanDecision -and $notices[0].aiActionable -and $notices[0].includeInDefaultWait -and
+            $notices[0].reason.Contains('git push upstream refs/heads/main:refs/heads/main') -and
+            $notices[0].command -notmatch 'push') 'The source notice must give the operator the exact non-force push without instructing the agent to push.'
+        foreach ($counts in @("0`t0", "0`t3")) {
+            $clear = Sync-FactoryAttentionState $source $state $config
+            Assert-Ci (-not $clear.activeKeys.Count -and -not $clear.events[0].includeInDefaultWait) 'A stale push notice survived recovery.'
+        }
+        $counts = "2`t1"
+        $split = Sync-FactoryAttentionState $source $state $config
+        $notice = @(Get-FactoryClaudeDeliverableEvents $split)
+        Assert-Ci ($notice.Count -eq 1 -and $notice[0].reason -match 'diverged' -and $notice[0].reason -notmatch 'git push') 'Divergent history suggested a push.'
+        $config.publication.mode = 'pr-only'
+        Assert-Ci (-not (Get-FactorySourcePublicationIssue $source $config)) 'Team-owned PR delivery suggested a direct push.'
+        $config.publication.mode = 'direct'
+        $expectedRef = 'a' * 40
+        Assert-Ci ((Get-FactorySourcePublicationIssue $source $config $expectedRef).status -eq 'diverged') 'Publication ignored the fetched base.'
+        $counts = 'unreadable'
+        Assert-Ci ((Get-FactorySourcePublicationIssue $source $config $expectedRef).status -eq 'unknown') 'Publication failed open on unknown ancestry.'
+        $counts = "5`t0"
+        $source.pluginRoot = Join-Path $ciTestRoot 'unrelated-plugin'
+        Assert-Ci (-not (Get-FactorySourcePublicationIssue $source $config $expectedRef)) 'An ordinary application received a Factory source alert.'
+    }
     $sha = 'a' * 40; $nextSha = 'b' * 40
     $task = [pscustomobject]@{ id = 'local:ci-test'; title = 'Targeted worker / full go' }
     Assert-Ci (-not (Get-FactoryCiStatus $ciContext).blocked) 'An absent journal blocked existing projects.'

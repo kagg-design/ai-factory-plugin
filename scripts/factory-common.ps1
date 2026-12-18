@@ -2793,6 +2793,54 @@ function Get-FactoryIntegrationPlanHash {
     }
 }
 
+function Get-FactorySourcePublicationIssue {
+    param($Context, $Target, [string]$BaseCommit = '')
+
+    if (([string](Get-FactoryNestedValue $Target 'developmentBranch')).Trim() -cne 'main') { return }
+    $root = [string](Get-FactoryNestedValue $Context 'repositoryRoot')
+    if (-not $root) { return }
+    $plugin = [string](Get-FactoryNestedValue $Context 'pluginRoot')
+    if (-not $plugin -or -not (Test-FactorySamePath $root $plugin)) {
+        # An installed copy can also manage the Factory source repository.
+        $manifest = Join-Path $root 'MANIFEST.json'
+        if (-not [IO.File]::Exists((Join-Path $root 'factory.ps1')) -or -not [IO.File]::Exists($manifest)) { return }
+        try { if ((Read-FactoryJson $manifest).name -cne 'ai-factory-plugin') { return } }
+        catch { return }
+    }
+    if ((Get-FactoryPublicationMode $Target) -ne 'direct') { return }
+
+    # Attention uses the local tracking ref. Publication compares the exact
+    # fetched base, including when a repair lands during candidate checks.
+    $remote = [string](Get-FactoryNestedValue $Target 'remote' 'origin')
+    $namedRemote = $remote -cmatch '\A[A-Za-z0-9_][A-Za-z0-9_./-]*\z'
+    $ref = if ($namedRemote) { "$remote/main" } else { 'the configured remote main' }
+    $other = if ($BaseCommit) { $BaseCommit } elseif ($namedRemote) { "refs/remotes/$ref" } else { return }
+    try {
+        $comparison = Invoke-FactoryNativeProcess git @('-C', $root, 'rev-list', '--left-right', '--count', "refs/heads/main...$other", '--') `
+            -TimeoutSeconds 5 -Environment @{ GIT_NO_LAZY_FETCH = '1' }
+    } catch { $comparison = $null }
+    if ($null -eq $comparison -or $comparison.exitCode -ne 0 -or $comparison.stdout -notmatch '^(\d+)\s+(\d+)$') {
+        if (-not $BaseCommit) { return } # No tracking ref in a local-only checkout.
+        $status = 'unknown'
+        $reason = "Cannot verify that $ref contains local Factory main. Inspect both refs before publication."
+    } elseif ($Matches[1] -eq '0') {
+        return
+    } elseif ($Matches[2] -ne '0') {
+        $status = 'diverged'
+        $reason = "Local Factory main and $ref have diverged. Direct publication waits for the operator to reconcile both histories."
+    } else {
+        $status = 'ahead'
+        $reason = "Local Factory main is ahead of $ref. Direct publication is waiting. Notify the operator to review all unpublished commits."
+        if ($namedRemote) { $reason += " Only the operator may run git push $remote refs/heads/main:refs/heads/main" }
+    }
+    [pscustomobject]@{
+        kind = 'factory-source-publication'; taskId = $null; title = 'Factory source publication'
+        status = $status; identity = $ref; audience = 'orchestrator'; occurredAt = ''
+        aiActionable = $true; humanDecision = $true; includeInDefaultWait = $true
+        reason = $reason; command = 'git status --short --branch'
+    }
+}
+
 function Get-FactoryKnownReviewBase {
     param([string]$RepositoryRoot, $Plan)
 

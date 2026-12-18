@@ -863,7 +863,7 @@ function Invoke-SchedulerTick {
                         if ([string]$pipeline.status -ne 'merge-gate') { $mergeSlotAvailable = $false }
                     }
                     if ([string]$pipeline.status -eq 'merge-gate') { continue }
-                    if ([string]$pipeline.status -notin @('ci-blocked', 'pr-waiting', 'pr-ready', 'pr-blocked')) { $integrated.Add($pipeline) }
+                    if ([string]$pipeline.status -notin @('ci-blocked', 'source-unpublished', 'pr-waiting', 'pr-ready', 'pr-blocked')) { $integrated.Add($pipeline) }
                     if (-not $prMode) { break }
                 } catch {
                     $errors.Add($_.Exception.Message)

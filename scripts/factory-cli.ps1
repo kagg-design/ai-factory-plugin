@@ -705,7 +705,8 @@ function Get-CliStatusSummary {
     $schedulerFailureAt = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $schedulerState -Name "lastFailureAt")
     $schedulerAlive = Test-FactoryRecordedProcess -ProcessRecord $schedulerState
     $schedulerTickProblem = $schedulerAlive -and -not $paused -and (Test-FactoryPersistentSchedulerFailure -Scheduler $schedulerState)
-    $attentionEvents = @(Get-FactoryOperatorActionEvents -State $State -Config $Config -Context $Context) + @(Get-FactoryCiAttentionEvents -Context $Context)
+    $attentionEvents = @(Get-FactoryOperatorActionEvents -State $State -Config $Config -Context $Context) +
+        @(Get-FactoryCiAttentionEvents -Context $Context) + @(Get-FactorySourcePublicationIssue $Context $Config)
     $aiActions = @($attentionEvents | Where-Object { [bool](Get-CliProperty -InputObject $_ -Name "aiActionable" -Default $false) })
     $humanDecisions = @($attentionEvents | Where-Object { [bool](Get-CliProperty -InputObject $_ -Name "humanDecision" -Default $false) })
     $blockedTaskCount = @($allTasks | Where-Object { [string]$_.status -eq "blocked" }).Count
@@ -830,6 +831,9 @@ function Write-CliStatus {
     }
     if ($ReconcileWarning) { $lines.Add("$($script:Tree.Vertical)  Warning: $ReconcileWarning") }
     Add-CliCiLines -Lines $lines -Ci (Get-FactoryCiStatus -Context $Context)
+    foreach ($issue in @($attentionEvents | Where-Object kind -eq 'factory-source-publication')) {
+        Add-CliWrappedLine -Lines $lines -FirstPrefix "$($script:Tree.Vertical)  " -ContinuationPrefix "$($script:Tree.Vertical)  " -Text $issue.reason
+    }
 
     $groups = @(
         [pscustomobject]@{ Name = "NEEDS YOUR ACTION"; Key = "Needs your action" },

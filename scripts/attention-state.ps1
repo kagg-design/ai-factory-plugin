@@ -108,7 +108,8 @@ function Sync-FactoryAttentionState {
         if (Get-Command Get-FactoryIncidentAttentionEvents -ErrorAction SilentlyContinue) {
             $incidentEvents=@(Get-FactoryIncidentAttentionEvents $Context)
         }
-        $currentEvents = @(Get-FactoryOperatorActionEvents -State $State -Config $Config -StatePath ([string](Get-FactoryNestedValue -Target $Context -Name 'statePath' -Default ''))) + $ciEvents + $rockEvents + $incidentEvents
+        $sourceEvents = @(Get-FactorySourcePublicationIssue $Context $Config)
+        $currentEvents = @(Get-FactoryOperatorActionEvents -State $State -Config $Config -StatePath ([string](Get-FactoryNestedValue -Target $Context -Name 'statePath' -Default ''))) + $ciEvents + $rockEvents + $incidentEvents + $sourceEvents
         $previousActive = @((Get-FactoryNestedValue -Target $attention -Name "activeKeys" -Default @()) | ForEach-Object { [string]$_ })
         $currentKeys = New-Object Collections.Generic.List[string]
         $sourceCompletionSeen = New-Object 'Collections.Generic.HashSet[string]'
@@ -185,6 +186,10 @@ function Sync-FactoryAttentionState {
         # bridge consumers, even if its outcome briefly disappears and returns.
         $eligibleUnverified = New-Object 'Collections.Generic.HashSet[string]'
         foreach ($saved in $journal) {
+            if ($saved.kind -eq 'factory-source-publication' -and -not $currentScanKeys.Contains($saved.key)) {
+                # A delayed manual wait must never suggest a push after recovery.
+                $saved.includeInDefaultWait = $false
+            }
             if ($saved.kind -ne 'publication-ci') { continue }
             $eligible = $ciKeys.Contains([string]$saved.key)
             if ($saved.status -eq 'unverified') {

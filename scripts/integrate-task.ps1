@@ -240,6 +240,21 @@ function Close-PipelineCheckSet {
     }
 }
 
+function Get-PipelineSourceWait {
+    param([string]$BaseCommit)
+
+    $issue = Get-FactorySourcePublicationIssue $context $plan $BaseCommit
+    if ($null -eq $issue) { return }
+    if ($pipelineClaimed) {
+        $audit = if ($integrationAudit) { $integrationAudit } else {
+            [pscustomobject]@{ status = 'source-unpublished'; taskCommit = $taskCommit; baseCommit = $BaseCommit }
+        }
+        Update-PipelineTask -Status 'approved' -ErrorText $issue.reason -IntegrationValue $audit -ProductionValue $productionAudit `
+            -ExpectedStatuses @('integrating') -ExpectedPlanHash $planHash
+    }
+    [ordered]@{ taskId = $TaskId; status = 'source-unpublished'; error = $issue.reason; next = $issue.command }
+}
+
 function Update-PipelineTask {
     param(
         [string]$Status,
@@ -359,6 +374,9 @@ try {
         [ordered]@{ taskId = $TaskId; status = 'merge-gate'; commit = $taskCommit; next = "factory merge $TaskId --yes" } | ConvertTo-Json -EscapeHandling EscapeHtml
         return
     }
+    # Leave the test lane free while the operator publishes Factory main.
+    $sourceWait = Get-PipelineSourceWait
+    if ($sourceWait) { $sourceWait | ConvertTo-Json -EscapeHandling EscapeHtml; return }
     $currentStage = 'security'
     $security = Invoke-FactorySecurityCheck -Config $config -Repository ([string]$context.repositoryRoot) -Worktree ([string]$task.worktree)
     Save-FactoryGateProperty -Context $context -Task $task -Name 'security' -Value $security
@@ -405,6 +423,8 @@ try {
     if ($remoteDevelopment -ne [string]$plan.developmentBase -or (-not $developmentOnly -and $remoteProduction -ne [string]$plan.productionBase)) {
         throw "Remote branch tips moved after review. Run sync and review again before go."
     }
+    $sourceWait = Get-PipelineSourceWait $remoteDevelopment
+    if ($sourceWait) { $sourceWait | ConvertTo-Json -EscapeHandling EscapeHtml; return }
 
     $dependencyLogDirectory = Join-Path $context.sessionsPath 'dependency-logs'
     $integrator = Reset-PipelineWorktree -RepositoryRoot $repositoryRoot -WorktreeRoot ([string]$context.worktreeRoot) -Scope integrator -BaseCommit $remoteDevelopment -Config $config -LogDirectory $dependencyLogDirectory
@@ -525,6 +545,8 @@ try {
         (Invoke-PipelineGit -WorkingDirectory ([string]$task.worktree) -Arguments @('rev-parse', 'HEAD') -Failure 'Cannot verify final worker HEAD') -ne $taskCommit) {
         throw 'Task run or final HEAD changed before publication; a fresh result and review are required.'
     }
+    $sourceWait = Get-PipelineSourceWait $developmentBeforePush
+    if ($sourceWait) { $sourceWait | ConvertTo-Json -EscapeHandling EscapeHtml; return }
     $null = Invoke-PipelineGit -WorkingDirectory $integrator -Arguments @("push", $remote, "HEAD:$developmentBranch") -Failure "Development push was rejected"
     $developmentPublished = $true
     Register-FactoryCiPublication -Context $context -Task $task -Slug $ciRepository -Branch $developmentBranch -Sha $integrationMerge
