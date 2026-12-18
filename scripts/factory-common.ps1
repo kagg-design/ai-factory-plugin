@@ -621,8 +621,31 @@ function Test-FactoryWorkerReplyCanContinue {
     }
 }
 
+function Get-FactoryReplyAfterWait {
+    param($Task, $Directory, [DateTime]$WaitingTime)
+
+    $replyPath = Join-Path $Directory 'latest-reply.json'
+    if (-not (Test-Path -LiteralPath $replyPath -PathType Leaf)) { return }
+    $reply = Read-FactoryJson $replyPath
+    $session = $Task.backgroundSession
+    if ($reply.kind -ne 'reply' -or $reply.sessionId -cne $session.sessionId -or $reply.taskId -cne $Task.id -or
+        -not (Test-FactoryWorkerReplyCanContinue $reply $Task)) { return }
+    $replyTime = ConvertFrom-FactoryRoundtripTimestamp $reply.capturedAt
+    $started = ConvertFrom-FactoryRoundtripTimestamp (Get-FactoryNestedValue $session 'startedAt')
+    if (-not $replyTime.success -or -not $started.success -or
+        $replyTime.value -le $started.value -or $replyTime.value -le $WaitingTime) { return }
+    foreach ($name in @('reworkRequestedAt', 'planRecordedAt', 'markerErrorRecordedAt', 'resultRecordedAt')) {
+        $boundary = Get-FactoryNestedValue $Task $name
+        if (-not $boundary) { continue }
+        $parsed = ConvertFrom-FactoryRoundtripTimestamp $boundary
+        if (-not $parsed.success -or $replyTime.value -le $parsed.value) { return }
+    }
+    return $reply
+}
+
 function Resume-FactoryTaskFromInSessionReply {
-    # Caller owns the project state mutex. A runtime row alone is never input.
+    # Caller owns the project state mutex. Only a detector-created wait can
+    # end on runtime evidence alone. A working row is never operator input.
     param(
         [Parameter(Mandatory = $true)]$Context,
         [Parameter(Mandatory = $true)]$Task,
@@ -632,27 +655,13 @@ function Resume-FactoryTaskFromInSessionReply {
 
     $fromStatus = [string]$Task.status
     if ($fromStatus -notin @("awaiting-input", "blocked") -or
-        (Test-FactoryTaskHasValidatedResult -Task $Task) -or
+        (Test-FactoryTaskHasCurrentWorkerResult -Task $Task) -or
         [string](Get-FactoryNestedValue -Target $Task -Name "pendingInstructions") -or
         $null -ne (Get-FactoryNestedValue -Target $Task -Name "asanaQuestion")) { return $false }
     $session = Get-FactoryNestedValue -Target $Task -Name "backgroundSession"
     $sessionId = [string](Get-FactoryNestedValue -Target $session -Name "sessionId")
-    if (-not $sessionId) { return $false }
+    if (-not $sessionId -or (-not $LookupSession -and $null -eq $SessionRow)) { return $false }
     $directory = Join-Path ([string]$Context.eventsPath) (ConvertTo-FactoryTaskArtifactName -TaskId ([string]$Task.id))
-    $replyPath = Join-Path $directory "latest-reply.json"
-    if (-not (Test-Path -LiteralPath $replyPath -PathType Leaf)) { return $false }
-    $reply = Read-FactoryJson -Path $replyPath
-    if ([string]$reply.kind -ne "reply" -or [string]$reply.sessionId -ne $sessionId -or [string]$reply.taskId -ne [string]$Task.id) { return $false }
-    if (-not (Test-FactoryWorkerReplyCanContinue -Reply $reply -Task $Task)) { return $false }
-    $replyTime = ConvertFrom-FactoryRoundtripTimestamp -Value $reply.capturedAt
-    if (-not $replyTime.success) { return $false }
-    $sessionStarted = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-FactoryNestedValue -Target $session -Name "startedAt")
-    if (-not $sessionStarted.success -or $replyTime.value -le $sessionStarted.value) { return $false }
-    foreach ($boundary in @((Get-FactoryNestedValue -Target $session -Name "startedAt"), (Get-FactoryNestedValue -Target $Task -Name "reworkRequestedAt"))) {
-        if (-not $boundary) { continue }
-        $parsed = ConvertFrom-FactoryRoundtripTimestamp -Value $boundary
-        if (-not $parsed.success -or $replyTime.value -le $parsed.value) { return $false }
-    }
 
     $waiting = Get-FactoryNestedValue -Target $Task -Name "inSessionWaiting"
     if ($null -eq $waiting) {
@@ -668,28 +677,54 @@ function Resume-FactoryTaskFromInSessionReply {
             }
         }
     }
-    if ($null -eq $waiting -and $fromStatus -eq "blocked" -and
-        [string](Get-FactoryNestedValue -Target $Task -Name "holdReason") -like "Worker session remained blocked for at least *") {
-        $waiting = [pscustomobject]@{ sessionId = $sessionId; capturedAt = $Task.updatedAt; kind = "blocked-timeout" }
+    $reason = Get-FactoryNestedValue $Task 'holdReason'
+    $timeout = $reason -like 'Worker session remained blocked for at least *'
+    $recovery = Get-FactoryNestedValue $Task 'permissionPromptRecovery'
+    $exhausted = (Get-FactoryNestedValue $recovery 'state') -eq 'exhausted' -and
+        (Get-FactoryNestedValue $recovery 'sessionId') -ceq $session.id
+    if ($null -eq $waiting -and $fromStatus -eq 'blocked') {
+        if ($timeout) {
+            $waiting = [pscustomobject]@{ sessionId = $sessionId; capturedAt = Get-FactoryNestedValue $Task 'updatedAt'; kind = 'blocked-timeout' }
+        } elseif ($exhausted) {
+            $waiting = [pscustomobject]@{ sessionId = $sessionId; capturedAt = Get-FactoryNestedValue $recovery 'detectedAt'; kind = 'permission-prompt' }
+        }
     }
-    if ($null -eq $waiting -or [string]$waiting.sessionId -ne $sessionId) { return $false }
+    if ($null -eq $waiting -or [string]$waiting.sessionId -cne $sessionId) { return $false }
     $waitingKind = [string](Get-FactoryNestedValue -Target $waiting -Name "kind")
-    if (($fromStatus -eq "awaiting-input" -and $waitingKind -notin @("plan", "invalid-marker", "message")) -or
-        ($fromStatus -eq "blocked" -and $waitingKind -notin @("result", "blocked-timeout"))) { return $false }
     $waitingTime = ConvertFrom-FactoryRoundtripTimestamp -Value $waiting.capturedAt
-    if (-not $waitingTime.success -or $replyTime.value -le $waitingTime.value) { return $false }
-    foreach ($name in @("planRecordedAt", "markerErrorRecordedAt", "resultRecordedAt")) {
-        $boundary = Get-FactoryNestedValue -Target $Task -Name $name
-        if (-not $boundary) { continue }
-        $parsed = ConvertFrom-FactoryRoundtripTimestamp -Value $boundary
-        if (-not $parsed.success -or $replyTime.value -le $parsed.value) { return $false }
-    }
-    # Do not resurrect a reply already followed by another Stop.
+    if (-not $waitingTime.success) { return $false }
+    $runtimeWait = $fromStatus -eq 'blocked' -and (Get-FactoryNestedValue $session 'runtime' 'claude') -eq 'claude' -and
+        (($waitingKind -eq 'blocked-timeout' -and $timeout) -or ($waitingKind -eq 'permission-prompt' -and $exhausted))
+    if ($runtimeWait) {
+        # Older detector records have the conversation UUID and timestamp,
+        # but no attempt number. The wait must belong to this launch.
+        $attempt = Get-FactoryNestedValue $Task 'attempts' 1
+        $started = ConvertFrom-FactoryRoundtripTimestamp (Get-FactoryNestedValue $session 'startedAt')
+        if (-not $started.success -or $waitingTime.value -lt $started.value -or
+            (Get-FactoryNestedValue $waiting 'attempt' $attempt) -ne $attempt -or
+            (Get-FactoryNestedValue $waiting 'backgroundId' $session.id) -cne $session.id -or
+            ($reason -and (Get-FactoryNestedValue $Task 'error' $reason) -cne $reason) -or
+            (Get-FactoryNestedValue $Task 'approval') -or
+            (Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'integration') 'status') -eq 'published' -or
+            (Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'workerResult') 'status') -in @('blocked', 'failed')) { return $false }
+        $rework = Get-FactoryNestedValue $Task 'reworkRequestedAt'
+        if ($rework) {
+            $requested = ConvertFrom-FactoryRoundtripTimestamp $rework
+            if (-not $requested.success -or $started.value -lt $requested.value) { return $false }
+        }
+    } elseif ((Test-FactoryTaskHasValidatedResult $Task) -or
+        ($fromStatus -eq "awaiting-input" -and $waitingKind -notin @("plan", "invalid-marker", "message")) -or
+        ($fromStatus -eq "blocked" -and $waitingKind -notin @("result", "blocked-timeout"))) { return $false }
+
+    $reply = Get-FactoryReplyAfterWait $Task $directory $waitingTime.value
+    if (-not $reply -and -not $runtimeWait) { return $false }
+    $cutoff = if ($reply) { ConvertTo-FactoryUtcDateTime $reply.capturedAt } else { $waitingTime.value }
+    # A later Stop supersedes the wait or reply.
     $latestPath = Join-Path $directory "latest.json"
     if (Test-Path -LiteralPath $latestPath -PathType Leaf) {
         $latest = Read-FactoryJson -Path $latestPath
         $latestTime = ConvertFrom-FactoryRoundtripTimestamp -Value $latest.capturedAt
-        if ([string]$latest.sessionId -eq $sessionId -and $latestTime.success -and $latestTime.value -gt $replyTime.value) { return $false }
+        if ([string]$latest.sessionId -eq $sessionId -and $latestTime.success -and $latestTime.value -gt $cutoff) { return $false }
     }
     if ($LookupSession) {
         $policyPath = Get-FactoryNestedValue $Context 'configPath'
@@ -716,11 +751,39 @@ function Resume-FactoryTaskFromInSessionReply {
     $rowSessionId = [string](Get-FactoryNestedValue -Target $SessionRow -Name "sessionId")
     if (($rowId -ne [string]$session.id -and $rowSessionId -ne $sessionId) -or
         ($rowSessionId -and $rowSessionId -ne $sessionId)) { return $false }
+    if ($runtimeWait) {
+        $rowState = Get-FactoryNestedValue $SessionRow 'state' (Get-FactoryNestedValue $SessionRow 'status')
+        $cwd = Get-FactoryNestedValue $SessionRow 'cwd'
+        $worktree = Get-FactoryNestedValue $Task 'worktree'
+        # A verified answer can precede Agent View catching up on a timeout.
+        # A permission prompt must actually clear before retiring its recovery.
+        $answeredTimeout = $reply -and $waitingKind -eq 'blocked-timeout' -and $rowState -eq 'blocked'
+        if (-not $rowId -or $rowId -cne $session.id -or $rowSessionId -cne $sessionId -or
+            ($cwd -and (-not $worktree -or -not (Test-FactorySamePath $cwd $worktree))) -or
+            ($rowState -ne 'working' -and -not $answeredTimeout) -or
+            (Get-FactoryNestedValue $SessionRow 'status') -in @('stopped','failed','done')) { return $false }
+        Set-FactoryProperty $session 'state' $rowState
+        if ($rowState -eq 'working') {
+            foreach ($name in @('blockedAt','blockedReason','blockedOnPermission')) { Set-FactoryProperty $session $name $null }
+        }
+        # A delayed blocked row can predate the verified continuation. Keep the
+        # reply time as activity so that poll cannot immediately time out sync.
+        if ($reply) {
+            $activity = ConvertFrom-FactoryRoundtripTimestamp (Get-FactoryNestedValue $session 'lastActivityAt')
+            if (-not $activity.success -or $cutoff -gt $activity.value) {
+                Set-FactoryProperty $session 'lastActivityAt' (ConvertTo-FactoryRoundtripTimestamp $cutoff)
+            }
+        }
+        Set-FactoryProperty $Task 'inSessionWaiting' $null
+        if ($waitingKind -eq 'permission-prompt') { Set-FactoryProperty $Task 'permissionPromptRecovery' $null }
+    }
     Set-FactoryProperty -Target $Task -Name "status" -Value "running"
-    Set-FactoryProperty -Target $Task -Name "inSessionReply" -Value ([pscustomobject]@{
-        sessionId = $sessionId; capturedAt = ConvertTo-FactoryRoundtripTimestamp -Value $reply.capturedAt; fromStatus = $fromStatus
-        messageId = $reply.messageId; attempt = $reply.attempt; origin = $reply.origin; authorization = $reply.authorization
-    })
+    if ($reply) {
+        Set-FactoryProperty -Target $Task -Name "inSessionReply" -Value ([pscustomobject]@{
+            sessionId = $sessionId; capturedAt = ConvertTo-FactoryRoundtripTimestamp -Value $reply.capturedAt; fromStatus = $fromStatus
+            messageId = $reply.messageId; attempt = $reply.attempt; origin = $reply.origin; authorization = $reply.authorization
+        })
+    }
     Set-FactoryProperty -Target $Task -Name "error" -Value $null
     Set-FactoryProperty -Target $Task -Name "holdReason" -Value $null
     if ([string](Get-FactoryNestedValue -Target $session -Name "state") -eq "blocked") {

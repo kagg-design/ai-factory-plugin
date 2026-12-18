@@ -43,6 +43,87 @@ function Update-ConflictRemote {
     Assert-Conflict ($LASTEXITCODE -eq 0) 'Could not fetch the local development bundle.'
 }
 
+function Test-ResumedWorkerConflict {
+    param($Task, $Lease, $Base, $Tip)
+
+    . (Join-Path $PluginRoot 'tests/test-executable.ps1')
+    $claude = Join-Path $fixtureRoot 'fixture-claude.exe'
+    Build-FactoryTestExecutable -Path (Join-Path $PluginRoot 'tests/FakeClaude.cs') -OutputAssembly $claude
+    $registry = Join-Path $fixtureRoot 'sessions.tsv'
+    $waiting = $Task | ConvertTo-Json -Depth 30 | ConvertFrom-Json -DateKind String
+    $waiting.attempts = 2
+    $waiting.review = $waiting.approval = $null
+    $waiting.status = $waiting.backgroundSession.state = 'blocked'
+    $now = [DateTime]::UtcNow
+    $waiting.reworkRequestedAt = $now.AddMinutes(-45).ToString('o')
+    Set-FactoryProperty $waiting.backgroundSession 'startedAt' $now.AddMinutes(-44).ToString('o')
+    Set-FactoryProperty $waiting.backgroundSession 'lastActivityAt' $now.AddMinutes(-40).ToString('o')
+    $reason = 'Worker session remained blocked for at least 31 minute(s). Waiting for: tool'
+    Set-FactoryProperty $waiting 'holdReason' $reason
+    Set-FactoryProperty $waiting 'error' $reason
+    Set-FactoryProperty $waiting 'inSessionWaiting' ([pscustomobject]@{
+        sessionId = 'conflict-session'; backgroundId = 'conflict-worker'; attempt = 2
+        kind = 'blocked-timeout'; capturedAt = $now.AddMinutes(-1).ToString('o')
+    })
+    $reply = Publish-FactoryWorkerReply $context $waiting 'conflict-session' -Source UserPromptExpansion -CommandName factory -Prompt '/factory continue'
+    $syncArgs = @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/sync-task.ps1'), '-Repository', $repository,
+        '-TaskId', $waiting.id, '-Action', 'prepare', '-LeaseToken', $Lease.token)
+    foreach ($case in @('replacement-session', 'still-blocked', 'working')) {
+        $sessionId = if ($case -eq 'replacement-session') { $case } else { 'conflict-session' }
+        $rowState = if ($case -eq 'still-blocked') { 'blocked' } else { 'working' }
+        Save-ConflictTask $context $waiting
+        Set-Content $registry "launch`tconflict-worker`t$worktree`tworker`tworking`tconflict-session"
+        $marker = Join-Path $fixtureRoot "$case.unlocked"
+        $environment = @{
+            CLAUDE_FACTORY_CLAUDE_COMMAND = $claude; CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $registry
+            CLAUDE_FACTORY_TEST_SYNC_DELAY_MARKER = $marker; CLAUDE_FACTORY_TEST_SYNC_DELAY_MILLISECONDS = '3000'
+            CLAUDE_FACTORY_TASK_ID = $waiting.id; CLAUDE_FACTORY_WORKTREE = $worktree
+        }
+        $job = Start-ThreadJob {
+            . (Join-Path $using:PluginRoot 'scripts/factory-common.ps1')
+            Invoke-FactoryNativeProcess pwsh $using:syncArgs -WorkingDirectory $using:worktree -Environment $using:environment -TimeoutSeconds 60
+        }
+        try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            while (-not (Test-Path $marker) -and [DateTime]::UtcNow -lt $deadline -and $job.State -in @('NotStarted', 'Running')) {
+                Start-Sleep -Milliseconds 50
+            }
+            Assert-Conflict (Test-Path $marker) 'Prepare did not reach the unlocked Git phase.'
+            $resumed = (Read-FactoryJson $context.statePath).tasks[0]
+            Assert-Conflict ($resumed.status -eq 'running' -and $resumed.inSessionReply.messageId -ceq $reply.messageId) 'Prepare did not consume the continuation.'
+
+            # Simulate a concurrent detector timeout during Git. Only a fresh
+            # working row for the original session can clear it.
+            $resumed.status = $resumed.backgroundSession.state = 'blocked'
+            $resumed.holdReason = $resumed.error = $reason
+            $resumed.backgroundSession.sessionId = $sessionId
+            $resumed.inSessionWaiting = [pscustomobject]@{
+                sessionId = $sessionId; backgroundId = 'conflict-worker'; attempt = 2
+                kind = 'blocked-timeout'; capturedAt = Get-FactoryUtcTimestamp
+            }
+            Set-Content $registry "launch`tconflict-worker`t$worktree`tworker`t$rowState`t$sessionId"
+            Save-ConflictTask $context $resumed
+        } finally {
+            $run = Receive-Job $job -Wait -AutoRemoveJob -ErrorAction Stop
+        }
+        $after = (Read-FactoryJson $context.statePath).tasks[0]
+        $conflict = Get-FactoryNestedValue $after 'syncConflict'
+        Assert-Conflict ($run.exitCode -ne 0 -and $run.output -match 'Conflicts: changed.txt' -and
+            (& git -C $worktree rev-parse HEAD).Trim() -ceq $Tip -and -not (& git -C $worktree status --porcelain)) "Expected an aborted conflict: $($run.output)"
+        if ($case -ne 'working') {
+            Assert-Conflict ($after.status -eq 'blocked' -and -not $conflict -and $run.output -notmatch 'git reset --hard') "Sync authorized recovery for $case."
+            continue
+        }
+        Assert-Conflict ($after.status -eq 'running' -and $after.backgroundSession.state -eq 'working' -and
+            $after.inSessionReply.messageId -ceq $reply.messageId -and $after.workerResult.commit -ceq $Task.commit -and
+            $conflict -and $conflict.retainedCommit -ceq $Task.commit -and $conflict.unrecordedHead -ceq $Tip -and
+            $conflict.baseCommit -ceq $Base -and $conflict.conflicts -ccontains 'changed.txt' -and
+            $run.output.Contains("git reset --hard $Base")) "Resumed worker lost sync recovery: $($run.output)"
+        Assert-Conflict ($resumed.backgroundSession.lastActivityAt -ceq $reply.capturedAt) 'Detector activity still predates the verified continuation.'
+        Assert-Conflict ((Invoke-ConflictGuard "git reset --hard $Base").exitCode -eq 0) 'Guard refused the resumed worker recovery.'
+    }
+}
+
 function Test-ConflictRecoveryAcrossBaseRename {
     $fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('factory-rework-base-rename-' + [Guid]::NewGuid().ToString('N'))
     $repository = Join-Path $fixtureRoot 'repository'
@@ -191,6 +272,8 @@ try {
     $progress = (& git -C $worktree rev-parse HEAD).Trim()
     $workerLease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'conflict-task', '-Phase', 'verify', '-OwnerPid', [string]$PID, '-NoHeartbeat')
     try {
+        Test-ResumedWorkerConflict $task $workerLease $b2 $progress
+        Save-ConflictTask $context $task
         $workerPrepare = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot 'scripts/sync-task.ps1'), '-Repository', $repository, '-TaskId', 'conflict-task', '-Action', 'prepare', '-LeaseToken', [string]$workerLease.token)
         Assert-Conflict ($workerPrepare.exitCode -ne 0 -and $workerPrepare.output -match 'Conflicts: changed.txt') 'Worker-side prepare did not encounter the expected conflict.'
     } finally {

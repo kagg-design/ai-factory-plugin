@@ -113,7 +113,9 @@ function Invoke-FactoryWorkerLaunch {
         [switch]$PinFactoryContext
     )
 
-    $baseArguments = @("--plugin-dir", $PluginRoot)
+    # Factory already placed the worker in its worktree. Keep Claude's
+    # variadic tool list before the next option so it cannot consume the prompt.
+    $baseArguments = @("--plugin-dir", $PluginRoot, "--disallowedTools", "EnterWorktree,ExitWorktree")
     if ($PinFactoryContext) {
         # A shared Claude background host may predate this scheduler. Pin only
         # non-secret hook routing values to the session, never credentials.

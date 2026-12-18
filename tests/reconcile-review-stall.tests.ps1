@@ -4,6 +4,7 @@ param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot), [switch]$KeepTem
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'test-executable.ps1')
 . (Join-Path $PluginRoot 'scripts\factory-common.ps1')
+. (Join-Path $PluginRoot 'scripts\worker-event.ps1')
 
 function Assert-ReviewStall { param([bool]$Condition, [string]$Message)
     if (-not $Condition) { throw $Message }
@@ -14,6 +15,9 @@ $repository = Join-Path $fixture 'repository'
 $savedHome = $env:CLAUDE_FACTORY_HOME
 $savedClaudeConfig = $env:CLAUDE_CONFIG_DIR
 $savedRegistry = $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE
+$savedClaude = $env:CLAUDE_FACTORY_CLAUDE_COMMAND
+$savedPrompt = $env:CLAUDE_FACTORY_TEST_PERMISSION_PROMPT_ID
+$savedTool = $env:CLAUDE_FACTORY_TEST_PERMISSION_PROMPT_TOOL
 try {
     $null = New-Item -ItemType Directory -Path $repository -Force
     & git -C $repository init -q
@@ -163,8 +167,121 @@ try {
     }
     $otherAfter = @($tasks | Where-Object id -eq 'other-failure')[0]
     Assert-ReviewStall ($otherAfter.status -eq 'failed' -and $otherAfter.error -eq $otherFailure.error) 'A different failure with a stall prefix was incorrectly recovered.'
+
+    # Let the real detectors block delivered reworks, then resume the same
+    # sessions without a relaunch. Keep the previous validated delivery.
+    $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $fakeClaude
+    $env:CLAUDE_FACTORY_TEST_PERMISSION_PROMPT_ID = 'background-permission'
+    $env:CLAUDE_FACTORY_TEST_PERMISSION_PROMPT_TOOL = 'Read'
+    $cases = @('timeout', 'permission', 'answered-timeout', 'stopped', 'wrong-uuid', 'wrong-id', 'wrong-path', 'old-attempt',
+        'question', 'held', 'approved', 'published', 'other-error', 'current-result', 'blocked-result', 'pending', 'later-stop', 'still-blocked')
+    foreach ($id in $cases) {
+        $task = New-StallTask $id 'running' 'blocked'
+        Set-FactoryProperty $task 'attempts' 2
+        $task.reworkRequestedAt = $reworkTime
+        $task.launchStartedAt = $task.backgroundSession.startedAt = $task.backgroundSession.lastActivityAt = $firstBlock.AddMinutes(-2).ToString('o')
+        Set-FactoryProperty $task.backgroundSession 'blockedAt' $firstBlock.ToString('o')
+        $state.tasks += $task
+        Add-Content $registry "launch`tbackground-$id`t$repository`tworker-$id`tblocked`tsession-$id"
+    }
+    # The last Stop can still be a plan from before the current tool wait.
+    Write-FactoryJsonAtomic (Join-Path $context.eventsPath 'timeout/latest.json') ([pscustomobject]@{
+        sessionId = 'session-timeout'; kind = 'plan'; capturedAt = $firstBlock.AddMinutes(-1).ToString('o')
+        transcriptPath = ''; lastAssistantMessage = 'Earlier plan'
+    })
+    $lock = Enter-FactoryMutex $context.projectKey
+    try { Write-FactoryJsonAtomic $context.statePath $state }
+    finally { Exit-FactoryMutex $lock }
+    $reconcile = Join-Path $PluginRoot 'scripts/reconcile-worker-sessions.ps1'
+    $null = & $reconcile -Repository $repository -ProjectContext $context -ClaudeCommand $fakeClaude
+    $state = Read-FactoryJson $context.statePath
+    foreach ($id in $cases) {
+        $task = Get-FactoryTask $state $id
+        Assert-ReviewStall ($task.status -eq 'blocked') "Detector did not block $id."
+        $rowId = $task.backgroundSession.id
+        $uuid = $task.backgroundSession.sessionId
+        $cwd = $repository
+        $rowState = 'working'
+        switch ($id) {
+            'timeout' {
+                # The incident predates attempt numbers on the wait record.
+                $task.inSessionWaiting.PSObject.Properties.Remove('attempt')
+                $task.inSessionWaiting.PSObject.Properties.Remove('backgroundId')
+                $task.backgroundSession.state = 'working'
+            }
+            'permission' {
+                Assert-ReviewStall ($task.permissionPromptRecovery.state -eq 'exhausted') 'Delivered rework did not exhaust permission recovery.'
+                $reply = Publish-FactoryWorkerReply $context $task $uuid -Source UserPromptExpansion -CommandName factory -Prompt '/factory continue'
+            }
+            'answered-timeout' {
+                $rowState = 'blocked'
+                $answer = Publish-FactoryWorkerReply $context $task $uuid -Source UserPromptExpansion -CommandName factory -Prompt '/factory continue'
+            }
+            'stopped' {
+                $rowState = 'stopped'
+                $null = Publish-FactoryWorkerReply $context $task $uuid -Source UserPromptExpansion -CommandName factory -Prompt '/factory continue'
+            }
+            'wrong-uuid' { $uuid = 'other-session' }
+            'wrong-id' { Add-Content $registry "rm`t$rowId"; $rowId = 'other-background' }
+            'wrong-path' { $cwd = Join-Path $fixture 'unrelated' }
+            'old-attempt' { $task.attempts++ }
+            'question' { Set-FactoryProperty $task 'asanaQuestion' ([pscustomobject]@{ text = 'Pending decision' }) }
+            'held' { $task.status = 'held'; $task.holdReason = 'held by operator' }
+            'approved' { $task.status = 'approved'; $task.approval = [pscustomobject]@{ commit = $commit } }
+            'published' { Set-FactoryProperty $task 'integration' ([pscustomobject]@{ status = 'published' }) }
+            'other-error' { $task.error = 'Worker history no longer matches development.' }
+            'current-result' { $task.reworkRequestedAt = $null }
+            'blocked-result' { $task.workerResult = [pscustomobject]@{ status = 'blocked'; blockingReason = 'Needs an answer' } }
+            'pending' { $task.pendingInstructions = 'Not yet delivered' }
+            'still-blocked' { $rowState = 'blocked' }
+            'later-stop' {
+                Write-FactoryJsonAtomic (Join-Path $context.eventsPath "$id/latest.json") ([pscustomobject]@{
+                    sessionId = $uuid; kind = 'message'; capturedAt = Get-FactoryUtcTimestamp
+                    transcriptPath = ''; lastAssistantMessage = 'Please confirm'
+                })
+            }
+        }
+        Add-Content $registry "launch`t$rowId`t$cwd`tworker-$id`t$rowState`t$uuid"
+    }
+    $lock = Enter-FactoryMutex $context.projectKey
+    try { Write-FactoryJsonAtomic $context.statePath $state }
+    finally { Exit-FactoryMutex $lock }
+    foreach ($pass in 1, 2) {
+        $run = & $reconcile -Repository $repository -ProjectContext $context -ClaudeCommand $fakeClaude | ConvertFrom-Json
+        $saved = Read-FactoryJson $context.statePath
+        foreach ($id in $cases) {
+            $task = Get-FactoryTask $saved $id
+            $original = Get-FactoryTask $state $id
+            if ($id -eq 'answered-timeout') {
+                Assert-ReviewStall ($task.status -eq 'running' -and $task.inSessionReply.messageId -eq $answer.messageId -and
+                    $task.backgroundSession.blockedAt -eq $answer.capturedAt) 'Fresh continuation did not reset the timeout while Agent View lagged.'
+                continue
+            }
+            if ($id -notin @('timeout', 'permission')) {
+                Assert-ReviewStall ($task.status -eq $original.status -and $task.holdReason -eq $original.holdReason -and
+                    $task.backgroundSession.sessionId -eq $original.backgroundSession.sessionId) "Unexpected promotion or rebind of $id on pass $pass."
+                continue
+            }
+            Assert-ReviewStall ($task.status -eq 'running' -and $task.backgroundSession.state -eq 'working' -and
+                -not $task.error -and -not $task.holdReason -and -not $task.inSessionWaiting -and
+                $task.attempts -eq 2 -and $task.reworkRequestedAt -eq $reworkTime -and $task.commit -eq $commit -and
+                $task.workerResult.commit -eq $commit) "Rework $id did not resume intact on pass $pass. $($task.error)"
+        }
+        $permission = Get-FactoryTask $saved 'permission'
+        Assert-ReviewStall (-not $permission.permissionPromptRecovery -and $permission.inSessionReply.messageId -eq $reply.messageId -and
+            $permission.inSessionReply.attempt -eq 2) 'Continuation lost its authorization or kept the exhausted prompt.'
+        Assert-ReviewStall (-not (Get-FactoryNestedValue (Get-FactoryTask $saved 'timeout') 'inSessionReply')) 'Runtime recovery fabricated operator input.'
+        if ($pass -eq 2) { Assert-ReviewStall ($run.changed -eq 0) 'Repeated reconciliation replayed a transition.' }
+    }
+    # sync-task prepare uses the same lookup before the next scheduler tick.
+    $direct = Get-FactoryTask $state 'permission'
+    Assert-ReviewStall (Resume-FactoryTaskFromInSessionReply $context $direct -LookupSession) 'Immediate sync lookup refused the continuation.'
+    Assert-ReviewStall ($direct.status -eq 'running' -and -not $direct.permissionPromptRecovery) 'Immediate sync retained the machine block.'
     Write-Output 'Review stall and rework regressions passed.'
 } finally {
+    $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $savedClaude
+    $env:CLAUDE_FACTORY_TEST_PERMISSION_PROMPT_ID = $savedPrompt
+    $env:CLAUDE_FACTORY_TEST_PERMISSION_PROMPT_TOOL = $savedTool
     $env:CLAUDE_FACTORY_HOME = $savedHome
     $env:CLAUDE_CONFIG_DIR = $savedClaudeConfig
     $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $savedRegistry

@@ -17,6 +17,7 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 & (Join-Path $PSScriptRoot 'rework-coding-slots.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'scheduler-idle-race.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'held-worker-launch.tests.ps1') -PluginRoot $pluginRoot
+& (Join-Path $PSScriptRoot 'worker-launch.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'test-database-cleanup.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'phpstorm-worktree-project.tests.ps1') -PluginRoot $pluginRoot
 & (Join-Path $PSScriptRoot 'project-context-output.tests.ps1') -PluginRoot $pluginRoot
@@ -1030,6 +1031,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Fresh orchestrator launcher fixture failed." }
     $firstOrchestratorArgs = @([IO.File]::ReadAllLines($orchestratorBackgroundArgv, [Text.Encoding]::UTF8))
     Assert-True ($firstOrchestratorArgs -contains '--bg' -and -not ($firstOrchestratorArgs -contains '--session-id')) "Fresh launcher did not use native background startup."
+    Assert-True (-not ($firstOrchestratorArgs -match 'EnterWorktree|ExitWorktree')) "Worker worktree exclusions leaked into the orchestrator launch."
     $orchestratorIdentityPath = Join-Path ([string]$context.projectData) "orchestrator-session.json"
     $orchestratorIdentity = Read-FactoryJson -Path $orchestratorIdentityPath
     $orchestratorSessionId = [string]$orchestratorIdentity.sessionId
@@ -3030,6 +3032,7 @@ try {
     Assert-True ($null -eq $relaunchedTask.pendingInstructions) "Rework instructions were not cleared after prompt delivery."
     Assert-True ($null -eq $relaunchedTask.review -and $null -eq $relaunchedTask.approval) "Relaunch restored a stale review or approval."
     $reworkPromptText = [IO.File]::ReadAllText($reworkPromptCopy, [Text.Encoding]::UTF8)
+    Assert-True ($reworkPromptText -match 'current directory is already .*isolated worktree' -and $reworkPromptText -match 'Never call .*EnterWorktree.*ExitWorktree') "Relaunched worker prompt omitted the existing worktree isolation instructions."
     Assert-True ($reworkPromptText.Contains($reworkFindings)) "Relaunched worker prompt omitted the review findings."
     Assert-True ($reworkPromptText.Contains($reworkCommit)) "Relaunched worker prompt omitted the retained commit."
     Assert-True ($reworkPromptText.Contains("add one or more new logical commits")) "Relaunched worker prompt omitted the append-only rework rule."

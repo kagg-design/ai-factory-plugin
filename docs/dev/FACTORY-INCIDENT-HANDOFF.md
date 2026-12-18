@@ -137,6 +137,12 @@ The root launcher `start-factory.ps1` also stays outside automatic repairs.
 Changes to this entry point can affect every project at startup. Hand them
 to the Factory development chat for explicit review and testing.
 
+Before automatic installation and during manual resolution, Factory runs
+`maintenance/public_snapshot.py --ref HEAD --check-only` when the source has
+the public mirror policy. It checks the committed file list, modes and text
+without creating a bundle. Review new public paths in `maintenance/public-files.txt`.
+CI and the publication dry run still require Gitleaks.
+
 After native resolution verifies an installed commit, each originating factory
 gets one `factory-incident-installed` attention edge. Routine completion is
 quiet; a restart recommendation produces an operator notice. `ready-for-review`
@@ -232,6 +238,7 @@ checkout is still unavailable, leave the queue intact and retry the command
 after the source is healthy. Do not edit queue JSON or discard retained
 worktrees to recover dispatch. When any interrupted or orphaned running attempt
 exists, status withholds the recovery command and reports the inspection block.
+
 After independent review and integration, only the Factory development checkout
 can `factory incident resolve ID --file INSTALLED_RECEIPT`. The receipt names the
 exact patchHash and installedCommit. Include `restartScope` and, when needed,

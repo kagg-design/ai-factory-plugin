@@ -29,8 +29,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-if sys.argv[1:] != ["--ref", "HEAD"]:
-    sys.exit("Snapshot must check the installation commit at HEAD.")
+if sys.argv[1:] != ["--ref", "HEAD", "--check-only"]:
+    sys.exit("Local validation must check paths and text at HEAD without requiring Gitleaks.")
 root = Path(__file__).resolve().parents[1]
 allowed = set((root / "maintenance/public-files.txt").read_text().splitlines())
 tracked = subprocess.check_output(

@@ -113,7 +113,7 @@ function Assert-FactoryIncidentPublicMirrorSnapshot {
         return
     }
     $python=if($IsWindows){'python'}else{'python3'}
-    $check=Invoke-FactoryNativeProcess $python @('-I',$snapshot,'--ref','HEAD') -WorkingDirectory $Repository -TimeoutSeconds ([Math]::Min($TimeoutSeconds,600)) -KillProcessTreeOnTimeout
+    $check=Invoke-FactoryNativeProcess $python @('-I',$snapshot,'--ref','HEAD','--check-only') -WorkingDirectory $Repository -TimeoutSeconds ([Math]::Min($TimeoutSeconds,600)) -KillProcessTreeOnTimeout
     if($check.exitCode){throw "Public mirror snapshot validation failed: $(Get-FactoryIncidentOutputExcerpt ([string]$check.output))"}
 }
 

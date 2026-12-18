@@ -623,6 +623,57 @@ function Update-SchedulerGoogleBranches {
     return Read-FactoryJson $Context.statePath
 }
 
+function Test-SchedulerPendingPermissionRecovery {
+    param($Task)
+
+    if ($Task.status -ne 'blocked') { return $false }
+    $recovery = Get-CliSafeProperty $Task 'permissionPromptRecovery'
+    $sessionId = Get-CliSafeProperty $recovery 'sessionId'
+    $session = Get-CliSafeProperty $Task 'backgroundSession'
+    return $sessionId -and (Get-CliSafeProperty $recovery 'state') -eq 'pending' -and
+        $sessionId -eq (Get-CliSafeProperty $session 'id') -and (Get-CliSafeProperty $session 'runtime' 'claude') -eq 'claude'
+}
+
+function Save-SchedulerPermissionRecoveryFailure {
+    param($PromptTask, [string]$Failure, [int]$TimeoutMilliseconds)
+
+    $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey -TimeoutMilliseconds $TimeoutMilliseconds
+    try {
+        # The child may have committed the retry before its response was lost,
+        # or the operator may have intervened while it was running.
+        $state = Read-FactoryJson $context.statePath
+        $task = $state.tasks | Where-Object { $_.id -eq $PromptTask.id } | Select-Object -First 1
+        if (-not $state.active -or $state.paused -or -not $task -or
+            -not (Test-SchedulerPendingPermissionRecovery $task)) { return }
+        $recovery = $task.permissionPromptRecovery
+        $expected = $PromptTask.permissionPromptRecovery
+        if ($recovery.sessionId -ne $expected.sessionId -or
+            (Get-CliSafeProperty $task 'attempts') -ne (Get-CliSafeProperty $PromptTask 'attempts') -or
+            (Get-CliSafeProperty $recovery 'detectedAt') -ne (Get-CliSafeProperty $expected 'detectedAt')) { return }
+
+        # One delayed retry of the failed claim, separate from the single
+        # successful relaunch allowed by task-action.
+        $now = [DateTime]::UtcNow
+        $tool = Get-CliSafeProperty $recovery 'pendingTool' 'unknown tool'
+        Set-FactoryProperty $recovery 'lastError' (Get-FactoryBoundedAttentionReason $Failure)
+        if (Get-CliSafeProperty $recovery 'retryAfter') {
+            Set-FactoryProperty $recovery 'state' 'exhausted'
+            Set-FactoryProperty $recovery 'retryAfter' $null
+            $detail = Get-FactoryBoundedTextTail $Failure -MaximumLength 512 -OmissionMarker '...'
+            $reason = "Automatic permission recovery for '$tool' failed twice. Operator inspection is required. $detail"
+        } else {
+            $delay = [Math]::Min($maximumBackoffSeconds, [Math]::Max(60, 2 * $IntervalSeconds))
+            Set-FactoryProperty $recovery 'retryAfter' $now.AddSeconds($delay).ToString('o')
+            $reason = "Automatic permission recovery for '$tool' failed. The scheduler will retry after $($recovery.retryAfter)."
+        }
+        Set-FactoryProperty $task 'error' $reason
+        Set-FactoryProperty $task 'holdReason' $reason
+        Set-FactoryProperty $task 'updatedAt' $now.ToString('o')
+        Set-FactoryProperty $state 'updatedAt' $now.ToString('o')
+        Write-FactoryJsonAtomic $context.statePath $state
+    } finally { Exit-FactoryMutex $mutex }
+}
+
 function Invoke-SchedulerTick {
     Initialize-SchedulerLogs
     $tickStartedAt = Get-FactoryUtcTimestamp
@@ -659,7 +710,7 @@ function Invoke-SchedulerTick {
                 ((Test-FactoryPendingReview $_) -and -not (Test-FactoryReviewWorkerClosed $_)) -or
                 ($googleBridge -and $_.status -eq 'awaiting-review' -and
                     (Get-CliSafeProperty $_.backgroundSession 'state') -eq 'working') -or
-                (Test-FactoryTaskHasActiveSession -Task $_)
+                (Test-FactoryTaskHasActiveSession -Task $_) -or (Test-SchedulerPendingPermissionRecovery $_)
             }).Count -gt 0
         $reconcile = [pscustomobject]@{ changed = 0 }
         if ($needsReconcile) {
@@ -677,10 +728,9 @@ function Invoke-SchedulerTick {
         $state = Read-FactoryJson -Path ([string]$context.statePath)
         $asanaConfig = Read-FactoryJson -Path ([string]$context.configPath)
         if ([bool]$state.active -and -not [bool]$state.paused) {
-            foreach ($promptTask in @($state.tasks | Where-Object {
-                [string]$_.status -eq 'blocked' -and
-                [string](Get-CliSafeProperty (Get-CliSafeProperty $_ 'permissionPromptRecovery') 'state') -eq 'pending'
-            })) {
+            foreach ($promptTask in @($state.tasks | Where-Object { Test-SchedulerPendingPermissionRecovery $_ })) {
+                $retryAfter = ConvertFrom-FactoryRoundtripTimestamp (Get-CliSafeProperty $promptTask.permissionPromptRecovery 'retryAfter')
+                if ($retryAfter.success -and $retryAfter.value -gt [DateTime]::UtcNow) { continue }
                 try {
                     $null = Invoke-SchedulerChildJson -ScriptName 'task-action.ps1' -Arguments @(
                         '-Repository', [string]$context.repositoryRoot,
@@ -688,7 +738,9 @@ function Invoke-SchedulerTick {
                         '-Action', 'retry', '-AutomaticPermissionRecovery', '1',
                         '-ClaudeCommand', $ClaudeCommand
                     )
-                } catch { $errors.Add("Permission prompt recovery for $($promptTask.id): $($_.Exception.Message)") }
+                } catch {
+                    Save-SchedulerPermissionRecoveryFailure $promptTask $_.Exception.Message $stateLockTimeoutMilliseconds
+                }
             }
             $state = Read-FactoryJson -Path ([string]$context.statePath)
         }
@@ -888,6 +940,9 @@ function Invoke-SchedulerTick {
         $approvedCount = @($state.tasks | Where-Object { [string]$_.status -in @("approved", "integrating", "production") }).Count
         $handoffCount = @($state.tasks | Where-Object status -eq 'pr-checks').Count
         $runnableCount = $activeWorkers + $queuedCount + $approvedCount + $handoffCount
+        $permissionPending = $state.active -and -not $state.paused -and
+            @($state.tasks | Where-Object { Test-SchedulerPendingPermissionRecovery $_ }).Count -gt 0
+        if ($permissionPending) { $runnableCount++ }
         if ($reviewPending) { $runnableCount++ }
         # Publication or a worker result may have completed during this tick.
         try { Sync-FactoryRockTaskEvents -Context $context -Config $asanaConfig -State $state }
@@ -1014,6 +1069,7 @@ function Invoke-SchedulerTick {
             attention = $attention
             googlePending = $googlePending
             reviewPending = $reviewPending
+            permissionPending = $permissionPending
             idleInvalidated = $idleInvalidated
             errors = $errors.ToArray()
         }
@@ -1373,6 +1429,7 @@ switch ($Action) {
                                 -not $tick.idleInvalidated -and
                                 -not $tick.googlePending -and
                                 -not $tick.reviewPending -and
+                                -not $tick.permissionPending -and
                                 [int]$tick.queued -eq 0 -and
                                 [int]$tick.approvedPipelineTasks -eq 0 -and
                                 [int]$tick.pendingPrChecks -eq 0 -and

@@ -584,17 +584,26 @@ try {
         try {
             $currentState = Read-FactoryJson -Path $context.statePath
             $currentTask = Get-FactoryTask -State $currentState -TaskId $TaskId
-            if ((($workerVerification -and [string]$currentTask.status -in @('starting', 'planning', 'running')) -or
-                (-not $workerVerification -and [string]$currentTask.status -eq $initialStatus)) -and
-                [int](Get-FactoryNestedValue -Target $currentTask -Name 'attempts' -Default 0) -eq $initialAttempt -and
+            $sameTask = [int](Get-FactoryNestedValue -Target $currentTask -Name 'attempts' -Default 0) -eq $initialAttempt -and
                 [string](Get-FactoryNestedValue $currentTask 'reworkRequestedAt') -ceq [string](Get-FactoryNestedValue $task 'reworkRequestedAt') -and
                 [string]$currentTask.commit -eq $recordedCommit -and
                 [string]$currentTask.branch -eq $branch -and
-                (Test-FactorySamePath -Left ([string]$currentTask.worktree) -Right $worktree)) {
+                (Test-FactorySamePath -Left ([string]$currentTask.worktree) -Right $worktree)
+            # A stale session poll can time out a resumed worker while Git runs
+            # outside the state lock. Recheck that exact session before recording.
+            if ($sameTask -and $workerVerification -and $aborted -and $conflicts.Count -gt 0 -and
+                $currentTask.status -eq 'blocked' -and $currentTask.reworkRequestedAt -and
+                (Get-FactoryNestedValue (Get-FactoryNestedValue $currentTask 'inSessionWaiting') 'kind') -eq 'blocked-timeout' -and
+                (Get-FactoryNestedValue $currentTask.backgroundSession 'id') -ceq (Get-FactoryNestedValue $task.backgroundSession 'id') -and
+                (Get-FactoryNestedValue $currentTask.backgroundSession 'sessionId') -ceq (Get-FactoryNestedValue $task.backgroundSession 'sessionId')) {
+                $null = Resume-FactoryTaskFromInSessionReply -Context $context -Task $currentTask -LookupSession
+            }
+            if ($sameTask -and (($workerVerification -and [string]$currentTask.status -in @('starting', 'planning', 'running')) -or
+                (-not $workerVerification -and [string]$currentTask.status -eq $initialStatus))) {
                 $failedAt = Get-FactoryUtcTimestamp
                 Set-FactoryProperty -Target $currentTask -Name 'syncConflict' -Value ([pscustomobject]@{
                     baseRef = $baseRef; baseCommit = $baseCommit; retainedCommit = $recordedCommit
-                    unrecordedHead = if ($workerVerification -and -not $recordedCommit -and $aborted) { $oldCommit }
+                    unrecordedHead = if ($workerVerification -and $aborted -and $oldCommit -cne $recordedCommit) { $oldCommit }
                     conflicts = @($conflicts); failedAt = $failedAt
                 })
                 Set-FactoryProperty -Target $currentTask -Name 'updatedAt' -Value $failedAt
@@ -610,6 +619,9 @@ try {
         } else {
             " Output: $($rebaseOutput -join ' ')"
         }
+        # PowerShell may wrap the exception between --hard and the SHA. Keep
+        # the exception useful to callers and the native command on one line.
+        if ($recovery) { [Console]::Error.WriteLine("FactorySyncRecovery=git reset --hard $baseCommit") }
         throw "Could not synchronize task '$TaskId' with '$baseRef'.$details$recovery"
     }
 

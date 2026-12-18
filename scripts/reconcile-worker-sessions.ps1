@@ -345,7 +345,9 @@ try {
             $rowIsAuthoritative = $rowMatchesBackgroundId -or $rowMatchesStoredSessionId
             if (
                 $null -ne $sessionRow.PSObject.Properties["sessionId"] -and [string]$sessionRow.sessionId -and
-                $rowMatchesBackgroundId
+                $rowMatchesBackgroundId -and
+                # A reused background ID cannot rebind a blocked conversation.
+                ($before -ne 'blocked' -or -not $storedSessionId -or $rowMatchesStoredSessionId)
             ) {
                 Set-FactoryProperty -Target $task.backgroundSession -Name "sessionId" -Value ([string]$sessionRow.sessionId)
             }
@@ -855,6 +857,7 @@ try {
                     Set-FactoryProperty -Target $task -Name 'error' -Value $reason
                     Set-FactoryProperty -Target $task -Name 'inSessionWaiting' -Value ([pscustomobject]@{
                         sessionId = $expectedEventSessionId; capturedAt = Get-FactoryUtcTimestamp; kind = 'permission-prompt'
+                        backgroundId = $expectedBackgroundId; attempt = Get-FactoryNestedValue $task 'attempts' 1
                     })
                 } elseif (-not $permissionPrompt -and $blockedSeconds -ge ($blockedSessionTimeoutMinutes * 60)) {
                     $blockedReason = [string](Get-FactoryNestedValue -Target $task.backgroundSession -Name "blockedReason" -Default "reason unavailable")
@@ -865,6 +868,7 @@ try {
                     Set-FactoryProperty -Target $task -Name "error" -Value $holdReason
                     Set-FactoryProperty -Target $task -Name "inSessionWaiting" -Value ([pscustomobject]@{
                         sessionId = $expectedEventSessionId; capturedAt = Get-FactoryUtcTimestamp; kind = "blocked-timeout"
+                        backgroundId = $expectedBackgroundId; attempt = Get-FactoryNestedValue $task 'attempts' 1
                     })
                 }
             } elseif ($sessionState -eq "failed" -and [string]$task.status -in @("starting", "planning", "running")) {
@@ -894,6 +898,28 @@ try {
             }
         }
 
+        # A delivered rework has consumed its instructions. Ordinary retry
+        # cannot safely replay it or discard the retained result. Resolve both
+        # newly detected prompts and pending claims from older schedulers here.
+        if ($sessionRuntime -eq 'claude' -and [string]$task.status -eq 'blocked' -and
+            ($reworkRequestedAt -or $taskCommit -or $null -ne $workerResult)) {
+            $recovery = Get-FactoryNestedValue $task 'permissionPromptRecovery'
+            if ((Get-FactoryNestedValue $recovery 'state') -eq 'pending' -and
+                (Get-FactoryNestedValue $recovery 'sessionId') -eq $expectedBackgroundId) {
+                $tool = Get-FactoryNestedValue $recovery 'pendingTool' 'unknown tool'
+                $reason = if ($reworkRequestedAt) {
+                    "Claude requested permission to use '$tool'. Automatic retry cannot safely replay the rework instructions. Inspect the retained session with factory chat $taskId."
+                } else {
+                    "Claude requested permission to use '$tool'. Automatic retry cannot replace a retained result or commit. Run factory inspect $taskId."
+                }
+                Set-FactoryProperty $recovery 'state' 'exhausted'
+                Set-FactoryProperty $task 'error' $reason
+                Set-FactoryProperty $task 'holdReason' $reason
+                Set-FactoryProperty $task 'updatedAt' (Get-FactoryUtcTimestamp)
+                $metadataChanged = $true
+            }
+        }
+
         if (-not $WorkerStopTaskId -and $resultWasRejected -and $latestKind -eq 'result' -and
             $sessionRuntime -eq 'codex' -and $null -ne $sessionRow -and -not $sessionRow.processAlive -and
             [string]$task.status -eq 'running') {
@@ -906,8 +932,9 @@ try {
         }
         if ([string]$task.status -in @("awaiting-input", "blocked") -and $latestEventIsCurrent) {
             $waitingKind = [string]$latestEvent.kind
-            if ($waitingKind -in @("plan", "invalid-marker") -or
-                ($waitingKind -eq "result" -and [string]$latestEvent.payload.status -eq "blocked")) {
+            # An earlier plan must not replace a later runtime timeout.
+            if (($task.status -eq 'awaiting-input' -and $waitingKind -in @("plan", "invalid-marker")) -or
+                ($task.status -eq 'blocked' -and $waitingKind -eq "result" -and [string]$latestEvent.payload.status -eq "blocked")) {
                 Set-FactoryProperty -Target $task -Name "inSessionWaiting" -Value ([pscustomobject]@{
                     sessionId = $expectedEventSessionId; capturedAt = $latestEvent.capturedAt; kind = $waitingKind
                 })

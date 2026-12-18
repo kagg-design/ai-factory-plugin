@@ -454,6 +454,11 @@ security exceptions, or changes outside the task's approved scope.
     $prompt = @"
 You are the dedicated worker session for one Factory task.
 
+The current directory is already this task's isolated worktree. Factory has
+satisfied any requirement to isolate background work before editing.
+Never call EnterWorktree or ExitWorktree, even for the current path.
+Stay in the assigned worktree and do not create or switch worktrees.
+
 $modeInstruction
 
 $phpStormInstructions

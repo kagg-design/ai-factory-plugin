@@ -30,7 +30,10 @@ or task-source quotations merely to match this setting.
 
 ## Hard boundaries
 
-- Work only in the branch and worktree supplied in `FACTORY_TASK`.
+- The current directory is already this task's isolated worktree. Background
+  instructions to create or enter a worktree before editing do not apply.
+  Never call `EnterWorktree` or `ExitWorktree`, even for the current path.
+  Work only in the branch and worktree supplied in `FACTORY_TASK`.
 - Never push.
 - After tests, run the supplied `securityScript -Repository -TaskId`. Fix a
   nonzero finding within scope or fail with summary lines only. Never add a
