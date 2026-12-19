@@ -350,6 +350,61 @@ function Get-FactoryIncidentRepairEnvironment {
     return $child
 }
 
+function Assert-FactoryIncidentCandidateIntegrity {
+    param($Item)
+    $patch=[string]$Item.result.patchPath
+    if(-not (Test-Path -LiteralPath $patch -PathType Leaf) -or (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToLowerInvariant() -cne [string]$Item.result.patchHash){throw 'Candidate patch no longer matches its validation receipt.'}
+    $diffArgs=@('-C',$Item.worktree,'diff','--binary','HEAD','--')
+    if([string](Get-FactoryNestedValue $Item.result 'patchFormat') -ceq 'git-standard-prefix-v1'){$diffArgs=@('-c','diff.noprefix=false','-C',$Item.worktree,'diff','--src-prefix=a/','--dst-prefix=b/','--binary','HEAD','--')}
+    $candidateDiff=Invoke-FactoryNativeProcess git ($diffArgs+@($Item.result.changedFiles)) -TimeoutSeconds 60
+    if($candidateDiff.exitCode -or (Get-FactoryTextSha256 ($candidateDiff.stdout+"`n")) -cne [string]$Item.result.patchHash){throw 'Candidate worktree no longer matches its immutable patch.'}
+}
+
+function Get-FactoryIncidentCleanMain {
+    param([string]$Repository)
+    $branch=Invoke-FactoryNativeProcess git @('-C',$Repository,'branch','--show-current') -TimeoutSeconds 30
+    $status=Invoke-FactoryNativeProcess git @('-C',$Repository,'status','--porcelain=v1','--untracked-files=all') -TimeoutSeconds 30
+    $head=Invoke-FactoryNativeProcess git @('-C',$Repository,'rev-parse','HEAD') -TimeoutSeconds 30
+    if($branch.exitCode -or $branch.stdout -cne 'main' -or $status.exitCode -or $status.stdout.Trim() -or $head.exitCode -or $head.stdout -cnotmatch '^[a-f0-9]{40}$'){throw 'Automatic installation requires a clean Factory main checkout.'}
+    return $head.stdout
+}
+
+function Reset-FactoryIncidentForNewBase {
+    # Called under the queue mutex only for an explicitly retried stale installation.
+    param($Item,$Policy)
+    $installation=$Item.installation
+    if($installation.status -cne 'failed' -or $installation.attemptId -cne $Item.attemptId -or
+        $installation.patchHash -cne $Item.result.patchHash -or -not $Item.reviewApprovedAt -or
+        -not (Test-FactorySamePath $Item.sourceRepository $Policy.sourceRepository)){
+        throw 'Stale installation does not match the reviewed attempt.'
+    }
+    Assert-FactoryIncidentCandidateIntegrity $Item
+    $originalHead=Invoke-FactoryNativeProcess git @('-C',$Item.worktree,'rev-parse','HEAD') -TimeoutSeconds 30
+    if($originalHead.exitCode -or $originalHead.stdout -cne $Item.baseCommit){throw 'Reviewed candidate base has changed.'}
+    $source=$Policy.sourceRepository
+    $head=Get-FactoryIncidentCleanMain $source
+    $ancestor=Invoke-FactoryNativeProcess git @('-C',$source,'merge-base','--is-ancestor',$Item.baseCommit,$head) -TimeoutSeconds 30
+    $changed=Invoke-FactoryNativeProcess git (@('-C',$source,'diff','--name-only','--no-renames',$Item.baseCommit,$head,'--')+@($Item.result.changedFiles)) -TimeoutSeconds 30
+    if($ancestor.exitCode -or $changed.exitCode -or ($changed.stdout -split '\r?\n') -cnotcontains $installation.stalePath){
+        throw 'Retry requires an advance of Factory main in the mismatched candidate path.'
+    }
+    $check=Invoke-FactoryNativeProcess git @('-C',$source,'apply','--cached','--check',$Item.result.patchPath) -TimeoutSeconds 60
+    if($check.exitCode){throw 'Candidate patch conflicts with current Factory main.'}
+
+    $previous=[pscustomobject]@{
+        attemptId=$Item.attemptId;baseCommit=$Item.baseCommit;worktree=$Item.worktree;result=$Item.result
+        installation=$installation;reviews=@($Item.reviews);reviewApprovedAt=$Item.reviewApprovedAt
+        reviewRequest=$Item.reviewRequest;validationReceiptPath=$Item.validationReceiptPath
+    }
+    Set-FactoryProperty $Item 'reviewHistory' @(@(Get-FactoryNestedValue $Item 'reviewHistory' @())+@($previous))
+    Set-FactoryProperty $Item 'replayAttemptId' $Item.attemptId
+    foreach($key in 'installation','reviewApprovedAt','reviewRequest','candidateProduced','validationProgress','validationReceiptPath'){
+        $Item.PSObject.Properties.Remove($key)
+    }
+    $Item.baseCommit=$head
+    $Item.reviews=@();$Item.result=$null;$Item.error='';$Item.worktree='';$Item.runner=$null;$Item.attemptId=''
+}
+
 function Invoke-FactoryIncidentRepair {
     param([string]$RuntimeHome, [string]$Id='', [scriptblock]$RepairInvoker, [scriptblock]$ValidationInvoker)
     $paths=Get-FactoryIncidentPaths $RuntimeHome
@@ -394,7 +449,20 @@ function Invoke-FactoryIncidentRepair {
         Write-FactoryJsonAtomic $inputFile @{incidentId=$item.id;baseCommit=$item.baseCommit;report=$item.report;reworkFeedback=@(Get-FactoryNestedValue $item 'reworkFeedback' @())}
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../resources/incident-result.schema.json') -Destination $schemaFile
         $request=[pscustomobject]@{worktree=$item.worktree;inputFile=$inputFile;resultFile=$resultFile;schemaFile=$schemaFile;incident=$item}
-        if ($null -ne $RepairInvoker) { $null=& $RepairInvoker $request }
+        $replayId=Get-FactoryNestedValue $item 'replayAttemptId'
+        if ($replayId) {
+            # Reapply only the immutable patch. Validation and review below are the
+            # same as for a new repair, with a new worktree and attempt identity.
+            $previous=$item.reviewHistory[-1]
+            if($previous.attemptId -cne $replayId -or (Get-FactoryIncidentCleanMain $item.sourceRepository) -cne $item.baseCommit){
+                throw 'Factory main or the previous attempt changed before candidate rebuild.'
+            }
+            Assert-FactoryIncidentCandidateIntegrity $previous
+            $apply=Invoke-FactoryNativeProcess git @('-C',$item.worktree,'apply','--index',$previous.result.patchPath) -TimeoutSeconds 60
+            if($apply.exitCode){throw 'Candidate patch could not be reapplied on the new base.'}
+            Write-FactoryJsonAtomic $resultFile @{version=1;status='candidate';summary="Reapplied attempt $replayId on current Factory main. $($previous.result.summary)"}
+        }
+        elseif ($null -ne $RepairInvoker) { $null=& $RepairInvoker $request }
         else {
             . (Join-Path $PSScriptRoot 'codex-runtime.ps1')
             $command=Resolve-FactoryCodexCommand -ExplicitCommand ([string]$policy.codexCommand)
@@ -483,6 +551,7 @@ Return the requested JSON result: candidate, not-a-factory-defect, or needs-huma
             $patchPath=Join-Path $jobDir 'candidate.patch'
             [IO.File]::WriteAllText($patchPath,$diff.stdout+"`n",(New-Object Text.UTF8Encoding($false)))
             $patchHash=(Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if($replayId -and $patchHash -ceq $previous.result.patchHash){throw 'Rebuilt candidate did not produce a new patch hash.'}
         } elseif ($changed.Count) { throw 'Non-candidate diagnosis changed source files; inspect the retained worktree.' }
         $outcome=[pscustomobject]@{status=$(if($answer.status -eq 'candidate'){'ready-for-review'}else{$answer.status});summary=(Protect-FactoryIncidentText ([string]$answer.summary));patchPath=$patchPath;patchHash=$patchHash;patchFormat='git-standard-prefix-v1';changedFiles=$changed;validation=$tests;completedAt=Get-FactoryUtcTimestamp;installed=$false}
         Write-FactoryJsonAtomic (Join-Path $jobDir 'receipt.json') $outcome
@@ -496,6 +565,8 @@ Return the requested JSON result: candidate, not-a-factory-defect, or needs-huma
         $current.result=$outcome;$current.error=$errorText
         $current.status=if($null -ne $outcome){$outcome.status}else{'failed'}
         if($current.status -eq 'ready-for-review'){
+            $current.PSObject.Properties.Remove('replayAttemptId')
+            $current.PSObject.Properties.Remove('reviewApprovedAt')
             Set-FactoryProperty $current 'reviews' @()
             Set-FactoryProperty $current 'reviewRequest' ([ordered]@{version=1;attemptId=$item.attemptId;patchHash=$outcome.patchHash;requestedAt=(Get-FactoryUtcTimestamp);origins=@($current.origins|ForEach-Object {$_.projectKey})})
         }
@@ -1242,7 +1313,7 @@ function Submit-FactoryIncidentReview {
             }
         }else{
             $required=@($item.origins|ForEach-Object {$_.projectKey}|Sort-Object -Unique)
-            $approved=@($item.reviews|Where-Object verdict -eq 'approved'|ForEach-Object {$_.projectKey}|Sort-Object -Unique)
+            $approved=@($item.reviews|Where-Object { $_.verdict -ceq 'approved' -and $_.attemptId -ceq $attemptId -and $_.patchHash -ceq $hash }|ForEach-Object {$_.projectKey}|Sort-Object -Unique)
             if(@($required|Where-Object {$approved -cnotcontains $_}).Count -eq 0){
                 Set-FactoryProperty $item 'reviewApprovedAt' (Get-FactoryUtcTimestamp)
                 $install=[bool](Get-FactoryNestedValue $policy 'autoInstall' $false)
@@ -1262,7 +1333,7 @@ function Install-FactoryIncidentCandidate {
     if($null -eq $policy -or -not [bool](Get-FactoryNestedValue $policy 'autoInstall' $false)){throw 'Automatic incident installation is disabled.'}
     $paths=Get-FactoryIncidentPaths $RuntimeHome
     $installMutex=Enter-FactoryMutex ($paths.mutex+'-install')
-    $item=$null;$installWorktree=''
+    $item=$null;$installWorktree='';$stalePath=''
     try{
         $queueMutex=Enter-FactoryMutex $paths.mutex
         try{
@@ -1279,20 +1350,13 @@ function Install-FactoryIncidentCandidate {
         }finally{Exit-FactoryMutex $queueMutex}
         try{
             $patch=[string]$item.result.patchPath
-            if(-not (Test-Path -LiteralPath $patch -PathType Leaf) -or (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToLowerInvariant() -cne [string]$item.result.patchHash){throw 'Candidate patch no longer matches its validation receipt.'}
-            $diffArgs=@('-C',$item.worktree,'diff','--binary','HEAD','--')
-            if([string](Get-FactoryNestedValue $item.result 'patchFormat') -ceq 'git-standard-prefix-v1'){$diffArgs=@('-c','diff.noprefix=false','-C',$item.worktree,'diff','--src-prefix=a/','--dst-prefix=b/','--binary','HEAD','--')}
-            $candidateDiff=Invoke-FactoryNativeProcess git ($diffArgs+@($item.result.changedFiles)) -TimeoutSeconds 60
-            if($candidateDiff.exitCode -or (Get-FactoryTextSha256 ($candidateDiff.stdout+"`n")) -cne [string]$item.result.patchHash){throw 'Candidate worktree no longer matches its immutable patch.'}
-            $branch=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'branch','--show-current') -TimeoutSeconds 30
-            $sourceStatus=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'status','--porcelain=v1','--untracked-files=all') -TimeoutSeconds 30
-            $sourceHead=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
-            if($branch.exitCode -or $branch.stdout -cne 'main' -or $sourceStatus.exitCode -or $sourceStatus.stdout.Trim() -or $sourceHead.exitCode){throw 'Automatic installation requires a clean Factory main checkout.'}
+            Assert-FactoryIncidentCandidateIntegrity $item
+            $sourceHead=Get-FactoryIncidentCleanMain $policy.sourceRepository
             # Keep Git's administrative path below Windows MAX_PATH even when
             # the shared runtime home itself is nested deeply.
             $installWorktree=Join-Path $paths.root ('worktrees/i-'+(Get-FactoryTextSha256 "$Id/$($item.attemptId)").Substring(0,24))
             if(Test-Path -LiteralPath $installWorktree){throw 'An installation worktree already exists; inspect it before retry.'}
-            $created=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'worktree','add','--detach',$installWorktree,$sourceHead.stdout) -TimeoutSeconds 120
+            $created=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'worktree','add','--detach',$installWorktree,$sourceHead) -TimeoutSeconds 120
             if($created.exitCode){throw 'Cannot create isolated installation worktree.'}
             $check=Invoke-FactoryNativeProcess git @('-C',$installWorktree,'apply','--check',$patch) -TimeoutSeconds 60
             if($check.exitCode){throw 'Candidate patch conflicts with current Factory main.'}
@@ -1304,7 +1368,11 @@ function Install-FactoryIncidentCandidate {
                 if(Test-Path -LiteralPath $candidateFile){
                     $candidateBlob=Invoke-FactoryNativeProcess git @('-C',$item.worktree,'hash-object','--path',$filePath,$filePath) -TimeoutSeconds 30
                     $integratedBlob=Invoke-FactoryNativeProcess git @('-C',$installWorktree,'hash-object','--path',$filePath,$filePath) -TimeoutSeconds 30
-                    if($candidateBlob.exitCode -or $integratedBlob.exitCode -or $candidateBlob.stdout -cne $integratedBlob.stdout){throw "Integrated file differs from the reviewed candidate: $filePath"}
+                    if($candidateBlob.exitCode -or $integratedBlob.exitCode){throw "Cannot verify the integrated file: $filePath"}
+                    if($candidateBlob.stdout -cne $integratedBlob.stdout){
+                        if($sourceHead -cne $item.baseCommit){$stalePath=$filePath}
+                        throw "Integrated file differs from the reviewed candidate: $filePath"
+                    }
                 }elseif(Test-Path -LiteralPath $integratedFile){throw "Reviewed candidate deletion was not preserved: $filePath"}
             }
             $changed=@($item.result.changedFiles)
@@ -1336,9 +1404,7 @@ function Install-FactoryIncidentCandidate {
             if(Test-Path -LiteralPath (Join-Path $policy.sourceRepository 'maintenance/public_snapshot.py') -PathType Leaf){
                 Assert-FactoryIncidentPublicMirrorSnapshot -Repository $installWorktree -TimeoutSeconds ([int]$policy.timeoutSeconds) -Required
             }
-            $headAgain=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
-            $statusAgain=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'status','--porcelain=v1','--untracked-files=all') -TimeoutSeconds 30
-            if($headAgain.exitCode -or $headAgain.stdout -cne $sourceHead.stdout -or $statusAgain.exitCode -or $statusAgain.stdout.Trim()){throw 'Factory main changed during installation validation.'}
+            if((Get-FactoryIncidentCleanMain $policy.sourceRepository) -cne $sourceHead){throw 'Factory main changed during installation validation.'}
             $originalReportBackup='';$originalReportPath=''
             if($candidateAddsReport){
                 $originalReportPath=Join-Path $policy.sourceRepository $reportRelative
@@ -1375,7 +1441,12 @@ function Install-FactoryIncidentCandidate {
                 $current=Read-FactoryJson (Join-Path $paths.queue "$Id.json")
                 if($current.status -eq 'ready-for-review' -and $current.attemptId -ceq $item.attemptId){
                     $current.status='needs-human';$current.error="Automatic installation requires inspection: $failure"
-                    Set-FactoryProperty $current 'installation' ([ordered]@{status='failed';attemptId=$item.attemptId;patchHash=$item.result.patchHash;worktree=$installWorktree;error=$failure;failedAt=(Get-FactoryUtcTimestamp)})
+                    $failedInstall=[pscustomobject][ordered]@{status='failed';attemptId=$item.attemptId;patchHash=$item.result.patchHash;worktree=$installWorktree;error=$failure;failedAt=(Get-FactoryUtcTimestamp)}
+                    if($stalePath -and [int]$current.attempts -lt [int]$policy.maxAttempts){
+                        Set-FactoryProperty $failedInstall 'stalePath' $stalePath
+                        $current.error+=" Inspect the main advance, then run factory incident retry $Id for a new validated candidate and fresh reviews."
+                    }
+                    Set-FactoryProperty $current 'installation' $failedInstall
                     Write-FactoryJsonAtomic (Join-Path $paths.queue "$Id.json") $current
                     Sync-FactoryIncidentResultAttention $RuntimeHome $current
                 }

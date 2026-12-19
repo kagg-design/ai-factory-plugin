@@ -262,6 +262,33 @@ try {
     Assert-PipelineCi ($saved.status -eq 'approved' -and $saved.approval.planHash -ceq $approved.approval.planHash) 'Waiting for Factory main changed approval.'
     Assert-PipelineCi ((Invoke-CiGit $integrator @('rev-parse', 'HEAD')) -ceq $before -and
         (Invoke-CiGit $remote @('rev-parse', 'refs/heads/main')) -ceq $base) 'Pipeline built or published a candidate excluding the installed repair.'
+
+    # Once the installed repair is upstream, publish from a clean Factory main.
+    # The two source markers above are fixture metadata, outside the test history.
+    $null = Invoke-CiGit $remote @('update-ref', 'refs/heads/main', $installed, $base)
+    $null = Invoke-CiGit $repository @('switch', 'main')
+    [IO.File]::AppendAllText((Join-Path $repository '.git/info/exclude'), "`n/MANIFEST.json`n/factory.ps1`n")
+    $task = New-CiApprovedTask 'source-main'
+    $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
+    $published = Invoke-CiGit $remote @('rev-parse', 'refs/heads/main')
+    $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
+    Assert-PipelineCi ($result.status -eq 'done' -and $published -cne $installed -and
+        (Invoke-CiGit $repository @('rev-parse', 'HEAD')) -ceq $published -and
+        (Test-Path -LiteralPath (Join-Path $repository 'source-main.txt'))) 'Verified publication left Factory main behind.'
+    Assert-PipelineCi ($saved.integration.sourceCheckout.status -eq 'fast-forwarded' -and
+        $saved.integration.sourceCheckout.previousCommit -ceq $installed -and
+        $saved.integration.mergeCommit -ceq $published) 'Cleanup lost the Factory checkout audit.'
+
+    $localFile = Join-Path $repository 'local-only.txt'
+    [IO.File]::WriteAllText($localFile, 'preserve me')
+    $task = New-CiApprovedTask 'source-dirty'
+    $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
+    $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
+    Assert-PipelineCi ($result.status -eq 'done' -and $saved.integration.status -eq 'published' -and
+        $saved.integration.sourceCheckout.status -eq 'pending' -and
+        (Invoke-CiGit $remote @('rev-parse', 'refs/heads/main')) -cne $published -and
+        (Invoke-CiGit $repository @('rev-parse', 'HEAD')) -ceq $published -and
+        [IO.File]::ReadAllText($localFile) -ceq 'preserve me') 'Dirty Factory checkout was updated or invalidated publication.'
 } finally {
     if ($null -eq $previousRuntime) { Remove-Item Env:CLAUDE_FACTORY_HOME -ErrorAction SilentlyContinue }
     else { $env:CLAUDE_FACTORY_HOME = $previousRuntime }

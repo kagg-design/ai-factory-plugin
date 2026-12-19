@@ -108,7 +108,7 @@ function Sync-FactoryAttentionState {
         if (Get-Command Get-FactoryIncidentAttentionEvents -ErrorAction SilentlyContinue) {
             $incidentEvents=@(Get-FactoryIncidentAttentionEvents $Context)
         }
-        $sourceEvents = @(Get-FactorySourcePublicationIssue $Context $Config)
+        $sourceEvents = @(Get-FactorySourcePublicationIssue $Context $Config -State $State)
         $currentEvents = @(Get-FactoryOperatorActionEvents -State $State -Config $Config -StatePath ([string](Get-FactoryNestedValue -Target $Context -Name 'statePath' -Default ''))) + $ciEvents + $rockEvents + $incidentEvents + $sourceEvents
         $previousActive = @((Get-FactoryNestedValue -Target $attention -Name "activeKeys" -Default @()) | ForEach-Object { [string]$_ })
         $currentKeys = New-Object Collections.Generic.List[string]

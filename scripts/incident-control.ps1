@@ -53,7 +53,10 @@ if($Action -eq 'retry'){
     $mutex=Enter-FactoryMutex $paths.mutex
     try{
         $path=Join-Path $paths.queue "$Id.json";$item=Read-FactoryJson $path
-        if($item.status -notin @('failed','interrupted') -or [int]$item.attempts -ge [int]$policy.maxAttempts){throw 'Only an inspected failed/interrupted attempt within the configured budget may be retried.'}
+        if(($item.status -notin @('failed','interrupted') -and -not ($item.status -eq 'needs-human' -and
+            (Get-FactoryNestedValue (Get-FactoryNestedValue $item 'installation') 'stalePath'))) -or
+            [int]$item.attempts -ge [int]$policy.maxAttempts){throw 'Only an inspected failed, interrupted or stale-base attempt within the configured budget may be retried.'}
+        if($item.status -eq 'needs-human'){Reset-FactoryIncidentForNewBase $item $policy}
         $item.status='queued';Write-FactoryJsonAtomic $path $item
     }finally{Exit-FactoryMutex $mutex}
     Start-FactoryIncidentService $incidentHome

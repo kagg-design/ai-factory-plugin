@@ -67,6 +67,77 @@ try {
         $source.pluginRoot = Join-Path $ciTestRoot 'unrelated-plugin'
         Assert-Ci (-not (Get-FactorySourcePublicationIssue $source $config $expectedRef)) 'An ordinary application received a Factory source alert.'
     }
+    & {
+        $source = [pscustomobject]@{ repositoryRoot = $ciTestRoot; pluginRoot = $ciTestRoot
+            projectKey = 'checkout-' + [Guid]::NewGuid().ToString('N'); projectData = Join-Path $ciTestRoot 'checkout' }
+        $config = [pscustomobject]@{ remote = 'origin'; developmentBranch = 'main'; publication = [pscustomobject]@{ mode = 'direct' } }
+        $base = 'a' * 40
+        $published = 'b' * 40
+        $git = @{ head = $base; branch = 'main'; dirty = ''; ancestor = $true; failMerge = $false; merges = @() }
+        function Invoke-FactoryNativeProcess {
+            param($Command, $Arguments, $TimeoutSeconds, $Environment)
+            $code = 0
+            $output = switch ($Arguments[2]) {
+                'rev-parse' { $git.head }
+                'branch' { $git.branch }
+                'status' { $git.dirty }
+                'merge-base' {
+                    if ($Arguments[4] -eq $published) { $code = [int]($git.head -ne $published) }
+                    else { $code = [int](-not $git.ancestor) }
+                }
+                'merge' {
+                    $git.merges += ,$Arguments
+                    if ($git.failMerge) { $code = 1 } else { $git.head = $Arguments[-1] }
+                }
+                'rev-list' { if ($git.head -eq $published) { "0`t0" } else { "0`t2" } }
+                default { throw "Unexpected Git operation: $Arguments" }
+            }
+            [pscustomobject]@{ exitCode = $code; stdout = [string]$output }
+        }
+        foreach ($branch in @('topic', '')) {
+            $git.branch = $branch
+            $pending = Sync-FactorySourceCheckout $source $config $published
+            Assert-Ci ($pending.status -eq 'pending' -and -not $git.merges.Count) 'A different or detached HEAD was updated.'
+        }
+        $git.branch = 'main'
+        $git.dirty = ' M factory.ps1'
+        $pending = Sync-FactorySourceCheckout $source $config $published
+        Assert-Ci ($pending.status -eq 'pending' -and -not $git.merges.Count) 'A tracked local edit did not prevent the fast-forward.'
+        $git.dirty = ''
+        $git.ancestor = $false
+        $pending = Sync-FactorySourceCheckout $source $config $published
+        Assert-Ci ($pending.status -eq 'pending' -and -not $git.merges.Count) 'A concurrent local commit was overwritten.'
+        $git.ancestor = $true
+        $git.failMerge = $true
+        $pending = Sync-FactorySourceCheckout $source $config $published
+        Assert-Ci ($pending.status -eq 'pending' -and $git.merges.Count -eq 1) 'A failed fast-forward lost its manual recovery.'
+        $audit = [pscustomobject]@{ status = 'published'; publishedAt = Get-FactoryUtcTimestamp; mergeCommit = $published; sourceCheckout = $pending }
+        $state = [pscustomobject]@{ tasks = @([pscustomobject]@{ id = 'source'; status = 'done'; integration = $audit }); active = $false; paused = $false }
+        $first = Sync-FactoryAttentionState $source $state $config
+        $repeat = Sync-FactoryAttentionState $source $state $config
+        $notices = @(Get-FactoryClaudeDeliverableEvents $repeat | Where-Object kind -eq 'factory-source-publication')
+        Assert-Ci ($notices.Count -eq 1 -and $first.revision -eq $repeat.revision -and $notices[0].humanDecision -and
+            $notices[0].includeInDefaultWait -and $notices[0].reason.Contains("git merge --ff-only $published") -and
+            $notices[0].command -notmatch 'merge') 'Expected one operator notice pinned to the published SHA.'
+        Assert-Ci (-not (Get-FactorySourcePublicationIssue $source $config $published)) 'A pending checkout blocked direct publication.'
+        $git.failMerge = $false
+        $updated = Sync-FactorySourceCheckout $source $config $published
+        Assert-Ci ($updated.status -eq 'fast-forwarded' -and $updated.previousCommit -ceq $base -and $git.head -ceq $published -and
+            $git.merges.Count -eq 2 -and $git.merges[1] -contains '--ff-only' -and
+            $git.merges[1] -contains '--no-overwrite-ignore' -and $git.merges[1] -contains '--no-autostash') 'The exact published SHA was not safely fast-forwarded.'
+        Assert-Ci ((Sync-FactorySourceCheckout $source $config $published).status -eq 'current' -and $git.merges.Count -eq 2) 'An up-to-date checkout was merged again.'
+        $clear = Sync-FactoryAttentionState $source $state $config
+        Assert-Ci (-not $clear.activeKeys.Count -and -not $clear.events[0].includeInDefaultWait) 'Recovered checkout still prompted the operator.'
+        $git.head = $base
+        $config.publication.mode = 'pr'
+        Assert-Ci (-not (Sync-FactorySourceCheckout $source $config $published) -and $git.merges.Count -eq 2) 'PR delivery updated the local checkout.'
+        $config.publication.mode = 'direct'
+        $config.developmentBranch = 'develop'
+        Assert-Ci (-not (Sync-FactorySourceCheckout $source $config $published) -and $git.merges.Count -eq 2) 'A different development branch updated main.'
+        $config.developmentBranch = 'main'
+        $source.pluginRoot = Join-Path $ciTestRoot 'other'
+        Assert-Ci (-not (Sync-FactorySourceCheckout $source $config $published) -and $git.merges.Count -eq 2) 'An application checkout was updated.'
+    }
     $sha = 'a' * 40; $nextSha = 'b' * 40
     $task = [pscustomobject]@{ id = 'local:ci-test'; title = 'Targeted worker / full go' }
     Assert-Ci (-not (Get-FactoryCiStatus $ciContext).blocked) 'An absent journal blocked existing projects.'

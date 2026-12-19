@@ -2799,21 +2799,97 @@ function Get-FactoryIntegrationPlanHash {
     }
 }
 
-function Get-FactorySourcePublicationIssue {
-    param($Context, $Target, [string]$BaseCommit = '')
+function Test-FactorySourcePublicationTarget {
+    param($Context, $Target)
 
-    if (([string](Get-FactoryNestedValue $Target 'developmentBranch')).Trim() -cne 'main') { return }
+    if (([string](Get-FactoryNestedValue $Target 'developmentBranch')).Trim() -cne 'main') { return $false }
     $root = [string](Get-FactoryNestedValue $Context 'repositoryRoot')
-    if (-not $root) { return }
+    if (-not $root) { return $false }
     $plugin = [string](Get-FactoryNestedValue $Context 'pluginRoot')
     if (-not $plugin -or -not (Test-FactorySamePath $root $plugin)) {
         # An installed copy can also manage the Factory source repository.
         $manifest = Join-Path $root 'MANIFEST.json'
-        if (-not [IO.File]::Exists((Join-Path $root 'factory.ps1')) -or -not [IO.File]::Exists($manifest)) { return }
-        try { if ((Read-FactoryJson $manifest).name -cne 'ai-factory-plugin') { return } }
-        catch { return }
+        if (-not [IO.File]::Exists((Join-Path $root 'factory.ps1')) -or -not [IO.File]::Exists($manifest)) { return $false }
+        try { if ((Read-FactoryJson $manifest).name -cne 'ai-factory-plugin') { return $false } }
+        catch { return $false }
     }
-    if ((Get-FactoryPublicationMode $Target) -ne 'direct') { return }
+    return (Get-FactoryPublicationMode $Target) -eq 'direct'
+}
+
+function Sync-FactorySourceCheckout {
+    param($Context, $Target, [string]$PublishedCommit)
+
+    if (-not (Test-FactorySourcePublicationTarget $Context $Target)) { return }
+    $root = [string]$Context.repositoryRoot
+    $checkout = [pscustomobject]@{ status = 'pending'; previousCommit = ''; reason = 'Could not verify local Factory main.' }
+    function Invoke-CheckoutGit {
+        param([string[]]$Arguments)
+        $result = Invoke-FactoryNativeProcess git (@('-C', $root) + $Arguments) -TimeoutSeconds 120 -Environment @{ GIT_NO_LAZY_FETCH = '1' }
+        if ($result.exitCode -ne 0) { throw $checkout.reason }
+        return [string]$result.stdout
+    }
+
+    # Publication is already verified. Any local failure is operator work and
+    # must not turn a successful push into a failed or retryable publication.
+    try {
+        if ($PublishedCommit -cnotmatch '^[a-f0-9]{40}$') { return $checkout }
+        $checkout.previousCommit = Invoke-CheckoutGit @('rev-parse', '--verify', 'refs/heads/main')
+        if ($checkout.previousCommit -cnotmatch '^[a-f0-9]{40}$') { return $checkout }
+        $checkout.reason = 'Factory could not confirm a fast-forward from local main.'
+        $null = Invoke-CheckoutGit @('merge-base', '--is-ancestor', $checkout.previousCommit, $PublishedCommit)
+        $checkout.reason = 'Factory found local changes or could not check for them.'
+        if (Invoke-CheckoutGit @('status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none')) { return $checkout }
+        $checkout.reason = 'Factory could not confirm that main was checked out.'
+        if ((Invoke-CheckoutGit @('branch', '--show-current')) -cne 'main') { return $checkout }
+        if ($checkout.previousCommit -ceq $PublishedCommit) {
+            $checkout.status = 'current'
+        } else {
+            $checkout.reason = 'Could not fast-forward the Factory checkout to the verified publication.'
+            $null = Invoke-CheckoutGit @('merge', '--ff-only', '--no-squash', '--no-autostash', '--no-overwrite-ignore', $PublishedCommit)
+            if ((Invoke-CheckoutGit @('rev-parse', '--verify', 'HEAD')) -cne $PublishedCommit -or
+                (Invoke-CheckoutGit @('branch', '--show-current')) -cne 'main') { return $checkout }
+            $checkout.status = 'fast-forwarded'
+        }
+    } catch {
+        # Preserve the failed step without exposing raw Git output.
+        return $checkout
+    }
+    $checkout.reason = ''
+    return $checkout
+}
+
+function Get-FactorySourcePublicationIssue {
+    param($Context, $Target, [string]$BaseCommit = '', $State = $null)
+
+    if (-not (Test-FactorySourcePublicationTarget $Context $Target)) { return }
+    $root = [string]$Context.repositoryRoot
+
+    # Only attention/status supply state. A skipped checkout update must never
+    # become a new publication gate or fire during the push/verification window.
+    if ($null -ne $State) {
+        $latest = $null
+        foreach ($task in $State.tasks) {
+            $audit = Get-FactoryNestedValue $task 'integration'
+            if (-not (Get-FactoryNestedValue $audit 'sourceCheckout') -or $audit.status -ne 'published') { continue }
+            if ($null -eq $latest -or $audit.publishedAt -gt $latest.publishedAt) { $latest = $audit }
+        }
+        if ($latest -and $latest.sourceCheckout.status -eq 'pending' -and $latest.mergeCommit -cmatch '^[a-f0-9]{40}$') {
+            $sha = [string]$latest.mergeCommit
+            try {
+                $included = Invoke-FactoryNativeProcess git @('-C', $root, 'merge-base', '--is-ancestor', $sha, 'refs/heads/main') `
+                    -TimeoutSeconds 5 -Environment @{ GIT_NO_LAZY_FETCH = '1' }
+            } catch { $included = $null }
+            if ($null -eq $included -or $included.exitCode -ne 0) {
+                return [pscustomobject]@{
+                    kind = 'factory-source-publication'; taskId = $null; title = 'Factory source checkout'
+                    status = 'checkout-pending'; identity = $sha; audience = 'orchestrator'; occurredAt = $latest.publishedAt
+                    aiActionable = $true; humanDecision = $true; includeInDefaultWait = $true
+                    reason = "$($latest.sourceCheckout.reason) Review local changes and reconcile any divergence first. Only the operator may run git merge --ff-only $sha on a clean Factory main checkout."
+                    command = 'git status --short --branch'
+                }
+            }
+        }
+    }
 
     # Attention uses the local tracking ref. Publication compares the exact
     # fetched base, including when a repair lands during candidate checks.

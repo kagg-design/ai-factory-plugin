@@ -562,6 +562,8 @@ try {
     $integrationAudit.mergeCommit = $publishedDevelopment
     Set-FactoryProperty -Target $integrationAudit -Name "publishedAt" -Value (Get-FactoryUtcTimestamp)
     Set-FactoryProperty -Target $integrationAudit -Name "summary" -Value "Approved commit was published to $remote/$developmentBranch after its integration checks passed."
+    $sourceCheckout = Sync-FactorySourceCheckout $context $plan $publishedDevelopment
+    if ($sourceCheckout) { Set-FactoryProperty $integrationAudit 'sourceCheckout' $sourceCheckout }
 
     if (-not $developmentOnly) {
         $currentStage = "production"

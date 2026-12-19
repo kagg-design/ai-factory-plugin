@@ -273,6 +273,17 @@ Failed/interrupted jobs never retry themselves. Retry requires an available
 attempt budget; a running reservation excludes other repair jobs across projects.
 When no event is queued, no model is called. No Runtime directory is cleaned.
 
+If a reviewed patch applies cleanly but an independent edit to the same file
+changes its final content, installation stops before updating main. Inspect
+`factory incident status ID`. With `installation.stalePath` and an attempt left,
+run `factory incident retry ID` on a clean Factory main. The controller checks
+the original patch and worktree, verifies the advance in that path and keeps
+the old reviews and failed installation in `reviewHistory`. The next attempt
+reapplies the patch in a fresh worktree and runs native validation without a
+model call. With auto-dispatch disabled, run `factory incident run ID`.
+Every origin must approve the replacement attempt and patch hash. A conflict,
+altered candidate or exhausted budget still requires inspection.
+
 `tests/factory-incidents.tests.ps1` exercises shared deduplication, concurrent
 reservation, a real isolated Git diff and native PowerShell regression, failed
 tests despite model success, protected paths, no automatic install, origin
