@@ -143,7 +143,7 @@ function Invoke-PipelineMerge {
         if ([int]$merge.exitCode -ne 0) {
             $conflicts = [string](Invoke-FactoryNativeProcess -Command "git" -Arguments @("-C", $Worktree, "diff", "--name-only", "--diff-filter=U")).stdout
             $null = Invoke-FactoryNativeProcess -Command "git" -Arguments @("-C", $Worktree, "merge", "--abort")
-            $detail = if ($conflicts) { " Conflicts: $($conflicts -replace '[\r\n]+', ', ')." } else { " $([string]$merge.output)" }
+            $detail = if ($conflicts) { " conflict in $($conflicts -replace '[\r\n]+', ', ')." } else { " $([string]$merge.output)" }
             throw "$Label merge failed.$detail"
         }
     } finally {
@@ -242,6 +242,92 @@ function Close-PipelineCheckSet {
     }
 }
 
+function Assert-PipelineApproval {
+    param([string]$ExpectedStatus)
+
+    $current = Get-FactoryTask (Read-FactoryJson $context.statePath) $TaskId
+    if ($current.status -cne $ExpectedStatus -or $current.commit -cne $taskCommit -or
+        [string](Get-FactoryNestedValue $current 'runId') -cne [string](Get-FactoryNestedValue $task 'runId') -or
+        (Get-FactoryPublicationMode $config $current) -ne 'direct' -or (Get-FactoryNestedValue $current 'pr') -or
+        $current.branch -cne $task.branch -or $current.worktree -cne $task.worktree -or
+        (Get-FactoryNestedValue $current.workerResult 'commit') -cne $taskCommit -or
+        ($current.approval | ConvertTo-Json -Depth 20 -Compress) -cne $approvalSnapshot -or
+        (Get-FactoryPublicationReviewHash $current) -cne $reviewHash -or
+        (Assert-FactoryIntegrationPlan $current.review.integrationPlan $TaskId $taskCommit) -cne $planHash) {
+        throw 'Task run, review or approval changed before publication. Run review again.'
+    }
+    $head = Invoke-PipelineGit $current.worktree @('rev-parse','HEAD') 'Cannot verify final worker HEAD'
+    $branch = Invoke-PipelineGit $current.worktree @('branch','--show-current') 'Cannot verify final worker branch'
+    $dirty = Invoke-PipelineGit $current.worktree @('status','--porcelain') 'Cannot verify final worker checkout'
+    if ($head -cne $taskCommit -or $branch -cne $task.branch -or $dirty) {
+        throw 'Worker checkout changed before publication. Run review again.'
+    }
+}
+
+function Get-PipelineTips {
+    $null = Invoke-PipelineGit $repositoryRoot (@('fetch', $remote) + $pipelineBranches) 'Could not refresh pipeline branches'
+    $development = Invoke-PipelineGit $repositoryRoot @('rev-parse',"refs/remotes/$remote/$developmentBranch") 'Cannot resolve development'
+    $production = if ($developmentOnly) { '' } else {
+        Invoke-PipelineGit $repositoryRoot @('rev-parse',"refs/remotes/$remote/$productionBranch") 'Cannot resolve production'
+    }
+    return [pscustomobject]@{ development = $development; production = $production }
+}
+
+function Confirm-PipelineAdvance {
+    param([string]$Branch, [string]$Approved, [string]$Actual, [string]$Previous, [string]$Source)
+
+    if ($Actual -ceq $Previous -and $Actual -ceq $Approved) { return }
+    $advance = Get-FactoryPublicationAdvance $repositoryRoot $task $plan $Branch $Approved $Actual $Previous
+    Set-FactoryProperty $advance 'attempt' $advanceRound
+    if ($Actual -cne $Previous) { $advances.Add($advance) }
+    if ($advance.overlappingPaths.Count) {
+        # Explain an actual merge conflict as well as a shared path, without
+        # staging an unapproved merge or relying on Git's translated messages.
+        $probe = Invoke-FactoryNativeProcess git @('-C',$repositoryRoot,'merge-tree','--write-tree','--name-only','--no-messages','-z',$Actual,$Source) -TimeoutSeconds 30
+        if ($probe.exitCode -eq 1) {
+            $conflicts = @($probe.stdout.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries) | Select-Object -Skip 1)
+            if ($conflicts.Count) { $advance.reason += ". conflict in $($conflicts -join ', ')" }
+        }
+    }
+    if ($advance.reason) {
+        throw "Remote branch tips moved after review. $Branch $($advance.reason). Run sync and review again before go."
+    }
+    if ($advanceRound -gt 3) {
+        $advance.reason = 'limit of 3 clean base advances per GO exceeded'
+        $target = if ($Branch -ceq $developmentBranch) { 'Development' } else { 'Production' }
+        throw "$target moved while publication checks were running. $Branch $($advance.reason). Run sync and review again."
+    }
+    return $advance
+}
+
+function Set-PipelineAdvanceAudit {
+    param($Audit)
+
+    if ($null -eq $Audit -or -not $advances.Count) { return }
+    Set-FactoryProperty $Audit 'baseAdvances' $advances.ToArray()
+    Set-FactoryProperty $Audit 'approvedAt' (Get-FactoryNestedValue $approval 'approvedAt')
+}
+
+function Push-PipelineCandidate {
+    param([string]$Worktree, [string]$Branch, [string]$Candidate, [string]$Base)
+
+    if ((Invoke-PipelineGit $Worktree @('rev-parse','HEAD') 'Cannot verify the tested candidate') -cne $Candidate) {
+        throw "Tested candidate changed before push to $Branch."
+    }
+    $run = Invoke-FactoryNativeProcess git @("-C", $Worktree, "push", "--porcelain", $remote, "HEAD:$Branch") -Environment @{ LC_ALL = 'C' }
+    if ($run.exitCode -eq 0) { return }
+    # Only a stale ref rejection can restart checks. Never retry auth, hooks,
+    # transport errors or an ambiguous push that already published this SHA.
+    if ($run.stdout -match '(?m)^!\t[^\t]+\t\[(?:remote )?rejected\] \((?:fetch first|non-fast-forward|failed to update ref)\)') {
+        $fresh = Get-PipelineTips
+        $tip = if ($Branch -ceq $developmentBranch) { $fresh.development } else { $fresh.production }
+        if ($tip -cne $Base -and $tip -cne $Candidate -and -not (Test-PipelineAncestor $repositoryRoot $Candidate $tip)) {
+            return $fresh
+        }
+    }
+    throw "Push to $remote/$Branch was rejected. Inspect the remote and publication permissions."
+}
+
 function Get-PipelineSourceWait {
     param([string]$BaseCommit)
 
@@ -251,6 +337,7 @@ function Get-PipelineSourceWait {
         $audit = if ($integrationAudit) { $integrationAudit } else {
             [pscustomobject]@{ status = 'source-unpublished'; taskCommit = $taskCommit; baseCommit = $BaseCommit }
         }
+        Set-PipelineAdvanceAudit $audit
         Update-PipelineTask -Status 'approved' -ErrorText $issue.reason -IntegrationValue $audit -ProductionValue $productionAudit `
             -ExpectedStatuses @('integrating') -ExpectedPlanHash $planHash
     }
@@ -334,6 +421,7 @@ $integrationAudit = $null
 $productionAudit = $null
 $cleanupAudit = $null
 $script:LastCheckResults = @()
+$advances = [Collections.Generic.List[object]]::new()
 if ((Get-FactoryPublicationMode $config $task) -ne 'direct') { throw 'Direct integration requires a direct task.' }
 $mayUpdateState = [string]$task.status -eq "approved"
 $claimAttempted = $false
@@ -355,6 +443,11 @@ try {
     $planHash = Assert-FactoryIntegrationPlan -Plan $plan -TaskId $TaskId -Commit $taskCommit
     if ($null -eq $approval -or [string]$approval.commit -ne $taskCommit -or [string]$approval.planHash -ne $planHash) {
         throw "Task '$TaskId' approval does not match its immutable review plan."
+    }
+    $approvalSnapshot = $approval | ConvertTo-Json -Depth 20 -Compress
+    $reviewHash = Get-FactoryPublicationReviewHash $task
+    if ($approval.PSObject.Properties['reviewHash'] -and $approval.reviewHash -cne $reviewHash) {
+        throw "Task '$TaskId' review or reviewer changed after GO. Run review again."
     }
     $productionBranch = ([string]$plan.productionBranch).Trim()
     $ciRepository = Get-FactoryCiRepository -Context $context -Config $config -Remote ([string]$plan.remote)
@@ -419,173 +512,187 @@ try {
     $repositoryRoot = [string]$context.repositoryRoot
     $pipelineBranches = @($developmentBranch)
     if (-not $developmentOnly) { $pipelineBranches += $productionBranch }
-    $null = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments (@("fetch", $remote) + $pipelineBranches) -Failure "Could not fetch pipeline branches"
-    $remoteDevelopment = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("rev-parse", "$remote/$developmentBranch") -Failure "Cannot resolve development branch"
-    $remoteProduction = if ($developmentOnly) { "" } else { Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("rev-parse", "$remote/$productionBranch") -Failure "Cannot resolve production branch" }
-    if ($remoteDevelopment -ne [string]$plan.developmentBase -or (-not $developmentOnly -and $remoteProduction -ne [string]$plan.productionBase)) {
-        throw "Remote branch tips moved after review. Run sync and review again before go."
+    $advanceRound = 0
+    $remoteDevelopment = [string]$plan.developmentBase
+    $remoteProduction = [string]$plan.productionBase
+    # A CI, merge-gate or source wait can resume the same GO on another tick.
+    $prior = Get-FactoryNestedValue $task 'integration'
+    if ((Get-FactoryNestedValue $prior 'approvedAt') -and $prior.approvedAt -ceq $approval.approvedAt) {
+        foreach ($entry in @(Get-FactoryNestedValue $prior 'baseAdvances' @())) {
+            if ($entry.taskCommit -cne $taskCommit -or $entry.planHash -cne $planHash) { throw 'Advance audit does not match approval.' }
+            $advances.Add($entry)
+            $advanceRound = [Math]::Max($advanceRound, [int]$entry.attempt)
+            if ($entry.branch -ceq $developmentBranch) { $remoteDevelopment = $entry.actualBase }
+            if ($entry.branch -ceq $productionBranch) { $remoteProduction = $entry.actualBase }
+        }
     }
-    $sourceWait = Get-PipelineSourceWait $remoteDevelopment
-    if ($sourceWait) { $sourceWait | ConvertTo-Json -EscapeHandling EscapeHtml; return }
+    $tips = Get-PipelineTips
 
     $dependencyLogDirectory = Join-Path $context.sessionsPath 'dependency-logs'
-    $integrator = Reset-PipelineWorktree -RepositoryRoot $repositoryRoot -WorktreeRoot ([string]$context.worktreeRoot) -Scope integrator -BaseCommit $remoteDevelopment -Config $config -LogDirectory $dependencyLogDirectory
-    $integrationMessage = New-PipelineMergeMessage -Task $task -TaskCommit $taskCommit -TargetBranch $developmentBranch
-    $integrationMerge = Invoke-PipelineMerge -Worktree $integrator -Commit $taskCommit -Label "Development" -Message $integrationMessage
-    $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $integrator -LogDirectory $dependencyLogDirectory)
-    $release = $null
-    $releaseMerge = ""
-    if (-not $developmentOnly) {
-        $productionSource = if ([string]$plan.productionMode -eq "task-only") { $taskCommit } else { $integrationMerge }
-        $currentStage = "production"
-        $release = Reset-PipelineWorktree -RepositoryRoot $repositoryRoot -WorktreeRoot ([string]$context.worktreeRoot) -Scope release -BaseCommit $remoteProduction -Config $config -LogDirectory $dependencyLogDirectory
-        $promoting = if ([string]$plan.productionMode -eq "task-only") {
-            "this task's commit only"
+    $releaseAttempts = 0
+    while ($true) {
+        $script:LastCheckResults = @()
+        $currentStage = if ($developmentPublished) { 'production' } else { 'integration' }
+        Assert-PipelineApproval $(if ($developmentPublished) { 'production' } else { 'integrating' })
+        if (-not $developmentPublished) {
+            $sourceWait = Get-PipelineSourceWait $tips.development
+            if ($sourceWait) { $sourceWait | ConvertTo-Json -EscapeHandling EscapeHtml; return }
+        } elseif ($tips.development -cne $integrationMerge) {
+            throw 'Development moved after its tested candidate was published; production was not pushed.'
+        }
+        if ((-not $developmentPublished -and $tips.development -cne $remoteDevelopment) -or $tips.production -cne $remoteProduction) {
+            $advanceRound++
+        }
+
+        if (-not $developmentPublished) {
+            $devAdvance = Confirm-PipelineAdvance $developmentBranch $plan.developmentBase $tips.development $remoteDevelopment $taskCommit
+            $remoteDevelopment = $tips.development
+            $integrator = Reset-PipelineWorktree $repositoryRoot $context.worktreeRoot integrator $remoteDevelopment $config $dependencyLogDirectory
+            $integrationMessage = New-PipelineMergeMessage $task $taskCommit $developmentBranch
+            $integrationMerge = Invoke-PipelineMerge $integrator $taskCommit Development $integrationMessage
+            if ($devAdvance) { $devAdvance.approvalCarriedForward = $true }
+            $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $integrator -LogDirectory $dependencyLogDirectory)
         } else {
-            "$developmentBranch (may include commits from other tasks)"
+            # A late production race cannot authorize a second development push.
+            $integrator = Reset-PipelineWorktree $repositoryRoot $context.worktreeRoot integrator $integrationMerge $config $dependencyLogDirectory
         }
-        $productionMessage = New-PipelineMergeMessage -Task $task -TaskCommit $taskCommit -TargetBranch $productionBranch -Promoting $promoting
-        $releaseMerge = Invoke-PipelineMerge -Worktree $release -Commit $productionSource -Label "Production" -Message $productionMessage
-        $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $release -LogDirectory $dependencyLogDirectory)
-    }
+        if (-not $developmentOnly) {
+            $currentStage = 'production'
+            $productionSource = if ($plan.productionMode -eq 'task-only') { $taskCommit } else { $integrationMerge }
+            $prodAdvance = Confirm-PipelineAdvance $productionBranch $plan.productionBase $tips.production $remoteProduction $productionSource
+            $remoteProduction = $tips.production
+            $release = Reset-PipelineWorktree $repositoryRoot $context.worktreeRoot release $remoteProduction $config $dependencyLogDirectory
+            $promoting = if ($plan.productionMode -eq 'task-only') { "this task's commit only" } else { "$developmentBranch (may include commits from other tasks)" }
+            $productionMessage = New-PipelineMergeMessage $task $taskCommit $productionBranch $promoting
+            $releaseMerge = Invoke-PipelineMerge $release $productionSource Production $productionMessage
+            if ($prodAdvance) { $prodAdvance.approvalCarriedForward = $true }
+            $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $release -LogDirectory $dependencyLogDirectory)
+            $releaseAttempts++
+        }
 
-    $integrationCheckHandle = $null
-    $releaseCheckHandle = $null
-    try {
-        $integrationCheckHandle = Start-PipelineCheckSet -Scope integrator -Worktree $integrator -Commands @($plan.integrationTestCommands)
-        if (-not $developmentOnly) {
-            $releaseCheckHandle = Start-PipelineCheckSet -Scope release -Worktree $release -Commands @($plan.releaseTestCommands)
+        $integrationCheckHandle = $null
+        $releaseCheckHandle = $null
+        try {
+            $integrationCheckHandle = Start-PipelineCheckSet -Scope integrator -Worktree $integrator -Commands @($plan.integrationTestCommands)
+            if (-not $developmentOnly) {
+                $releaseCheckHandle = Start-PipelineCheckSet -Scope release -Worktree $release -Commands @($plan.releaseTestCommands)
+            }
+            $currentStage = "integration"
+            $integrationCheckSet = Complete-PipelineCheckSet -Handle $integrationCheckHandle
+            if (-not $developmentOnly) {
+                $currentStage = "production"
+                $releaseCheckSet = Complete-PipelineCheckSet -Handle $releaseCheckHandle
+            }
+        } finally {
+            Close-PipelineCheckSet -Handle $integrationCheckHandle
+            Close-PipelineCheckSet -Handle $releaseCheckHandle
         }
-        $currentStage = "integration"
-        $integrationCheckSet = Complete-PipelineCheckSet -Handle $integrationCheckHandle
-        if (-not $developmentOnly) {
+        $integrationTests = @($integrationCheckSet.tests)
+        $releaseTests = if ($developmentOnly) { @() } else { @($releaseCheckSet.tests) }
+        if ($developmentPublished) {
+            $integrationAudit.tests = @($integrationTests)
+            $integrationAudit.validatedAt = Get-FactoryUtcTimestamp
+        } else {
+            $integrationAudit = [pscustomobject]@{
+                status = "validated"
+                taskCommit = $taskCommit
+                baseCommit = $remoteDevelopment
+                mergeCommit = $integrationMerge
+                isolatedTestSetup = Get-FactoryNestedValue -Target $integrationCheckSet -Name "setup"
+                tests = @($integrationTests)
+                checksParallel = (-not $developmentOnly)
+                validatedAt = Get-FactoryUtcTimestamp
+            }
+        }
+        Set-PipelineAdvanceAudit $integrationAudit
+        if (-not [bool]$integrationCheckSet.success) {
+            $currentStage = "integration"
+            $script:LastCheckResults = @($integrationTests)
+            $failureMessage = [string]$integrationCheckSet.failure
+            throw $failureMessage
+        }
+        if (-not $developmentOnly -and -not [bool]$releaseCheckSet.success) {
             $currentStage = "production"
-            $releaseCheckSet = Complete-PipelineCheckSet -Handle $releaseCheckHandle
+            $script:LastCheckResults = @($releaseTests)
+            $failureMessage = [string]$releaseCheckSet.failure
+            throw $failureMessage
         }
-    } finally {
-        Close-PipelineCheckSet -Handle $integrationCheckHandle
-        Close-PipelineCheckSet -Handle $releaseCheckHandle
-    }
-    $integrationTests = @($integrationCheckSet.tests)
-    $releaseTests = if ($developmentOnly) { @() } else { @($releaseCheckSet.tests) }
-    $integrationAudit = [pscustomobject]@{
-        status = "validated"
-        taskCommit = $taskCommit
-        baseCommit = $remoteDevelopment
-        mergeCommit = $integrationMerge
-        isolatedTestSetup = Get-FactoryNestedValue -Target $integrationCheckSet -Name "setup"
-        tests = @($integrationTests)
-        checksParallel = (-not $developmentOnly)
-        validatedAt = Get-FactoryUtcTimestamp
-    }
-    if (-not [bool]$integrationCheckSet.success) {
-        $currentStage = "integration"
-        $script:LastCheckResults = @($integrationTests)
-        $failureMessage = [string]$integrationCheckSet.failure
-        throw $failureMessage
-    }
-    if (-not $developmentOnly -and -not [bool]$releaseCheckSet.success) {
-        $currentStage = "production"
-        $script:LastCheckResults = @($releaseTests)
-        $failureMessage = [string]$releaseCheckSet.failure
-        throw $failureMessage
-    }
-    # Enforce the security gate again after native tests, immediately before
-    # publication. Neither scan saves or relays raw scanner output.
-    $currentStage = 'security'
-    $security = Invoke-FactorySecurityCheck -Config $config -Repository ([string]$context.repositoryRoot) -Worktree ([string]$task.worktree)
-    Save-FactoryGateProperty -Context $context -Task $task -Name 'security' -Value $security
-    if ($security.exitCode -ne 0) { throw "Security: $($security.summary)" }
-    $currentStage = 'integration'
-    if (-not $developmentOnly) {
-        $productionAudit = [pscustomobject]@{
-            status = "validated"
-            mode = [string]$plan.productionMode
-            taskCommit = $taskCommit
-            baseCommit = $remoteProduction
-            sourceCommit = $productionSource
-            mergeCommit = $releaseMerge
-            isolatedTestSetup = Get-FactoryNestedValue -Target $releaseCheckSet -Name "setup"
-            tests = @($releaseTests)
-            checksParallel = $true
-            validatedAt = Get-FactoryUtcTimestamp
+        # Enforce the security gate again after native tests, immediately before
+        # publication. Neither scan saves or relays raw scanner output.
+        $currentStage = 'security'
+        $security = Invoke-FactorySecurityCheck -Config $config -Repository ([string]$context.repositoryRoot) -Worktree ([string]$task.worktree)
+        Save-FactoryGateProperty -Context $context -Task $task -Name 'security' -Value $security
+        if ($security.exitCode -ne 0) { throw "Security: $($security.summary)" }
+        $currentStage = 'integration'
+        if (-not $developmentOnly) {
+            $productionAudit = [pscustomobject]@{
+                status = "validated"
+                mode = [string]$plan.productionMode
+                taskCommit = $taskCommit
+                baseCommit = $remoteProduction
+                sourceCommit = $productionSource
+                mergeCommit = $releaseMerge
+                isolatedTestSetup = Get-FactoryNestedValue -Target $releaseCheckSet -Name "setup"
+                tests = @($releaseTests)
+                checksParallel = $true
+                validatedAt = Get-FactoryUtcTimestamp
+            }
         }
-    }
 
-    $null = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments (@("fetch", $remote) + $pipelineBranches) -Failure "Could not refresh tested branch bases"
-    $developmentBeforePush = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("rev-parse", "$remote/$developmentBranch") -Failure "Cannot recheck development before push"
-    $productionBeforePush = if ($developmentOnly) { "" } else { Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("rev-parse", "$remote/$productionBranch") -Failure "Cannot recheck production before push" }
-    if ($developmentBeforePush -ne $remoteDevelopment) {
-        $currentStage = "integration"
-        $script:LastCheckResults = @($integrationTests)
-        throw "Development moved while publication checks were running. Run sync and review again."
-    }
-    if (-not $developmentOnly -and $productionBeforePush -ne $remoteProduction) {
-        $currentStage = "production"
-        $script:LastCheckResults = @($releaseTests)
-        throw "Production moved while parallel checks were running. Run review again."
-    }
+        if (-not $developmentPublished) {
+            # Checks may have taken minutes. Refresh failure evidence, but never wait
+            # for a workflow to finish. Preserve approval when a prior push has gone red.
+            if (-not (Test-FactoryMergeGate -Context $context -Config $config -Task $task)) {
+                Update-PipelineTask -Status 'approved' -ErrorText '' -IntegrationValue $integrationAudit -ProductionValue $productionAudit
+                [ordered]@{ taskId = $TaskId; status = 'merge-gate'; next = "factory merge $TaskId --yes" } | ConvertTo-Json -EscapeHandling EscapeHtml
+                return
+            }
+            $ci = Sync-FactoryPublicationCi -Context $context
+            if ($ci.blocked) {
+                Update-PipelineTask -Status "approved" -ErrorText "Publication waits for a CI failure decision: factory ci" -IntegrationValue $integrationAudit -ProductionValue $productionAudit
+                [ordered]@{ taskId = $TaskId; status = "ci-blocked"; next = "factory ci"
+                    error = $ci.error; blockingCommits = @($ci.blocking | ForEach-Object { $_.sha }) } | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10
+                return
+            }
+            $currentStage = "integration"
+            $script:LastCheckResults = @($integrationTests)
+            $tips = Get-PipelineTips
+            if ($tips.development -cne $remoteDevelopment -or $tips.production -cne $remoteProduction) { continue }
+            Assert-PipelineApproval 'integrating'
+            $sourceWait = Get-PipelineSourceWait $tips.development
+            if ($sourceWait) { $sourceWait | ConvertTo-Json -EscapeHandling EscapeHtml; return }
+            $race = Push-PipelineCandidate $integrator $developmentBranch $integrationMerge $remoteDevelopment
+            if ($race) { $tips = $race; continue }
+            $developmentPublished = $true
+            Register-FactoryCiPublication -Context $context -Task $task -Slug $ciRepository -Branch $developmentBranch -Sha $integrationMerge
+            $tips = Get-PipelineTips
+            $publishedDevelopment = $tips.development
+            if ($publishedDevelopment -ne $integrationMerge -or -not (Test-PipelineAncestor -RepositoryRoot $repositoryRoot -Ancestor $taskCommit -Descendant "$remote/$developmentBranch")) {
+                throw "Published development does not match the tested integration candidate."
+            }
+            $integrationAudit.status = "published"
+            $integrationAudit.mergeCommit = $publishedDevelopment
+            Set-FactoryProperty -Target $integrationAudit -Name "publishedAt" -Value (Get-FactoryUtcTimestamp)
+            Set-FactoryProperty -Target $integrationAudit -Name "summary" -Value "Approved commit was published to $remote/$developmentBranch after its integration checks passed."
+            $sourceCheckout = Sync-FactorySourceCheckout $context $plan $publishedDevelopment
+            if ($sourceCheckout) { Set-FactoryProperty $integrationAudit 'sourceCheckout' $sourceCheckout }
+            if ($developmentOnly) { break }
+            $currentStage = 'production'
+            $productionAudit.status = 'ready-to-push'
+            Update-PipelineTask -Status 'production' -ErrorText '' -IntegrationValue $integrationAudit -ProductionValue $productionAudit
+            if ($tips.production -cne $remoteProduction) { continue }
+        }
 
-    # Checks may have taken minutes. Refresh failure evidence, but never wait
-    # for a workflow to finish. Preserve approval when a prior push has gone red.
-    if (-not (Test-FactoryMergeGate -Context $context -Config $config -Task $task)) {
-        Update-PipelineTask -Status 'approved' -ErrorText '' -IntegrationValue $integrationAudit -ProductionValue $productionAudit
-        [ordered]@{ taskId = $TaskId; status = 'merge-gate'; next = "factory merge $TaskId --yes" } | ConvertTo-Json -EscapeHandling EscapeHtml
-        return
-    }
-    $ci = Sync-FactoryPublicationCi -Context $context
-    if ($ci.blocked) {
-        Update-PipelineTask -Status "approved" -ErrorText "Publication waits for a CI failure decision: factory ci" -IntegrationValue $integrationAudit -ProductionValue $productionAudit
-        [ordered]@{ taskId = $TaskId; status = "ci-blocked"; next = "factory ci"
-            error = $ci.error; blockingCommits = @($ci.blocking | ForEach-Object { $_.sha }) } | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10
-        return
-    }
-    $currentStage = "integration"
-    $script:LastCheckResults = @($integrationTests)
-    $publicationTask = Get-FactoryTask -State (Read-FactoryJson -Path $context.statePath) -TaskId $TaskId
-    if ([string]$publicationTask.commit -ne $taskCommit -or [string](Get-FactoryNestedValue $publicationTask 'runId') -ne [string](Get-FactoryNestedValue $task 'runId') -or
-        (Invoke-PipelineGit -WorkingDirectory ([string]$task.worktree) -Arguments @('rev-parse', 'HEAD') -Failure 'Cannot verify final worker HEAD') -ne $taskCommit) {
-        throw 'Task run or final HEAD changed before publication; a fresh result and review are required.'
-    }
-    $sourceWait = Get-PipelineSourceWait $developmentBeforePush
-    if ($sourceWait) { $sourceWait | ConvertTo-Json -EscapeHandling EscapeHtml; return }
-    $null = Invoke-PipelineGit -WorkingDirectory $integrator -Arguments @("push", $remote, "HEAD:$developmentBranch") -Failure "Development push was rejected"
-    $developmentPublished = $true
-    Register-FactoryCiPublication -Context $context -Task $task -Slug $ciRepository -Branch $developmentBranch -Sha $integrationMerge
-    $null = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments (@("fetch", $remote) + $pipelineBranches) -Failure "Could not verify development push"
-    $publishedDevelopment = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("rev-parse", "$remote/$developmentBranch") -Failure "Cannot resolve published development"
-    $productionAfterDevelopment = if ($developmentOnly) { "" } else { Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("rev-parse", "$remote/$productionBranch") -Failure "Cannot recheck production after development push" }
-    if ($publishedDevelopment -ne $integrationMerge -or -not (Test-PipelineAncestor -RepositoryRoot $repositoryRoot -Ancestor $taskCommit -Descendant "$remote/$developmentBranch")) {
-        throw "Published development does not match the tested integration candidate."
-    }
-    $integrationAudit.status = "published"
-    $integrationAudit.mergeCommit = $publishedDevelopment
-    Set-FactoryProperty -Target $integrationAudit -Name "publishedAt" -Value (Get-FactoryUtcTimestamp)
-    Set-FactoryProperty -Target $integrationAudit -Name "summary" -Value "Approved commit was published to $remote/$developmentBranch after its integration checks passed."
-    $sourceCheckout = Sync-FactorySourceCheckout $context $plan $publishedDevelopment
-    if ($sourceCheckout) { Set-FactoryProperty $integrationAudit 'sourceCheckout' $sourceCheckout }
-
-    if (-not $developmentOnly) {
-        $currentStage = "production"
+        $currentStage = 'production'
         $script:LastCheckResults = @($releaseTests)
-        $productionAudit.status = "ready-to-push"
-        Update-PipelineTask -Status "production" -ErrorText "" -IntegrationValue $integrationAudit -ProductionValue $productionAudit
-        if ($productionAfterDevelopment -ne $remoteProduction) {
-            throw "Production moved after validation and before push. Run review again."
-        }
-        $null = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments (@("fetch", $remote) + $pipelineBranches) -Failure "Could not refresh branches before production push"
-        $developmentBeforeProduction = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("rev-parse", "$remote/$developmentBranch") -Failure "Cannot recheck development before production push"
-        $productionBeforeProduction = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("rev-parse", "$remote/$productionBranch") -Failure "Cannot recheck production before push"
-        if ($developmentBeforeProduction -ne $integrationMerge) {
-            throw "Development moved after its tested candidate was published; production was not pushed."
-        }
-        if ($productionBeforeProduction -ne $remoteProduction) {
-            throw "Production moved after validation and before push. Run review again."
-        }
         $ci = Sync-FactoryPublicationCi -Context $context
         if ($ci.blocked) { throw "Development was pushed; production is blocked by a known CI failure. Inspect: factory ci" }
         if (-not (Test-FactoryMergeGate -Context $context -Config $config -Task $task)) { throw 'Production waits for the recorded merge-gate confirmation.' }
-        $null = Invoke-PipelineGit -WorkingDirectory $release -Arguments @("push", $remote, "HEAD:$productionBranch") -Failure "Production push was rejected"
+        $tips = Get-PipelineTips
+        if ($tips.development -cne $integrationMerge -or $tips.production -cne $remoteProduction) { continue }
+        Assert-PipelineApproval 'production'
+        $race = Push-PipelineCandidate $release $productionBranch $releaseMerge $remoteProduction
+        if ($race) { $tips = $race; continue }
         Register-FactoryCiPublication -Context $context -Task $task -Slug $ciRepository -Branch $productionBranch -Sha $releaseMerge
         $null = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("fetch", $remote, $productionBranch) -Failure "Could not verify production push"
         $publishedProduction = Invoke-PipelineGit -WorkingDirectory $repositoryRoot -Arguments @("rev-parse", "$remote/$productionBranch") -Failure "Cannot resolve published production"
@@ -594,9 +701,10 @@ try {
         }
         $productionAudit.status = "published"
         $productionAudit.mergeCommit = $publishedProduction
-        Set-FactoryProperty -Target $productionAudit -Name "attempts" -Value 1
+        Set-FactoryProperty -Target $productionAudit -Name "attempts" -Value $releaseAttempts
         Set-FactoryProperty -Target $productionAudit -Name "publishedAt" -Value (Get-FactoryUtcTimestamp)
         Set-FactoryProperty -Target $productionAudit -Name "summary" -Value "Approved commit was published to $remote/$developmentBranch and $remote/$productionBranch after parallel candidate checks."
+        break
     }
 
     $currentStage = "cleanup"
@@ -647,9 +755,12 @@ try {
                 # if cleanup died before it could write one.
                 $failure = "Publication is verified; artifact cleanup needs retry: factory cleanup $TaskId. $failure"
                 Update-PipelineTask -Status "cleaning" -ErrorText $failure -IntegrationValue $integrationAudit -ProductionValue $productionAudit -CleanupValue $failureAudit -ClearApproval $true -PreserveRecordedCleanupFailure
-            } elseif ($currentStage -eq "production") {
+            } elseif ($currentStage -eq "production" -or ($developmentPublished -and $integrationAudit.status -eq 'published')) {
+                if (-not $integrationAudit) { $integrationAudit = [pscustomobject]@{status='unpublished';taskCommit=$taskCommit;baseCommit=$remoteDevelopment} }
+                Set-PipelineAdvanceAudit $integrationAudit
                 Update-PipelineTask -Status $(if ($developmentPublished) { "blocked" } else { "awaiting-review" }) -ErrorText $failure -IntegrationValue $integrationAudit -ProductionValue $failureAudit -ClearApproval $true
             } else {
+                Set-PipelineAdvanceAudit $failureAudit
                 Update-PipelineTask -Status $(if ($currentStage -eq 'security') { 'failed' } elseif ($developmentPublished) { "blocked" } else { "awaiting-review" }) -ErrorText $failure -IntegrationValue $failureAudit -ProductionValue $null -ClearApproval $true
             }
         }

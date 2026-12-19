@@ -92,6 +92,14 @@ function Add-FactoryGoogleSyncWork {
     foreach ($candidate in $candidates) {
         $base = $candidate.workerResult.baseCommit
         if ($base -ceq $tip.stdout -or (Get-FactoryNestedValue (Get-FactoryNestedValue $candidate 'autoSync') 'target') -ceq $tip.stdout) { continue }
+        $approvedPlan = Get-FactoryNestedValue $candidate.review 'integrationPlan'
+        if ($approvedPlan -and -not (Test-FactoryTaskRequiresFreshReview $candidate)) {
+            # Give the publisher first refusal on an existing GO. The scheduler
+            # may still have the previous factory-common loaded during an upgrade.
+            if ($candidate.status -eq 'approved') { continue }
+            $known = Get-FactoryKnownReviewBase $Context.repositoryRoot $approvedPlan $candidate
+            if (-not $known.PSObject.Properties['advance'] -or ($known.advance -and -not $known.stale)) { continue }
+        }
         $root = $candidate.worktree
         if (-not $root -or -not (Test-FactoryPathInsideRoot $root $Context.worktreeRoot) -or
             -not (Test-Path -LiteralPath $root -PathType Container) -or (Get-Item -LiteralPath $root -Force).LinkType -or

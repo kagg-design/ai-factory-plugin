@@ -440,7 +440,7 @@ function Get-CliNextAction {
         [string](Get-CliProperty -InputObject $review -Name 'verdict') -eq 'approved' -and
         [string](Get-CliProperty -InputObject $review -Name 'commit') -eq $commit -and
         $null -ne (Get-CliProperty -InputObject $review -Name 'integrationPlan')) {
-        Get-FactoryKnownReviewBase -RepositoryRoot $RepositoryRoot -Plan (Get-CliProperty -InputObject $review -Name 'integrationPlan')
+        Get-FactoryKnownReviewBase -RepositoryRoot $RepositoryRoot -Plan (Get-CliProperty -InputObject $review -Name 'integrationPlan') -Task $Task
     } else { $null }
     $cleanup = Get-CliProperty -InputObject $Task -Name "cleanup"
     $cleanupFailed = [string](Get-CliProperty -InputObject $cleanup -Name "status") -eq "failed"
@@ -1090,6 +1090,8 @@ function Write-CliInspect {
     }
     if ($null -ne $action.ReviewBase -and $action.ReviewBase.stale) {
         Add-CliInspectLine -Lines $lines -Text "Review base is behind $($action.ReviewBase.ref): $($action.ReviewBase.reviewedBase) -> $($action.ReviewBase.currentBase)"
+    } elseif ($null -ne $action.ReviewBase -and $action.ReviewBase.advance) {
+        Add-CliInspectLine -Lines $lines -Text "Clean advance on $($action.ReviewBase.ref). GO will recheck the merged candidate."
     }
     $syncConflict = Get-CliProperty -InputObject $task -Name 'syncConflict'
     if ($null -ne $syncConflict) { Add-CliInspectLine -Lines $lines -Text "Last sync conflict: $(@($syncConflict.conflicts) -join ', ')" }
@@ -1104,6 +1106,12 @@ function Write-CliInspect {
         $stage = Get-CliProperty -InputObject $task -Name $stageName
         $stageStatus = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $stage -Name "status")
         if ($stageStatus) { Add-CliInspectLine -Lines $lines -Text "$stageName`: $stageStatus" }
+        foreach ($advance in @(Get-CliProperty $stage 'baseAdvances' @())) {
+            $overlap = if (-not $advance.overlapChecked) { 'unchecked' } elseif ($advance.overlappingPaths.Count) { $advance.overlappingPaths -join ', ' } else { 'none' }
+            $decision = if ($advance.approvalCarriedForward) { 'GO carried forward automatically' } else { 'GO not carried forward' }
+            Add-CliInspectLine -Lines $lines -Text "Base advance on $($advance.branch) from $($advance.approvedBase) to $($advance.actualBase). Path overlap $overlap. $decision."
+            foreach ($sha in $advance.commits) { Add-CliInspectLine -Lines $lines -Text "Advance commit $sha" }
+        }
         $stagePrUrl = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $stage -Name 'prUrl')
         if ($stagePrUrl) { Add-CliInspectLine -Lines $lines -Text "$stageName PR: $stagePrUrl" }
     }

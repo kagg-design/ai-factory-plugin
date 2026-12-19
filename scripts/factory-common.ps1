@@ -2932,13 +2932,76 @@ function Get-FactorySourcePublicationIssue {
     }
 }
 
+function Get-FactoryPublicationReviewHash {
+    param($Task)
+
+    # Bind a new direct GO to its reviewer, review and worker evidence without
+    # changing the established plan hash or rewriting an existing approval.
+    $binding = [ordered]@{
+        review = $Task.review
+        reviewer = Get-FactoryNestedValue $Task 'reviewer'
+        runId = Get-FactoryNestedValue $Task 'runId'
+        changedFiles = @(Get-FactoryNestedValue $Task.workerResult 'changedFiles' @())
+    }
+    return Get-FactoryTextSha256 ($binding | ConvertTo-Json -Depth 50 -Compress -EscapeHandling EscapeHtml)
+}
+
+function Get-FactoryPublicationAdvance {
+    param([string]$RepositoryRoot, $Task, $Plan, [string]$Branch, [string]$ApprovedBase,
+        [string]$ActualBase, [string]$PreviousBase = $ApprovedBase)
+
+    $advance = [pscustomobject][ordered]@{
+        branch = $Branch; approvedBase = $ApprovedBase; actualBase = $ActualBase
+        taskCommit = $Plan.taskCommit; planHash = $Plan.planHash
+        commits = @(); overlapChecked = $false; overlappingPaths = @()
+        approvalCarriedForward = $false; reason = ''
+    }
+    function Read-AdvanceGit([string[]]$Arguments) {
+        $run = Invoke-FactoryNativeProcess git (@('-C', $RepositoryRoot, '--no-replace-objects') + $Arguments) -TimeoutSeconds 30
+        if ($run.exitCode -ne 0) { throw "Cannot verify the publication history for '$Branch'." }
+        return [string]$run.stdout
+    }
+    foreach ($sha in $ApprovedBase,$PreviousBase,$ActualBase,$Plan.developmentBase,$Plan.taskCommit) {
+        if ($sha -cnotmatch '^[a-f0-9]{40}$') { throw "Invalid publication revision for '$Branch'." }
+    }
+    # Check every observed transition, including a rewind back to the approved base.
+    foreach ($base in @($ApprovedBase, $PreviousBase | Select-Object -Unique)) {
+        $ancestor = Invoke-FactoryNativeProcess git @('-C',$RepositoryRoot,'--no-replace-objects','merge-base','--is-ancestor',$base,$ActualBase) -TimeoutSeconds 15
+        if ($ancestor.exitCode -ne 0) {
+            $advance.reason = if ($ancestor.exitCode -eq 1) { "base rewritten on $Branch ($base -> $ActualBase)" } else { "cannot verify ancestry on $Branch" }
+            return $advance
+        }
+    }
+    $range = "$ApprovedBase..$ActualBase"
+    $history = Read-AdvanceGit @('rev-list','--reverse','--topo-order',$range,'--')
+    if (-not $history) { throw "Cannot identify advance commits on '$Branch'." }
+    $advance.commits = @($history -split '\r?\n')
+    # NUL delimiters preserve literal path names. Disabling rename detection
+    # exposes both sides of a rename even if the worker reported only one.
+    $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in @(Get-FactoryNestedValue $Task.workerResult 'changedFiles' @())) {
+        if ($file) { [void]$paths.Add(([string]$file).Replace('\','/')) }
+    }
+    $names = Read-AdvanceGit @('diff','--no-renames','--name-only','-z',$Plan.developmentBase,$Plan.taskCommit,'--')
+    foreach ($file in $names.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)) { [void]$paths.Add($file) }
+    if (-not $paths.Count) { throw 'Cannot verify the paths changed by the approved task.' }
+    # Walk the whole range, including merged side branches, reverts, and the
+    # changes a merge itself made relative to its first parent.
+    $touched = Read-AdvanceGit @('log','--format=','--name-only','-z','--no-renames','--diff-merges=first-parent','--root',$range,'--')
+    $advance.overlappingPaths = @($touched.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries) |
+        Where-Object { $paths.Contains($_) } | Sort-Object -Unique)
+    $advance.overlapChecked = $true
+    if ($advance.overlappingPaths.Count) { $advance.reason = "advance touches $($advance.overlappingPaths -join ', ')" }
+    return $advance
+}
+
 function Get-FactoryKnownReviewBase {
-    param([string]$RepositoryRoot, $Plan)
+    param([string]$RepositoryRoot, $Plan, $Task = $null)
 
     $remote = [string](Get-FactoryNestedValue -Target $Plan -Name 'remote' -Default '')
     $branch = [string](Get-FactoryNestedValue -Target $Plan -Name 'developmentBranch' -Default '')
     $reviewedBase = [string](Get-FactoryNestedValue -Target $Plan -Name 'developmentBase' -Default '')
-    $result = [pscustomobject]@{ known = $false; stale = $false; ref = ''; reviewedBase = $reviewedBase; currentBase = '' }
+    $result = [pscustomobject]@{ known = $false; stale = $false; ref = ''; reviewedBase = $reviewedBase; currentBase = ''; advance = $null }
     if (-not $RepositoryRoot -or -not $remote -or -not $branch -or -not $reviewedBase) { return $result }
 
     $result.ref = "refs/remotes/$remote/$branch"
@@ -2947,6 +3010,13 @@ function Get-FactoryKnownReviewBase {
     $result.known = $true
     $result.currentBase = [string]$tip.stdout
     $result.stale = $result.currentBase -ine $reviewedBase
+    if ($result.stale -and $Task -and (Get-FactoryNestedValue $Plan 'version') -eq 1 -and
+        $Plan.taskCommit -ceq $Task.commit -and (Get-FactoryPublicationMode $null $Task) -eq 'direct') {
+        try {
+            $result.advance = Get-FactoryPublicationAdvance $RepositoryRoot $Task $Plan $branch $reviewedBase $result.currentBase
+            $result.stale = [bool]$result.advance.reason
+        } catch { $result.stale = $true } # Unknown history still requires sync.
+    }
     return $result
 }
 

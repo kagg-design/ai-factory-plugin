@@ -113,9 +113,10 @@ try {
                 -Plan $integrationPlan `
                 -TaskId $TaskId `
                 -Commit ([string]$task.commit)
-            $knownBase = Get-FactoryKnownReviewBase -RepositoryRoot $context.repositoryRoot -Plan $integrationPlan
+            $knownBase = Get-FactoryKnownReviewBase -RepositoryRoot $context.repositoryRoot -Plan $integrationPlan -Task $task
             if ($knownBase.stale) {
-                throw "Task '$TaskId' reviewed base $($knownBase.reviewedBase) is behind $($knownBase.ref) at $($knownBase.currentBase). Run sync and review again before go."
+                $detail = if ($knownBase.advance) { " $($knownBase.advance.reason)." } else { '' }
+                throw "Task '$TaskId' reviewed base $($knownBase.reviewedBase) is behind $($knownBase.ref) at $($knownBase.currentBase).$detail Run sync and review again before go."
             }
             if (-not (Test-Path -LiteralPath ([string]$task.worktree))) {
                 throw "Worker worktree is missing: $($task.worktree)"
@@ -147,6 +148,7 @@ try {
                 mode = if ([string](Get-FactoryNestedValue -Target $review -Name "mode" -Default "ai") -eq "operator-direct") { "operator-direct" } else { "reviewed" }
                 source = if ($AutoGo) { "auto-go" } else { "operator" }
             })
+            if ($publicationMode -eq 'direct') { Set-FactoryProperty $task.approval 'reviewHash' (Get-FactoryPublicationReviewHash $task) }
             if (-not $AutoGo) { Set-FactoryProperty -Target $task -Name "mergeGate" -Value $null }
             Set-FactoryProperty -Target $task -Name "status" -Value "approved"
             Set-FactoryProperty -Target $state -Name "active" -Value $true

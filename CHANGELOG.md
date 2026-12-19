@@ -2,6 +2,11 @@
 
 ## Unreleased — 4.0.0
 
+- Preserve the original direct GO across clean fast-forwards of development
+  and production. Rebuild and rerun approved checks for up to three advances,
+  including push races. Show the bases, commits, path overlap and approval
+  decision in `factory inspect`.
+
 - Add optional `autoPush` to the incident policy. After a verified automatic
   or manual installation, Factory can publish a clean source `main` containing
   only recorded repairs. It verifies the remote tip, records the outcome and

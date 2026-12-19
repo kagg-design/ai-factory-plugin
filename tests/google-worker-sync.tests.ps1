@@ -100,6 +100,22 @@ try {
     Assert-SyncIgnored (New-SyncSample)
     'worker'| Set-Content "$root/Price.php"
 
+    # Native publication can use this clean development advance. Do not
+    # rebase a reviewed task or discard the operator's existing approval.
+    $clean=New-SyncSample
+    $reviewed=$clean.tasks[0]
+    $plan=[pscustomobject]@{
+        version=1;taskId=$reviewed.id;taskCommit=$workerTip;remote='origin'
+        developmentBranch='develop';developmentBase=$base;productionBranch='';productionBase=''
+        productionMode='development-only';autoPushDevelopment=$true;integrationTestCommands=@('git diff --check')
+    }
+    Set-FactoryProperty $plan 'planHash' (Get-FactoryIntegrationPlanHash $plan)
+    Set-FactoryProperty $reviewed.review 'integrationPlan' $plan
+    Assert-SyncIgnored $clean
+    $reviewed.status='approved'
+    $reviewed.approval=[pscustomobject]@{commit=$workerTip;planHash=$plan.planHash;source='operator'}
+    Assert-SyncIgnored $clean
+
     # A concurrent hold after candidate discovery must win.
     $snapshot=New-SyncSample
     $held=New-SyncSample

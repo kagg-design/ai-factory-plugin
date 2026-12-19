@@ -725,8 +725,9 @@ that already has a validated commit/result remains non-retryable. `release` is t
 path for a saved session identity that is no longer present in the runtime; it
 restores the state implied by validated artifacts without changing Git.
 
-If the worktree HEAD or a reviewed remote base changes after review, integration
-stops and requires synchronization/review again. The native scheduler prepares
+Changing the worker HEAD invalidates the review. Direct publication can keep
+the original GO across a fast-forward of development or production when no
+intervening commit touches a task path and the merge is clean. The native scheduler prepares
 the development and production candidates in the existing reusable integrator
 and release worktrees, then runs their recorded check sets concurrently in
 separate processes and isolated test databases under one publication-priority
@@ -1142,7 +1143,8 @@ factory:
 2. fetches the current remote development branch;
 3. merges the approved SHA;
 4. runs integration tests;
-5. fetches again and stops before development push if its reviewed base moved;
+5. fetches again and rebuilds both candidates on an eligible advance, rerunning
+   all approved checks for up to three advances per GO;
 6. pushes without force;
 7. when `productionBranch` is configured, promotes in the separate
    `factory-release` worktree, rebuilding and retesting when a release input
@@ -1150,6 +1152,11 @@ factory:
 8. when enabled, runs release tests and verifies production reachability;
 9. cleans the worker after every configured publication target is verified and releases the lease in a
    `finally` path.
+
+Run `factory inspect <task-id>` to see the approved and tested bases, intervening
+commits, path overlap and GO decision. A rewritten branch, shared path, merge
+conflict, failed check or exhausted retry limit stops publication. See
+[Factory operations](docs/dev/FACTORY-OPERATIONS.md) for recovery.
 
 Cleanup is audited as a separate stage after every configured remote push is
 verified. If it fails, completed publications remain recorded as `published`,

@@ -245,7 +245,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $repository 'factory.ps1'), '# Factory source fixture')
     $config.developmentBranch = 'main'
     Write-FactoryJsonAtomic $context.configPath $config
-    $task = New-CiApprovedTask 'unpublished-main' @("git update-ref refs/heads/main $installed $base")
+    $task = New-CiApprovedTask 'unpublished-main' @("if ((git rev-parse refs/heads/main) -eq '$base') { git update-ref refs/heads/main $installed $base }")
     $approved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
     $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
     $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
@@ -265,16 +265,17 @@ try {
 
     # Once the installed repair is upstream, publish from a clean Factory main.
     # The two source markers above are fixture metadata, outside the test history.
-    $null = Invoke-CiGit $remote @('update-ref', 'refs/heads/main', $installed, $base)
+    $null = Invoke-CiGit $repository @('push','origin','refs/heads/main:refs/heads/main')
     $null = Invoke-CiGit $repository @('switch', 'main')
     [IO.File]::AppendAllText((Join-Path $repository '.git/info/exclude'), "`n/MANIFEST.json`n/factory.ps1`n")
-    $task = New-CiApprovedTask 'source-main'
     $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
     $published = Invoke-CiGit $remote @('rev-parse', 'refs/heads/main')
     $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
     Assert-PipelineCi ($result.status -eq 'done' -and $published -cne $installed -and
         (Invoke-CiGit $repository @('rev-parse', 'HEAD')) -ceq $published -and
-        (Test-Path -LiteralPath (Join-Path $repository 'source-main.txt'))) 'Verified publication left Factory main behind.'
+        (Test-Path -LiteralPath (Join-Path $repository 'unpublished-main.txt'))) 'Verified publication left Factory main behind.'
+    Assert-PipelineCi ($saved.integration.baseAdvances[0].actualBase -ceq $installed -and
+        $saved.integration.baseAdvances[0].approvalCarriedForward -and $saved.integration.approvedAt -ceq $approved.approval.approvedAt) 'The source wait lost the original GO.'
     Assert-PipelineCi ($saved.integration.sourceCheckout.status -eq 'fast-forwarded' -and
         $saved.integration.sourceCheckout.previousCommit -ceq $installed -and
         $saved.integration.mergeCommit -ceq $published) 'Cleanup lost the Factory checkout audit.'

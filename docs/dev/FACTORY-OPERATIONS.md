@@ -849,9 +849,27 @@ lease. It then re-fetches the reviewed bases and pushes the exact tested
 configured candidates sequentially, without force. When `productionBranch` is
 empty, it checks and pushes development only: no production fetch, candidate,
 check, audit, or push occurs. After verifying every configured remote it
-performs guarded cleanup. If a configured remote moved since review, the worker
-HEAD changed, a check failed, or a conflict occurred, publication stops with an
-exact saved reason instead of asking AI to repair it implicitly.
+performs guarded cleanup.
+
+For direct plans the original approval survives up to three clean advances
+per GO, including movement while checks run or a stale-ref push rejection.
+The scheduler checks development and production separately. Each observed
+tip must descend from the approved and previously observed tips. Factory
+checks every intervening commit, including reverted edits and both sides of
+renames, against the task's recorded and Git paths. It builds clean merges
+and reruns the full approved integration and release checks under the same
+lease. A late production advance reuses the already published development
+commit and reruns both check sets without pushing development twice.
+
+The original review, plan hash, worker SHA and operator or auto-go decision
+remain unchanged. `factory inspect <task-id>` shows the branch, approved and
+actual bases, intervening commits, overlap and approval decision stored in
+`integration.baseAdvances`. A rewrite, overlap, conflict, exhausted limit
+or failed check before push returns the task to `awaiting-review`. Inspect
+the reason, sync the worker if needed and review again. A failure after
+development publication blocks promotion for inspection. The Factory source
+checkout still waits for unpublished local changes and fast-forwards only
+after verified publication.
 
 Development-only configuration:
 
@@ -997,6 +1015,10 @@ task `rejected` and records the reason without deleting anything. The factory
 uses `--yes`, not an ambiguous `--force`, for confirmation bypass.
 
 ### Synchronizing before review
+
+If a direct review is already approved, check `factory inspect <task-id>`
+before syncing. A clean branch advance can use the existing plan. Rebasing
+changes the worker SHA and requires a new review.
 
 Refresh the same worker worktree against the latest configured development
 branch:

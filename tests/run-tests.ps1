@@ -100,6 +100,7 @@ if (-not $RuntimeOnly) {
     & (Join-Path $PSScriptRoot 'source-attention.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'reconcile-isolation.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'reconcile-review-stall.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'publication-base-advance.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'publication-ci-pipeline.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'record-review-lock.tests.ps1') -PluginRoot $pluginRoot
 }
@@ -436,7 +437,9 @@ try {
     Assert-True ($schedulerSource.Contains("Touch-SchedulerLoopHeartbeatSafe")) "Scheduler loop heartbeat contention can still escape as a fatal error."
     Assert-True ($integrationSource.Contains('New-Object Text.UTF8Encoding($false)')) "Pipeline merge messages are not written as UTF-8 without a BOM."
     Assert-True (-not $integrationSource.Contains('"merge", "--no-ff", "--no-edit", "-m"')) "Pipeline merge message text is exposed through native argv."
-    Assert-True ($integrationSource.Contains('"push", $remote, "HEAD:$developmentBranch"')) "Native integration does not use an explicit development refspec."
+    Assert-True ($integrationSource.Contains('"push", "--porcelain", $remote, "HEAD:$Branch"') -and
+        $integrationSource.Contains('Push-PipelineCandidate $integrator $developmentBranch $integrationMerge') -and
+        $integrationSource.Contains('Push-PipelineCandidate $release $productionBranch $releaseMerge')) "Native integration must push explicit refs for both tested candidates."
     Assert-True (-not $integrationSource.Contains("--force")) "Native integration contains a force operation."
     Assert-True ($integrationSource.Contains('"-Phase", "integration"')) "Native publication does not acquire the priority test lease."
     Assert-True ([regex]::Matches($integrationSource, 'Sync-FactoryWorktreeDependencies').Count -ge 3) "Pipeline reset and merged candidates do not align their dependencies."

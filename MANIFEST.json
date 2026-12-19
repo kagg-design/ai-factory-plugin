@@ -235,6 +235,7 @@
     "tests/source-attention.tests.ps1",
     "tests/reconcile-isolation.tests.ps1",
     "tests/reconcile-review-stall.tests.ps1",
+    "tests/publication-base-advance.tests.ps1",
     "tests/publication-ci-pipeline.tests.ps1",
     "tests/worker-environment-live.tests.ps1",
     "tests/worker-reply-origin-live.tests.ps1",

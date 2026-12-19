@@ -777,6 +777,12 @@ read-only.
 
 ### `sync <task-id>`
 
+Check `factory inspect <task-id>` first. For an approved direct plan, a clean
+base advance alone does not require sync. Keep the reviewed worker SHA and
+let native publication check the new base. An explicit sync rebases the worker
+and invalidates its review and GO. If an advance touches task files, history
+was rewritten or a merge conflicts, report the exact reason before syncing.
+
 Synchronize the existing worker worktree with the latest configured remote
 development branch without creating a preview worktree. Acquire the exclusive
 test lane for this task with phase `verify`, retain its returned token, and wrap
@@ -958,7 +964,8 @@ current development tip, hashes the immutable publication plan, stores it in
 private state, and deletes the temporary input. In PR mode it then opens or
 updates the existing worker branch PR automatically. If GitHub is temporarily
 unavailable, the scheduler retries using the recorded claim.
-If the base moved, tell the user to run `/factory sync <id>` and review again.
+If the base moved before the review could be recorded, tell the user to run
+`/factory sync <id>` and review again.
 Report the verdict, summary, risks, exact SHA, checks, and for an approved
 direct or managed PR review the next command `/factory go <id>`. For local
 and pr-only tasks use `factory inspect <id>` instead. Label a required human decision
@@ -986,9 +993,18 @@ reachability, releases from a `finally`, and performs guarded cleanup. When
 `productionBranch` is non-empty it also builds a release candidate, runs the
 integrator and release check sets in parallel, and pushes production only after
 both pass. An empty `productionBranch` is development-only mode: the scheduler
-does not fetch, build, check, audit, or push production. A moved configured
-branch, dirty worker, hash mismatch, merge conflict, or failed check stops
-publication and records the exact error; AI never repairs a conflict implicitly.
+does not fetch, build, check, audit, or push production.
+
+For direct publication, preserve the original GO (including My Call) across
+up to three clean base advances. The native pipeline verifies fast-forward
+ancestry and checks every intervening commit against task paths, including
+both names of each rename. It merges on the new tips and reruns the full
+approved checks after each change, including a rejected push due to a race.
+Use `factory inspect <task-id>` to report the audited bases, commits, path
+overlap and GO decision. Never issue a replacement GO on the operator's behalf.
+A shared path, rewrite, conflict, failed check, changed approval or exhausted
+limit stops publication with a reason. Preserve an already published
+development commit if promotion needs operator inspection.
 
 In PR mode, `go` approves the existing worker PR. The scheduler waits for each
 named required check on the current PR head or GitHub test merge commit and for
