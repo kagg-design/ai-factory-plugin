@@ -1,11 +1,25 @@
 #requires -Version 7.6
 Set-StrictMode -Version 2.0
 
+function Get-FactoryReviewTaskSnapshot {
+    param($Task)
+
+    $session = Get-FactoryNestedValue $Task 'backgroundSession'
+    if ($null -eq $session -or $null -eq $session.PSObject.Properties['lastSeenAt']) { return $Task }
+
+    # Reconciliation refreshes this observation even for an unchanged listing.
+    # Copy both levels so the locked write retains the latest observation.
+    $snapshot = $Task.PSObject.Copy()
+    $snapshot.backgroundSession = $session.PSObject.Copy()
+    $snapshot.backgroundSession.PSObject.Properties.Remove('lastSeenAt')
+    return $snapshot
+}
+
 function Get-FactoryReviewSnapshot {
     param($Config, $State, $Task)
     $snapshot = [ordered]@{
         config = $Config
-        task = $Task
+        task = Get-FactoryReviewTaskSnapshot $Task
         commands = Get-FactoryNestedValue $State 'resolvedCommands'
     }
     Get-FactoryTextSha256 ($snapshot | ConvertTo-Json -Compress -Depth 100)

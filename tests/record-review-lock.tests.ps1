@@ -4,6 +4,7 @@ param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PluginRoot 'scripts/factory-common.ps1')
+. (Join-Path $PluginRoot 'scripts/reviewer.ps1')
 
 function Assert-ReviewLock { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
 
@@ -71,6 +72,13 @@ try {
         id = 'review-lock'; title = 'Review lock fixture'; status = 'awaiting-review'
         branch = 'factory-worker/review-lock'; worktree = $worktree; commit = $commit
         workerResult = [pscustomobject]@{ status = 'completed'; commit = $commit }
+        # A completed result can precede the terminal session listing. Reconcile
+        # skips already settled "done" rows, so use a lagging listing here.
+        backgroundSession = [pscustomobject]@{
+            runtime = 'claude'; id = 'review-bg'; sessionId = 'review-session'
+            state = 'working'; lastSeenAt = $now
+            blockedAt = $null; blockedReason = $null; blockedOnPermission = $null
+        }
         review = $null; approval = $null; updatedAt = $now
     }
     $mutex = Enter-FactoryMutex $context.projectKey
@@ -87,10 +95,19 @@ try {
     }
     Write-FactoryJsonAtomic $reviewPath $reviewInput
 
-    # Project-context never fetches. The marker means the approved review is
-    # paused in its local Git fetch, where the incident's lock was held.
-    $shim = "@echo off`r`nif /I `"%3`"==`"fetch`" (`r`n  echo paused>`"%FACTORY_REVIEW_TEST_MARKER%`"`r`n  pwsh -NoProfile -Command `"Start-Sleep -Seconds 5`" >nul`r`n  exit /b 0`r`n)`r`n`"$realGit`" %*`r`n"
+    # Pause fetch until the test has finished its concurrent state write.
+    $shim = @'
+@echo off
+if /I "%3"=="fetch" (
+  echo paused>"%FACTORY_REVIEW_TEST_MARKER%"
+  pwsh -NoProfile -Command "$end = [DateTime]::UtcNow.AddSeconds(30); while ([IO.File]::Exists($env:FACTORY_REVIEW_TEST_MARKER)) { if ([DateTime]::UtcNow -gt $end) { exit 1 }; Start-Sleep -Milliseconds 50 }"
+  if errorlevel 1 exit /b 1
+  exit /b 0
+)
+'@ + "`r`n`"$realGit`" %*`r`n"
     [IO.File]::WriteAllText((Join-Path $shimDir 'git.cmd'), $shim)
+    $listing = Join-Path $shimDir 'listing.cmd'
+    [IO.File]::WriteAllText($listing, '@echo [{"id":"review-bg","sessionId":"review-session","state":"working"}]')
     $reviewProcess = Start-PausedReview $reviewPath
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     while (-not (Test-Path -LiteralPath $marker) -and [DateTime]::UtcNow -lt $deadline -and -not $reviewProcess.HasExited) {
@@ -101,17 +118,40 @@ try {
     try {
         $probe = Enter-FactoryMutex -ProjectKey $context.projectKey -TimeoutMilliseconds 1000
     } finally { Exit-FactoryMutex $probe }
+    $tick = & (Join-Path $PluginRoot 'scripts/reconcile-worker-sessions.ps1') `
+        -Repository $repository -ProjectContext $context -ClaudeCommand $listing | ConvertFrom-Json
+    $observed = (Read-FactoryJson $context.statePath).tasks[0]
+    $seen = $observed.backgroundSession.lastSeenAt
+    Assert-ReviewLock ($tick.sessionsSeen -eq 1 -and $tick.changed -eq 0 -and $seen -cgt $now -and
+        $null -eq $observed.review) 'Reconcile did not refresh the listed session during validation.'
+    Remove-Item -LiteralPath $marker
     Assert-ReviewLock $reviewProcess.WaitForExit(15000) 'The review fixture did not finish.'
     $stdout = $reviewProcess.StandardOutput.ReadToEnd()
     $stderr = $reviewProcess.StandardError.ReadToEnd()
     Assert-ReviewLock ($reviewProcess.ExitCode -eq 0) "The review fixture failed: $stderr"
     $result = $stdout | ConvertFrom-Json -DateKind String
     Assert-ReviewLock ($result.verdict -eq 'approved' -and $result.planHash.Length -eq 64) 'The approved review plan was not recorded.'
+    $recorded = (Read-FactoryJson $context.statePath).tasks[0]
+    Assert-ReviewLock ($recorded.review.commit -ceq $commit -and
+        $recorded.backgroundSession.lastSeenAt -ceq $seen) 'Recording the review lost the refreshed session observation.'
+
+    # Configured reviewers also compare the task across inference.
+    $observed.backgroundSession.state = 'done'
+    $snapshot = Get-FactoryReviewSnapshot $config $state $observed
+    $observed.backgroundSession.lastSeenAt = $now
+    Assert-ReviewLock ((Get-FactoryReviewSnapshot $config $state $observed) -ceq $snapshot) 'A session observation invalidated the reviewer snapshot.'
+    foreach ($field in 'id', 'sessionId', 'state') {
+        $original = $observed.backgroundSession.$field
+        $observed.backgroundSession.$field = 'changed'
+        Assert-ReviewLock ((Get-FactoryReviewSnapshot $config $state $observed) -cne $snapshot) "A session $field change escaped the reviewer snapshot."
+        $observed.backgroundSession.$field = $original
+    }
+    $observed.commit = 'f' * 40
+    Assert-ReviewLock ((Get-FactoryReviewSnapshot $config $state $observed) -cne $snapshot) 'A commit change escaped the reviewer snapshot.'
 
     # A concurrent state change during fetch must invalidate the snapshot. The
     # review input remains available for a deliberate retry.
     Write-FactoryJsonAtomic $reviewPath $reviewInput
-    Remove-Item -LiteralPath $marker
     $reviewProcess.Dispose()
     $reviewProcess = Start-PausedReview $reviewPath
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
@@ -122,9 +162,11 @@ try {
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey -TimeoutMilliseconds 1000
     try {
         $state = Read-FactoryJson $context.statePath
+        $state.tasks[0].backgroundSession.lastSeenAt = Get-FactoryUtcTimestamp
         $state.tasks[0].status = 'held'
         Write-FactoryJsonAtomic $context.statePath $state
     } finally { Exit-FactoryMutex $mutex }
+    Remove-Item -LiteralPath $marker
     Assert-ReviewLock $reviewProcess.WaitForExit(15000) 'The stale review fixture did not finish.'
     $staleError = $reviewProcess.StandardError.ReadToEnd()
     Assert-ReviewLock ($reviewProcess.ExitCode -ne 0 -and $staleError -match 'changed during review validation') 'A stale review overwrote a concurrent task change.'

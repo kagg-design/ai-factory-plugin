@@ -12,6 +12,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "factory-common.ps1")
+. (Join-Path $PSScriptRoot 'reviewer.ps1')
 
 function Test-ReviewPathInsideRoot {
     param([string]$Path, [string]$Root)
@@ -78,7 +79,6 @@ try {
     $state = Read-FactoryJson -Path ([string]$context.statePath)
     $task = Get-FactoryTask -State $state -TaskId $TaskId
     if ($ReviewerSnapshot) {
-        . (Join-Path $PSScriptRoot 'reviewer.ps1')
         $selectedReviewer = Assert-FactoryReviewReady $context $config $state $task ([bool]$Automatic)
         if ($Mode -ne 'ai' -or $ReviewerBase -cnotmatch '^[0-9a-f]{40}$' -or
             (Get-FactoryReviewSnapshot $config $state $task) -cne $ReviewerSnapshot) {
@@ -88,7 +88,7 @@ try {
         Set-FactoryProperty $reviewInput 'integrationTestCommands' @()
         Set-FactoryProperty $reviewInput 'releaseTestCommands' @()
     }
-    $taskSnapshot = $task | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100 -Compress
+    $taskSnapshot = Get-FactoryReviewTaskSnapshot $task | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100 -Compress
     if ([string]$task.status -notin @("awaiting-review", "held")) {
         throw "Task '$TaskId' is '$($task.status)', not available for review."
     }
@@ -271,7 +271,7 @@ try {
     $mutex = Enter-FactoryMutex -ProjectKey ([string]$context.projectKey)
     $state = Read-FactoryJson -Path ([string]$context.statePath)
     $task = Get-FactoryTask -State $state -TaskId $TaskId
-    if (($task | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100 -Compress) -cne $taskSnapshot) {
+    if ((Get-FactoryReviewTaskSnapshot $task | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100 -Compress) -cne $taskSnapshot) {
         throw "Task '$TaskId' changed during review validation; retry the review."
     }
     if (((Read-FactoryJson -Path ([string]$context.configPath)) | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100 -Compress) -cne $configSnapshot) {
