@@ -100,9 +100,11 @@ try {
 
     $global:QualityremoteValue = [string]$config.asana.fields.ready; $global:QualityreadBackTaken = $true
     $global:Qualityposts = New-Object Collections.Generic.List[string]; $global:Qualitycomments = @(); $global:QualityfixtureTasks = @(); $global:QualityfixtureStories = @{}
+    $global:QualityRequests = [Collections.Generic.List[string]]::new()
     function Invoke-RestMethod {
         param($Uri, $Method, $Headers, $Body, $ContentType, $ErrorAction)
         $route = ([Uri]$Uri).AbsolutePath.Substring('/api/1.0'.Length)
+        $global:QualityRequests.Add("$Method $route")
         if ($route -like '/custom_fields/*') { return [pscustomobject]@{ data = [pscustomobject]@{ enum_options = @([pscustomobject]@{ gid = 'bug-option'; name = 'Bug' }) } } }
         if ($route -like '/workspaces/*/tasks/search') { return [pscustomobject]@{ data = $global:QualityfixtureTasks; next_page = $null } }
         if ($route -eq '/tasks/123' -and $Method -eq 'PUT') {
@@ -199,13 +201,27 @@ try {
     $message = ''
     try { $null = & (Join-Path $PluginRoot 'scripts\add-asana-task.ps1') -Repository $repository -Url 'https://app.asana.com/0/0/456' } catch { $message = $_.Exception.Message }
     Assert-Quality ($message -match "exampleapp.*example-profiles") 'Manual add accepted a foreign task without --force.'
-    $null = & (Join-Path $PluginRoot 'scripts\add-asana-task.ps1') -Repository $repository -Url 'https://app.asana.com/0/0/456' -Force
-    Assert-Quality ((Get-FactoryTask (Read-FactoryJson $context.statePath) '456').repoForce) 'Manual --force did not record the explicit routing override.'
-    foreach ($nonReady in @($config.asana.fields.done, $config.asana.fields.failed, $config.asana.fields.taken)) {
-        $global:QualityfixtureTasks = @(New-MetricTask '456' -Notes 'No Repo header' -Factory $nonReady)
+    # A refused launch leaves the task failed. Each case must start with a queued task.
+    foreach ($case in @(
+        @{ id = '456'; field = 'done' }
+        @{ id = '457'; field = 'failed' }
+        @{ id = '458'; field = 'taken' }
+    )) {
+        $id = $case.id
+        $field = $case.field
+        $global:QualityfixtureTasks = @(New-MetricTask $id -Notes 'No Repo header' -Factory $config.asana.fields.ready)
+        $null = & (Join-Path $PluginRoot 'scripts\add-asana-task.ps1') -Repository $repository -Url "https://app.asana.com/0/0/$id" -Force
+        $queued = Get-FactoryTask (Read-FactoryJson $context.statePath) $id
+        Assert-Quality ($queued.status -eq 'queued' -and $queued.repoForce) "Manual --force did not queue task $id with the routing override."
+
+        $global:QualityfixtureTasks = @(New-MetricTask $id -Notes 'No Repo header' -Factory $config.asana.fields.$field)
+        $global:QualityRequests.Clear()
         $message = ''
-        try { $null = & (Join-Path $PluginRoot 'scripts\start-worker-session.ps1') -Repository $repository -TaskId '456' -ClaudeCommand $fakeClaude } catch { $message = $_.Exception.Message }
-        Assert-Quality ($message -match 'Only Factory = Ready' -and -not @(Get-ChildItem $context.worktreeRoot -Directory).Count) 'A non-Ready manual worker created a checkout or escaped the claim boundary.'
+        try { $null = & (Join-Path $PluginRoot 'scripts\start-worker-session.ps1') -Repository $repository -TaskId $id -ClaudeCommand $fakeClaude } catch { $message = $_.Exception.Message }
+        Assert-Quality ($global:QualityRequests -contains "GET /tasks/$id") "Manual launch skipped the fresh read for $field task $id."
+        Assert-Quality ($message -ceq 'Only Factory = Ready can be claimed by a new manual worker.') "Expected a Ready refusal for $field task $id, got '$message'."
+        Assert-Quality (-not ($global:QualityRequests -notlike 'GET *')) "Manual launch attempted an Asana write for $field task $id."
+        Assert-Quality (-not @(Get-ChildItem $context.worktreeRoot -Directory).Count) "Manual launch created a checkout for $field task $id."
     }
     $config.repo = 'exampleapp'; Write-FactoryJsonAtomic $context.configPath $config
     $seeds = Get-FactoryMetricsSeeds -Config $config
