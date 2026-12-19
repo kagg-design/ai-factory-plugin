@@ -1,6 +1,7 @@
 #requires -Version 7.6
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot "factory-common.ps1")
+. (Join-Path $PSScriptRoot 'session-index.ps1')
 
 function Get-FactoryMatchingOrchestratorRows {
     param(
@@ -352,6 +353,9 @@ function Start-FactoryClaudeBackgroundOrchestrator {
     }
     Write-FactoryOrchestratorIdentity -Path (Join-Path ([string]$Context.projectData) 'orchestrator-session.json') `
         -RepositoryRoot $Context.repositoryRoot -Name ([string]$row.name) -SessionId $actualSessionId -BackgroundId $backgroundId
+    Invoke-FactorySessionIndexSafely 'Claude orchestrator start' {
+        Register-FactoryOrchestratorSessionIndex $Context 'claude' $actualSessionId ([string](Get-FactoryNestedValue $row 'transcriptPath' ''))
+    }
     if ($null -ne $Rotation) {
         $null = Complete-FactoryOrchestratorRotation -Context $Context -Rotation $Rotation -NewSessionId $actualSessionId
     }
@@ -437,6 +441,9 @@ function Wait-FactoryRespawnedOrchestrator {
         if ($rows.Count -eq 1) {
             Write-FactoryOrchestratorIdentity -Path (Join-Path ([string]$Context.projectData) 'orchestrator-session.json') `
                 -RepositoryRoot $Context.repositoryRoot -Name ([string]$rows[0].name) -SessionId $sessionId -BackgroundId $backgroundId
+            Invoke-FactorySessionIndexSafely 'Claude orchestrator respawn' {
+                Register-FactoryOrchestratorSessionIndex $Context 'claude' $sessionId ([string](Get-FactoryNestedValue $rows[0] 'transcriptPath' ''))
+            }
             Remove-Item -LiteralPath (Join-Path ([string]$Context.projectData) 'orchestrator-launch.json') -Force
             return $rows[0]
         }

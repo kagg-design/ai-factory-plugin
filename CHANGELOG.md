@@ -30,6 +30,19 @@
   result incomplete, and a log failure never fails a transition. See
   `docs/dev/FACTORY-EVENT-LOG.md`.
 
+- Index every task attempt's orchestrator and worker sessions (Claude, Codex,
+  Google) with their transcript paths in private project data. Backfill
+  earlier tasks in bounded, resumable chunks from recorded events, requests
+  and rotations, linking only what those records prove. Add the read-only
+  `factory sessions <task-id> [--limit N] [--offset N]` JSON command and
+  `Get-FactoryTaskConversation`: paged, ordered messages with stable anchors
+  and summarized tool steps. Each transcript is streamed once per read with
+  shared access, only from the Factory sessions, Claude projects and
+  CODEX_HOME folders, and an orchestrator shared by several attempts keeps
+  each attempt's own window. Missing transcripts are reported; Google
+  orchestrator turns, which have no timestamps, are reported as unscoped. See
+  `docs/dev/SESSION-INDEX.md`.
+
 - Add opt-in `factory init` profiles for generic, WordPress and Laravel
   projects, local handoff and team-owned PRs. Keep existing private
   configuration, legacy task modes and publication plan hashes unchanged.

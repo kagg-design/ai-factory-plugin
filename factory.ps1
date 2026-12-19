@@ -3,7 +3,7 @@
 param(
     [Parameter(Position = 0)]
     [ValidateSet(
-        "help", "init", "status", "stats", "ci", "pr", "merge", "inspect", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
+        "help", "init", "status", "stats", "ci", "pr", "merge", "inspect", "sessions", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
         "cleanup", "concurrency", "completion", "start", "restart", "rotate", "agents", "codex-server", "paths", "runtime", "config",
         "scheduler", "tick", "pause", "resume", "stop", "wait", "purge", "archive:seed", "rock", "source", "incident"
     )]
@@ -25,7 +25,7 @@ param(
         $staticValues = @(switch ($typedCommand) {
             "help" {
                 @(
-                    "init", "status", "stats", "ci", "pr", "inspect", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
+                    "init", "status", "stats", "ci", "pr", "inspect", "sessions", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
                     "cleanup", "concurrency", "completion", "start", "restart", "agents", "codex-server", "paths", "runtime",
                     "rotate", "config", "scheduler", "tick", "pause", "resume", "stop", "wait",
                     "purge", "archive:seed", "help"
@@ -61,7 +61,7 @@ param(
             if ($typedCommand -ne "preview") { return }
         }
 
-        if ($typedCommand -notin @("inspect", "review", "preview", "chat", "answer", "go", "pr", "hold", "reject", "cleanup", "retry")) { return }
+        if ($typedCommand -notin @("inspect", "sessions", "review", "preview", "chat", "answer", "go", "pr", "hold", "reject", "cleanup", "retry")) { return }
 
         try {
             $commandInfo = Get-Command $CommandName -ErrorAction Stop
@@ -160,7 +160,7 @@ $pluginRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $cliScript = Join-Path $pluginRoot "scripts\factory-cli.ps1"
 
 try {
-    if ($Command -in @('new', 'add') -and -not $MyInvocation.Statement) {
+    if ($Command -in @('new', 'add', 'sessions') -and -not $MyInvocation.Statement) {
         # With -File, PowerShell can silently bind --limit, --auto, etc. as
         # named parameters, even after --. Keep long options in argv order
         # and forward only explicit PowerShell parameters as named values.

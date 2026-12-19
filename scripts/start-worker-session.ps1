@@ -15,6 +15,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "asana-common.ps1")
 . (Join-Path $PSScriptRoot 'quality-gates.ps1')
 . (Join-Path $PSScriptRoot 'rock-common.ps1')
+. (Join-Path $PSScriptRoot 'session-index.ps1')
 
 if (-not $ClaudeCommand) {
     $ClaudeCommand = if ($env:CLAUDE_FACTORY_CLAUDE_COMMAND) {
@@ -613,6 +614,7 @@ verification|ci|stage|prod|external, and Regression: yes when applicable.
             Exit-FactoryMutex -Mutex $mutex
             $mutex = $null
         }
+        Invoke-FactorySessionIndexSafely 'worker launch' { Register-FactoryLaunchSessionIndex $context $config $task }
         [ordered]@{
             reused = $false
             taskId = $TaskId
@@ -757,6 +759,7 @@ verification|ci|stage|prod|external, and Regression: yes when applicable.
         Exit-FactoryMutex -Mutex $mutex
         $mutex = $null
     }
+    Invoke-FactorySessionIndexSafely 'worker launch' { Register-FactoryLaunchSessionIndex $context $config $task }
 
     [ordered]@{
         reused = $false

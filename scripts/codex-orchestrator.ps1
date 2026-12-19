@@ -4,6 +4,9 @@ Set-StrictMode -Version 2.0
 if ($null -eq (Get-Command Invoke-FactoryNativeProcess -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot "factory-common.ps1")
 }
+if ($null -eq (Get-Command Register-FactoryOrchestratorSessionIndex -ErrorAction SilentlyContinue)) {
+    . (Join-Path $PSScriptRoot 'session-index.ps1')
+}
 
 function Get-FactoryCodexSkillHome {
     if ($env:CLAUDE_FACTORY_CODEX_SKILL_HOME) {
@@ -1006,6 +1009,8 @@ You are the Factory Orchestrator for this repository. This bootstrap turn only e
         Write-Host "Resuming Codex factory conversation: $storedSessionId" -ForegroundColor Green
     }
 
+    # The native rollout path is resolved from CODEX_HOME when the index is read.
+    Invoke-FactorySessionIndexSafely 'Codex orchestrator start' { Register-FactoryOrchestratorSessionIndex $Context 'codex' $storedSessionId }
     $resumeArguments = @("--remote", [string]$sharedServer.endpoint, "resume") + $sharedArguments + @($storedSessionId)
     $previous = @{}
     try {

@@ -50,6 +50,8 @@ if (-not $RuntimeOnly) {
     & (Join-Path $PSScriptRoot 'rework-sync-blocked-result.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'worker-chat-attention-amend.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'codex-session-snapshot.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'session-index.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'session-transcripts.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'codex-server-identity.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'codex-orchestrator-start.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'orchestrator-name.tests.ps1') -PluginRoot $pluginRoot
@@ -2181,6 +2183,10 @@ try {
     $nativeLaunchState = Read-FactoryJson -Path $context.statePath
     Assert-Equal "plugin" ([string]$nativeLaunchState.agentResolutionCache.preferredResolution) "Native capability was not cached."
     Assert-True (Test-Path -LiteralPath $launch.worktree) "Worker worktree was not created."
+    $sessionIndexPath = Join-Path ([string]$context.projectData) "session-index\test-task.json"
+    $launchIndex = @((Read-FactoryJson -Path $sessionIndexPath).entries | Where-Object { [string]$_.role -eq "worker" })
+    Assert-True ($launchIndex.Count -eq 1 -and [int]$launchIndex[0].attempt -eq 1 -and [string]$launchIndex[0].backgroundId -eq "test1234" -and
+        [string]$launchIndex[0].sessionId -eq $fakeSessionId -and [string]$launchIndex[0].source -eq "launch") "The scheduler launch did not index its worker session."
 
     $previewConfigState = Read-FactoryJson -Path $context.configPath
     $previewConfigState.preview.openBrowser = $false
@@ -2413,6 +2419,11 @@ try {
     $launch = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\start-worker-session.ps1") -Repository $repository -TaskId "test-task" -Mode "auto" -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     $retryState = Read-FactoryJson -Path $context.statePath
     Assert-Equal 2 ([int]$retryState.tasks[0].attempts) "Retry did not advance exactly one attempt."
+    $retryIndex = @((Read-FactoryJson -Path $sessionIndexPath).entries | Where-Object { [string]$_.role -eq "worker" } | Sort-Object { [int]$_.attempt })
+    Assert-True ($retryIndex.Count -eq 2 -and [int]$retryIndex[1].attempt -eq 2 -and [bool]$retryIndex[0].endedAt -and -not $retryIndex[1].endedAt) "Reconcile and relaunch did not close attempt 1 and index attempt 2."
+    Assert-True ([bool](Read-FactoryJson -Path (Join-Path ([string]$context.projectData) "session-index\backfill.json")).completedAt) "Reconciliation did not finish the bounded backfill."
+    $sessionsPage = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $cliScriptPath sessions test-task --limit 5 -Repository $repository | Out-String) | ConvertFrom-Json -DateKind String
+    Assert-True ([int]$sessionsPage.paging.limit -eq 5 -and @($sessionsPage.sessions | Where-Object { [string]$_.role -eq "worker" }).Count -eq 2) "factory sessions did not return the indexed attempts."
 
     $answers = "Use the existing worktree.`nKeep the special payload intact."
     $answerTranscript = Join-Path $testRoot "answer-transcript.jsonl"

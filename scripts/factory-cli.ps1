@@ -37,6 +37,7 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "codex-orchestrator.ps1")
 . (Join-Path $PSScriptRoot "publication-ci.ps1")
 . (Join-Path $PSScriptRoot "factory-status-json.ps1")
+. (Join-Path $PSScriptRoot 'session-transcripts.ps1')
 # The CLI acts for whoever typed it, never for an actor inherited from a worker or the scheduler.
 Set-FactoryEventActor -Actor $(if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { 'orchestrator' } else { 'operator' })
 
@@ -2137,6 +2138,7 @@ function Write-CliHelp {
             "  factory pr <task-id>  (recover an interrupted automatic PR opening)",
             "  factory archive:seed [--preview]",
             "  factory inspect <task-id>",
+            "  factory sessions <task-id> [--limit 500] [--offset 0]  (read-only JSON of every task conversation)",
                 "  factory review <task-id>",
             "  factory preview [<task-id>|stop] [-NoOpen]",
             "  factory chat <task-id>",
@@ -2233,6 +2235,15 @@ function Write-CliHelp {
                 "factory inspect <task-id> [-NoReconcile]",
                 "Shows identity, requirements, session, artifacts, result, tests, and next action.",
                 "Task IDs have dynamic Tab completion in PowerShell."
+            ) | Write-Output
+        }
+        "sessions" {
+            @(
+                "factory sessions <task-id> [--limit 500] [--offset 0]",
+                "Prints, as JSON, the indexed orchestrator and worker sessions of every attempt and one page of their ordered messages.",
+                "--limit (1-1000, default 500) and --offset select the page; paging.nextOffset names the next one.",
+                "Each message has a role, timestamp, stable anchor and summarized tool steps. Missing transcripts are reported.",
+                "Read-only: it neither reconciles nor changes transcripts. Run factory status first to index new sessions."
             ) | Write-Output
         }
         "preview" {
@@ -2958,6 +2969,29 @@ if ($normalizedCommand -eq "purge") {
     exit 0
 }
 
+if ($normalizedCommand -eq 'sessions') {
+    $sessionsUsage = 'Use: factory sessions <task-id> [--limit 1-1000] [--offset N]'
+    # factory.ps1 forwards long options in argv order, with the task ID first.
+    if (-not $Target -and $remainingValues.Count -and -not ([string]$remainingValues[0]).StartsWith('-')) {
+        $Target = [string]$remainingValues[0]
+        $remainingValues.RemoveAt(0)
+    }
+    if (-not $Target -or $anyDestructiveOptionsUsed -or $startOptionsUsed -or $fileOptionUsed) { throw $sessionsUsage }
+    $sessionsPage = @{ limit = 500; offset = 0 }
+    for ($index = 0; $index -lt $remainingValues.Count; $index += 2) {
+        $name = ([string]$remainingValues[$index]).TrimStart('-')
+        $number = 0
+        if ($name -notin @('limit', 'offset') -or $index + 1 -ge $remainingValues.Count -or -not [int]::TryParse([string]$remainingValues[$index + 1], [ref]$number) -or
+            $number -lt 0 -or ($name -eq 'limit' -and ($number -lt 1 -or $number -gt 1000))) { throw $sessionsUsage }
+        $sessionsPage[$name] = $number
+    }
+    # Read-only: no reconciliation; transcripts are only opened for reading.
+    $sessionTask = @((Read-FactoryJson -Path ([string]$context.statePath)).tasks | Where-Object { [string]$_.id -ceq $Target }) | Select-Object -First 1
+    $conversation = Get-FactoryTaskConversation -Context $context -TaskId $Target -Task $sessionTask -Offset $sessionsPage.offset -Limit $sessionsPage.limit
+    if ($null -eq $sessionTask -and -not $conversation.indexed) { throw "Task '$Target' is unknown and has no indexed sessions." }
+    $conversation | ConvertTo-Json -Depth 20 -EscapeHandling EscapeHtml
+    exit 0
+}
 $reconcileWarning = Invoke-CliReconcile -Context $context
 $state = Read-FactoryJson -Path ([string]$context.statePath)
 $config = Read-FactoryJson -Path ([string]$context.configPath)

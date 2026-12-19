@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "codex-runtime.ps1")
 . (Join-Path $PSScriptRoot "worker-event.ps1")
 . (Join-Path $PSScriptRoot 'quality-gates.ps1')
+. (Join-Path $PSScriptRoot 'session-backfill.ps1')
 
 if (-not $ClaudeCommand) {
     $ClaudeCommand = if ($env:CLAUDE_FACTORY_CLAUDE_COMMAND) {
@@ -1026,4 +1027,11 @@ try {
             } finally { Exit-FactoryMutex -Mutex $stopLock }
         } catch { [Console]::Error.WriteLine("Could not stop stalled worker $($stalledTask.id): $($_.Exception.Message)") }
     }
+}
+
+# Record the sessions this pass observed, outside the ledger lock. The first
+# full pass also backfills tasks that ran before the session index existed.
+Invoke-FactorySessionIndexSafely 'reconciliation' {
+    if (-not $WorkerStopTaskId) { $null = Invoke-FactorySessionIndexBackfill $context $state $config }
+    foreach ($warning in @(Sync-FactorySessionIndex $context $state $WorkerStopTaskId)) { [Console]::Error.WriteLine($warning) }
 }

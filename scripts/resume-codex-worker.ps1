@@ -9,6 +9,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "factory-common.ps1")
 . (Join-Path $PSScriptRoot "codex-runtime.ps1")
 . (Join-Path $PSScriptRoot "worker-event.ps1")
+. (Join-Path $PSScriptRoot 'session-index.ps1')
 # The operator resumes the worker here. The copied worker environment is for the Codex child only.
 Set-FactoryEventActor -Actor operator -ScriptOnly
 
@@ -56,6 +57,11 @@ try {
         }
     } finally { Exit-FactoryMutex -Mutex $replyMutex }
 
+    Invoke-FactorySessionIndexSafely 'Codex resume' {
+        Set-FactorySessionIndexEntry -Context $context -TaskId $TaskId -Attempt ([int](Get-FactoryNestedValue $task 'attempts' 0)) `
+            -Role worker -Engine codex -SessionId $threadId -BackgroundId ([string]$session.id) `
+            -TranscriptPath ([string]$session.transcriptPath) -Reopen -Source 'resume'
+    }
     & $CodexCommand resume -C $worktree --approve-for-me $threadId
     $interactiveExit = $LASTEXITCODE
     if ($interactiveExit -ne 0) { throw "Codex interactive resume exited with code $interactiveExit." }

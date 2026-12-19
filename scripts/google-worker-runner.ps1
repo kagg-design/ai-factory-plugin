@@ -10,6 +10,7 @@ $env:CLAUDE_FACTORY_HOME = $RuntimeHome
 . (Join-Path $PSScriptRoot 'factory-common.ps1')
 . (Join-Path $PSScriptRoot 'google-worker.ps1')
 . (Join-Path $PSScriptRoot 'worker-event.ps1')
+. (Join-Path $PSScriptRoot 'session-index.ps1')
 
 $context = & (Join-Path $PSScriptRoot 'project-context.ps1') -Repository $Repository | ConvertFrom-Json -DateKind String
 if (-not (Test-FactoryPathInsideRoot $RequestPath $context.sessionsPath)) { throw 'Invalid Google worker request.' }
@@ -52,6 +53,12 @@ function Assert-GoogleWorkerReservation {
 
 $task = Get-ReservedGoogleTask -Wait
 $root = $task.worktree
+# The runner log beside the request is this session's transcript.
+$googleIndexEntry = @{
+    Context = $context; TaskId = [string]$task.id; Attempt = [int]$request.attempt; Role = 'worker'; Engine = 'gemini'
+    SessionId = [string]$request.sessionId; TranscriptPath = ($RequestPath -replace '\.json$', '.log'); Source = 'runner'
+}
+Invoke-FactorySessionIndexSafely 'Google worker start' { Set-FactorySessionIndexEntry @googleIndexEntry -Reopen }
 $marker = 'FACTORY_RESULT'
 $result = [ordered]@{
     taskId=$task.id; branch=$task.branch; worktree=$root; status='failed'; commit=''; baseCommit=''
@@ -197,3 +204,4 @@ try {
 $null = Get-ReservedGoogleTask
 $message = $marker + [Environment]::NewLine + ($result | ConvertTo-Json -Depth 20 -Compress)
 $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId $request.sessionId -Worktree $root -Message $message -EventName 'GoogleWorkerStop'
+Invoke-FactorySessionIndexSafely 'Google worker stop' { Set-FactorySessionIndexEntry @googleIndexEntry -EndedAt (Get-FactoryUtcTimestamp) }

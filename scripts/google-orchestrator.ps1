@@ -1,6 +1,7 @@
 #requires -Version 7.6
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'google-model.ps1')
+. (Join-Path $PSScriptRoot 'session-index.ps1')
 
 function Get-FactoryGoogleToolDeclarations {
     @(
@@ -181,6 +182,7 @@ function Start-FactoryGoogleOrchestrator {
         $null = Complete-FactoryOrchestratorRotation -Context $Context -Rotation $Rotation -NewSessionId $sessionId
         Write-Host "Previous task handoff: $($Rotation.handoffPath)"
     }
+    Invoke-FactorySessionIndexSafely 'Google orchestrator start' { Register-FactoryOrchestratorSessionIndex $Context 'google' $sessionId $path }
     Write-Host "Google model: $($Settings.model). Use /events for scheduler updates, /retry for an unfinished turn and /exit to close."
     if ($session.pendingRequestId) { Write-Host 'A turn is pending. Enter /retry to continue.' }
     $seen = 0L

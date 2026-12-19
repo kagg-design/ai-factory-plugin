@@ -360,6 +360,9 @@ try {
                 -Name ([string]$background.name) `
                 -SessionId $backgroundSessionId `
                 -BackgroundId $backgroundId
+            Invoke-FactorySessionIndexSafely 'Claude orchestrator attach' {
+                Register-FactoryOrchestratorSessionIndex $context 'claude' $backgroundSessionId ([string](Get-FactoryNestedValue $background 'transcriptPath' ''))
+            }
         }
         if ([string]$background.name -cne $sessionName) {
             Write-Warning "This running conversation is named '$([string]$background.name)'. The configured name '$sessionName' will apply after factory restart."
