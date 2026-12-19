@@ -2,11 +2,8 @@
 # Append-only NDJSON event log for factory task transitions.
 # Schema and contract: docs/dev/FACTORY-EVENT-LOG.md. Dot-sourced by factory-common.ps1.
 
-$script:FactoryEventSchemaVersion = 1
-$script:FactoryEventActors = @('factory', 'orchestrator', 'worker', 'operator')
-$script:FactoryEventDefaultMaxBytes = 8MB
-$script:FactoryEventSessionClosedStates = @('done', 'stopped', 'failed')
-$script:FactoryEventCommitLockMilliseconds = 200
+# Scripts invoked with & can inherit these functions without the loader's
+# script variables. Only the actor pin belongs to the calling script.
 
 function Get-FactoryEventLogPaths {
     param([Parameter(Mandatory = $true)][string]$ProjectData)
@@ -20,7 +17,7 @@ function Get-FactoryEventLogMaxBytes {
     if ([long]::TryParse([string]$env:CLAUDE_FACTORY_EVENT_LOG_MAX_BYTES, [ref]$configured) -and $configured -gt 0) {
         return $configured
     }
-    return [long]$script:FactoryEventDefaultMaxBytes
+    return [long]8MB
 }
 
 function Get-FactoryEventLogSegments {
@@ -46,7 +43,7 @@ function Write-FactoryEventLogWarning {
     try {
         $entry = [ordered]@{ timestamp = Get-FactoryUtcTimestamp; event = 'event-log-write-failed'; pid = $PID; error = $Message }
         [IO.File]::AppendAllText((Join-Path $ProjectData 'scheduler.stderr.log'),
-            ($entry | ConvertTo-Json -EscapeHandling EscapeHtml -Compress) + [Environment]::NewLine, $script:FactoryUtf8NoBom)
+            ($entry | ConvertTo-Json -EscapeHandling EscapeHtml -Compress) + [Environment]::NewLine)
     } catch {}
 }
 
@@ -66,7 +63,7 @@ function Write-FactoryEvents {
         foreach ($event in @($Events)) {
             [void]$text.Append(($event | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10 -Compress)).Append("`n")
         }
-        $bytes = $script:FactoryUtf8NoBom.GetBytes($text.ToString())
+        $bytes = [Text.Encoding]::UTF8.GetBytes($text.ToString())
         $limit = if ($MaxBytes -gt 0) { $MaxBytes } else { Get-FactoryEventLogMaxBytes }
         [void][IO.Directory]::CreateDirectory([string]$paths.directory)
         # One short named mutex per log orders appends and rotation across processes.
@@ -118,7 +115,7 @@ function Read-FactoryEventLogFile {
     try {
         $buffer = [IO.MemoryStream]::new()
         $stream.CopyTo($buffer)
-        $text = $script:FactoryUtf8NoBom.GetString($buffer.ToArray())
+        $text = [Text.Encoding]::UTF8.GetString($buffer.ToArray())
     } finally { $stream.Dispose() }
     $lines = $text.Split("`n")
     # The final element is empty after a complete line, or a partial write otherwise.
@@ -224,7 +221,7 @@ function Get-FactoryEventActor {
     $pinned = [string](Get-Variable -Name FactoryEventActorPin -Scope Script -ValueOnly -ErrorAction SilentlyContinue)
     if ($pinned) { return $pinned }
     $explicit = [string]$env:CLAUDE_FACTORY_EVENT_ACTOR
-    if ($explicit -and $explicit -in $script:FactoryEventActors) { return $explicit.ToLowerInvariant() }
+    if ($explicit -and $explicit -in @('factory', 'orchestrator', 'worker', 'operator')) { return $explicit.ToLowerInvariant() }
     if ($env:CLAUDE_FACTORY_TASK_ID) { return 'worker' }
     if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { return 'orchestrator' }
     return 'operator'
@@ -241,7 +238,7 @@ function Get-FactoryEventSessionInfo {
     return [pscustomobject]@{
         id = $id; sessionId = $(if ($sessionId) { $sessionId } else { $id }); state = $state
         runtime = [string](Get-FactoryNestedValue -Target $session -Name 'runtime' -Default 'claude')
-        open = $state -notin $script:FactoryEventSessionClosedStates
+        open = $state -notin @('done', 'stopped', 'failed')
     }
 }
 
@@ -302,7 +299,7 @@ function New-FactoryEventRecord {
     )
 
     $record = [ordered]@{
-        schemaVersion = $script:FactoryEventSchemaVersion
+        schemaVersion = 1
         seq = $null
         eventId = [Guid]::NewGuid().ToString()
         ts = Get-FactoryUtcTimestamp
@@ -457,7 +454,7 @@ function Get-FactoryEventLogTailSequence {
             $buffer = [IO.MemoryStream]::new()
             $stream.CopyTo($buffer)
         } finally { $stream.Dispose() }
-        $lines = $script:FactoryUtf8NoBom.GetString($buffer.ToArray()).Split("`n")
+        $lines = [Text.Encoding]::UTF8.GetString($buffer.ToArray()).Split("`n")
         # The last element is empty or partial; the first may begin mid-line.
         $first = if ($start -gt 0) { 1 } else { 0 }
         for ($index = $lines.Count - 2; $index -ge $first; $index--) {
@@ -544,7 +541,7 @@ function Write-FactoryLedgerTransitionEvents {
 
     if ($null -eq $Plan -or @($Plan.events).Count -eq 0) { return }
     # The project mutex is held: wait only briefly for the log, then skip with a warning.
-    $null = Write-FactoryEvents -ProjectData ([string]$Plan.projectData) -Events @($Plan.events) -LockTimeoutMilliseconds $script:FactoryEventCommitLockMilliseconds
+    $null = Write-FactoryEvents -ProjectData ([string]$Plan.projectData) -Events @($Plan.events) -LockTimeoutMilliseconds 200
 }
 
 function Get-FactoryReplayedTaskStatuses {

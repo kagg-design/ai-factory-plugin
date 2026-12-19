@@ -40,7 +40,7 @@ try {
     & git init --quiet $repository
     Assert-LedgerEvents ($LASTEXITCODE -eq 0) 'Could not initialize the fixture repository.'
     $context = & (Join-Path $PluginRoot 'scripts\project-context.ps1') -Repository $repository -Initialize | ConvertFrom-Json -DateKind String
-    $env:CLAUDE_FACTORY_EVENT_ACTOR = 'factory'
+    Set-FactoryEventActor -Actor factory
 
     # A scheduler tick rewrites every task unchanged: no task is diffed, no event written.
     Save-LedgerFixture { param($s) $s.tasks = @(1..300 | ForEach-Object { New-LedgerFixtureTask "bulk-$_" }) }
@@ -58,6 +58,33 @@ try {
     Assert-LedgerEvents ($statistics.diffedTasks -eq 1 -and $changed.Count -eq 1 -and $changed[0].type -eq 'task.starting') 'Only the changed task should be diffed.'
     Save-LedgerFixture { param($s) foreach ($t in $s.tasks) { $t.brief = "$($t.brief)." } }
     Assert-LedgerEvents ((Get-LedgerFixtureEvents).Count -eq $baseline) 'A content-only rewrite appended events.'
+
+    # A file invoked with & inherits the writer functions but has its own script scope.
+    $nestedWriter = Join-Path $fixtureRoot 'nested-writer.ps1'
+    @'
+param([switch]$Rock)
+if ($Rock) {
+    . (Join-Path $PluginRoot 'scripts\rock-common.ps1')
+    Save-LedgerFixture { param($s) (Get-LedgerFixtureTask $s 'bulk-8').status = 'starting' }
+} else {
+    Set-FactoryEventActor -Actor orchestrator -ScriptOnly
+    Save-LedgerFixture {
+        param($s)
+        $task = Get-LedgerFixtureTask $s 'bulk-8'
+        $task.status = 'running'
+        $task.backgroundSession = @{ id = 'nested'; state = 'working' }
+    }
+}
+'@ | Set-Content -LiteralPath $nestedWriter
+    # The unpinned child should see its environment even though the parent is pinned.
+    Invoke-FactoryWithEventActor -Actor worker { & $nestedWriter -Rock }
+    & $nestedWriter
+    $nested = @(Get-LedgerFixtureEvents 'bulk-8' | Where-Object seq -gt $baseline)
+    $history = @($nested | ForEach-Object { "$($_.type):$($_.actor):$($_.schemaVersion)" }) -join ','
+    Assert-LedgerEvents ($history -ceq 'task.starting:worker:1,worker-session.started:orchestrator:1,task.running:orchestrator:1') "Nested writer lost or misattributed events: $history"
+    Assert-LedgerEvents ((Get-FactoryEventActor) -ceq 'factory' -and $env:CLAUDE_FACTORY_EVENT_ACTOR -ceq 'factory') 'A child script actor pin leaked to the caller.'
+    $warnings = Join-Path $context.projectData 'scheduler.stderr.log'
+    Assert-LedgerEvents (-not [IO.File]::Exists($warnings) -or [IO.File]::ReadAllText($warnings) -notmatch 'event-log-write-failed') 'Nested ledger writes produced event log warnings.'
 
     # A held event log lock costs the project mutex at most the short commit wait.
     $marker = Join-Path $fixtureRoot 'lock-held'
