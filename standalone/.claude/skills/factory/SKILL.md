@@ -81,7 +81,9 @@ a review; the receipt remains pending across orchestrator downtime. Never apply
 the candidate in the application checkout. Changes requested by review trigger
 at most the configured repair budget; conflicting or exhausted work alerts the
 operator. Approval from every reporting project triggers independent source
-integration when `autoInstall` is enabled.
+integration when `autoInstall` is enabled. With explicit `autoPush`, the native
+controller can publish verified Factory installations. Check `result.pushStatus`
+before reporting a push. A skipped or failed push leaves the repair resolved.
 When a `factory-incident-installed` attention edge arrives, confirm the native
 incident status is `resolved`. Record quiet completion when no restart is
 needed; notify the operator when a restart is required. Do not treat a

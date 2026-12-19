@@ -2,6 +2,12 @@
 
 ## Unreleased — 4.0.0
 
+- Add optional `autoPush` to the incident policy. After a verified automatic
+  or manual installation, Factory can publish a clean source `main` containing
+  only recorded repairs. It verifies the remote tip, records the outcome and
+  registers the push for CI. A skipped or failed push leaves the incident
+  resolved. The option defaults to off.
+
 - Add `factory status --json [--all]`: one versioned, read-only JSON document
   for the current project or every factory on this machine, with scheduler
   health, state freshness, worker capacity, unfinished tasks with stage, age,

@@ -2910,6 +2910,15 @@ function Get-FactorySourcePublicationIssue {
     } elseif ($Matches[2] -ne '0') {
         $status = 'diverged'
         $reason = "Local Factory main and $ref have diverged. Direct publication waits for the operator to reconcile both histories."
+        if ($namedRemote -and (Get-Command Get-FactoryIncidentRuntimeHome -ErrorAction SilentlyContinue)) {
+            try {
+                $incidentHome = Get-FactoryIncidentRuntimeHome $Context
+                $policy = Get-FactoryIncidentPolicy $incidentHome
+                if ((Get-FactoryNestedValue $policy 'autoPush' $false) -and (Test-FactorySamePath $policy.sourceRepository $root)) {
+                    $reason += " Only after reconciling and reviewing the result, the operator may run git push $remote refs/heads/main:refs/heads/main"
+                }
+            } catch { } # A missing incident policy must not suppress the divergence warning.
+        }
     } else {
         $status = 'ahead'
         $reason = "Local Factory main is ahead of $ref. Direct publication is waiting. Notify the operator to review all unpublished commits."

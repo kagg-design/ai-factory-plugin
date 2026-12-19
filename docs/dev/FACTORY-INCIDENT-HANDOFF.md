@@ -38,7 +38,7 @@ An operator configures this shared policy once with `factory incident configure
 
 ```json
 {"version":1,"enabled":true,"autoDispatch":true,"autoInstall":true,
- "notifyInCodex":true,
+ "autoPush":false,"notifyInCodex":true,
  "sourceRepository":"C:\\path\\to\\ai-factory-plugin",
  "codexCommand":"codex","maxAttempts":2,"timeoutSeconds":1800,
  "validationScripts":["tests/rock-publication.tests.ps1",
@@ -78,7 +78,9 @@ The owner's scheduler handles maintenance chat notifications.
 
 The policy authorizes diagnosis and a candidate Factory repair. Explicit
 `autoInstall: true` additionally authorizes the guarded installation after
-unanimous origin review; it never authorizes application changes. Shipped
+unanimous origin review. The separate optional boolean `autoPush` defaults to
+`false`. It applies to verified installations in the Factory source repository
+only. Keep it off for operator-managed publication. Shipped
 installations have no enabled policy. A missing Codex installation leaves a
 visible failed handoff; it does not become a requirement for normal workers.
 
@@ -154,6 +156,42 @@ Before automatic installation and during manual resolution, Factory runs
 the public mirror policy. It checks the committed file list, modes and text
 without creating a bundle. Review new public paths in `maintenance/public-files.txt`.
 CI and the publication dry run still require Gitleaks.
+
+### Publishing installed repairs
+
+To opt in, copy the complete owner policy to a separate file, set
+`"autoPush": true`, review the other settings and run
+`factory incident configure --file REVIEWED_POLICY` from the owner runtime.
+Check `autoPush` in `factory incident status`. Omit the field or set it to
+`false` to disable publication. Configuration alone never pushes existing
+commits.
+
+After an automatic install or a successful manual `factory incident resolve`,
+the controller records resolution before attempting publication. It checks
+the configured source project for direct publication to `main` and uses its
+named remote (default `origin`). Fetch and push must point to the same single
+destination. The checkout must be clean with the installed commit at the tip
+of `main`. Remote main must be an ancestor, and every unpublished commit must
+match an installed repair in the same source repository's queue. Superseding
+an incident does not authorize publication. Unrelated commits require operator
+review and manual publication.
+
+The controller makes one non-interactive fast-forward push of
+`refs/heads/main:refs/heads/main`, with hooks enabled and a 30-second limit
+per network command. It verifies the exact remote tip and registers the SHA
+in the source project's existing CI journal when GitHub Actions monitoring
+applies. Inspect `factory ci` for blocking failures.
+
+Inspect `result.pushStatus` and `result.pushReason` in `factory incident status ID`.
+The controller also records these fields in
+`incidents/jobs/ID/ATTEMPT/installation-receipt.json`. A verified push includes
+`remote`, `pushedCommit` and `pushedAt`. The operator's manual input file stays
+unchanged. A skipped or failed push leaves the repair resolved. Review the
+source-publication notice and reconcile divergence before a manual push. A
+later installation can publish multiple recorded repairs together. Repeating
+`resolve` on an already resolved incident never triggers another push.
+
+### Installation notices
 
 After native resolution verifies an installed commit, each originating factory
 gets one `factory-incident-installed` attention edge. Routine completion is

@@ -74,6 +74,7 @@ if (-not $RuntimeOnly) {
     & (Join-Path $PSScriptRoot 'factory-incidents.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'factory-incident-event-loop.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'incident-ignored-report-install.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'incident-auto-push.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'incident-stale-base.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'factory-incident-notification-ack.tests.ps1') -PluginRoot $pluginRoot
     & (Join-Path $PSScriptRoot 'rock-migration.tests.ps1') -PluginRoot $pluginRoot

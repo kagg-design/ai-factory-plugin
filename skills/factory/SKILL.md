@@ -62,7 +62,9 @@ integration, and output. Apply these Codex adaptations:
   `factory incident review ID --file RECEIPT` for its exact attempt and hash;
   delivery alone is not a review. With explicit `autoInstall` policy and approval
   from every origin, the native controller validates and installs the candidate
-  in clean Factory `main`. Application state remains outside this repair flow.
+  in clean Factory `main`. With explicit `autoPush`, the controller can then
+  publish recorded Factory repairs. Check the resolution's `pushStatus`
+  before reporting publication. Application state remains outside this repair flow.
   If the incident policy is disabled, ask the operator to authorize the repair
   in the Factory development chat and provide `do <absolute task path>` to send
   there. Writing the report does not authorize a repair or a `factory new`/`add`

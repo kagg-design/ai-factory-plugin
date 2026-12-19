@@ -139,6 +139,8 @@ function Get-FactoryIncidentPolicy {
     if (-not (Test-Path -LiteralPath $paths.policy)) { return $null }
     $policy=Read-FactoryJson $paths.policy
     if (-not [bool]$policy.enabled -and -not $IncludeDisabled) { return $null }
+    if ($policy.PSObject.Properties['autoPush'] -and $policy.autoPush -isnot [bool]) { throw 'Incident autoPush must be a boolean.' }
+    if (-not $policy.PSObject.Properties['autoPush']) { Set-FactoryProperty $policy 'autoPush' $false }
     if ($policy.PSObject.Properties['businessCodexHome'] -and
         ($policy.businessCodexHome -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($policy.businessCodexHome))) {
         throw 'Incident businessCodexHome must be an absolute Codex profile directory.'
@@ -160,9 +162,10 @@ function Set-FactoryIncidentPolicy {
     param($Context, [string]$File)
     $policy=Read-FactoryJson ([IO.Path]::GetFullPath($File))
     if ($policy.PSObject.Properties['sharedRuntimeHome']) { return Set-FactorySharedIncidentHome $Context $policy }
-    foreach ($key in @($policy.PSObject.Properties.Name)) { if ($key -cnotin @('version','enabled','autoDispatch','autoInstall','notifyInCodex','sourceRepository','codexCommand','businessCodexHome','maxAttempts','timeoutSeconds','validationScripts')) { throw 'Unknown incident policy field.' } }
+    foreach ($key in @($policy.PSObject.Properties.Name)) { if ($key -cnotin @('version','enabled','autoDispatch','autoInstall','autoPush','notifyInCodex','sourceRepository','codexCommand','businessCodexHome','maxAttempts','timeoutSeconds','validationScripts')) { throw 'Unknown incident policy field.' } }
     if ([int]$policy.version -ne 1 -or $policy.enabled -isnot [bool] -or $policy.autoDispatch -isnot [bool]) { throw 'Incident policy requires version 1 and explicit boolean switches.' }
     if($null -ne (Get-FactoryNestedValue $policy 'autoInstall') -and $policy.autoInstall -isnot [bool]){throw 'Incident autoInstall must be a boolean.'}
+    if($policy.PSObject.Properties['autoPush'] -and $policy.autoPush -isnot [bool]){throw 'Incident autoPush must be a boolean.'}
     if($null -ne (Get-FactoryNestedValue $policy 'notifyInCodex') -and $policy.notifyInCodex -isnot [bool]){throw 'Incident notifyInCodex must be a boolean.'}
     $policy.sourceRepository=[IO.Path]::GetFullPath([string]$policy.sourceRepository)
     $paths=Get-FactoryIncidentPaths (Get-FactoryLocalIncidentHome $Context)
@@ -183,7 +186,7 @@ function Set-FactoryIncidentPolicy {
         }
         Write-FactoryJsonAtomic $paths.policy $policy
     } finally { Exit-FactoryMutex $mutex }
-    [pscustomobject]@{enabled=$policy.enabled;autoDispatch=$policy.autoDispatch;autoInstall=[bool](Get-FactoryNestedValue $policy 'autoInstall' $false);notifyInCodex=[bool](Get-FactoryNestedValue $policy 'notifyInCodex' $false);sourceRepository=$policy.sourceRepository;policyPath=$paths.policy}
+    [pscustomobject]@{enabled=$policy.enabled;autoDispatch=$policy.autoDispatch;autoInstall=[bool](Get-FactoryNestedValue $policy 'autoInstall' $false);autoPush=[bool](Get-FactoryNestedValue $policy 'autoPush' $false);notifyInCodex=[bool](Get-FactoryNestedValue $policy 'notifyInCodex' $false);sourceRepository=$policy.sourceRepository;policyPath=$paths.policy}
 }
 
 function Get-FactoryIncidents {
@@ -1502,6 +1505,158 @@ function Reject-FactoryIncident {
     [pscustomobject]@{rejected=$true;alreadyRejected=$false;id=$Id;patchHash=$hash}
 }
 
+function Invoke-FactoryIncidentPush {
+    # Never include native output, URLs or exception text in persistent receipts.
+    param($Context,$Policy,$Item,[string]$RuntimeHome)
+    $outcome=[ordered]@{pushStatus='skipped';pushReason='Source checkout could not be verified.';remote=''}
+    if((Get-FactoryNestedValue $Policy 'autoPush') -isnot [bool] -or -not $Policy.autoPush -or -not $Policy.enabled){
+        $outcome.pushReason='Incident publication is disabled.'
+        return $outcome
+    }
+    $source=[string]$Policy.sourceRepository
+    $commit=[string]$Item.result.installedCommit
+    $environment=@{
+        GIT_TERMINAL_PROMPT='0';GCM_INTERACTIVE='Never';GIT_ASKPASS=$null;SSH_ASKPASS_REQUIRE='never'
+        GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10'
+        GIT_NO_REPLACE_OBJECTS='1';GIT_NO_LAZY_FETCH='1'
+    }
+    function Invoke-IncidentGit {
+        param([string[]]$Arguments,[string]$Failure)
+        $outcome.pushReason=$Failure
+        $result=Invoke-FactoryNativeProcess git (@('-C',$source)+$Arguments) -Environment $environment -TimeoutSeconds 30 -KillProcessTreeOnTimeout -ReturnOnTimeout
+        if(Get-FactoryNestedValue $result 'timedOut' $false){
+            $outcome.pushReason="$Failure Git timed out."
+            throw 'Timeout'
+        }
+        if($result.exitCode -ne 0 -or (Get-FactoryNestedValue $result 'outputCaptureIncomplete' $false)){throw 'Git failed'}
+        return [string]$result.stdout
+    }
+    try {
+        if(-not (Test-FactorySamePath $Context.repositoryRoot $source) -or
+            -not (Test-FactorySamePath $Item.sourceRepository $source) -or
+            $Item.status -cne 'resolved' -or $Item.result.installed -ne $true -or $commit -cnotmatch '^[a-f0-9]{40}$'){
+            return $outcome
+        }
+        # All checks and the push must use the source checkout's own refs and index.
+        if($env:GIT_DIR -or $env:GIT_COMMON_DIR -or $env:GIT_WORK_TREE -or $env:GIT_INDEX_FILE -or $env:GIT_OBJECT_DIRECTORY){
+            $outcome.pushReason='Git environment overrides the Factory source checkout.'
+            return $outcome
+        }
+        $config=Read-FactoryJson $Context.configPath
+        if(-not (Test-FactorySourcePublicationTarget $Context $config)){
+            $outcome.pushReason='Only direct publication of Factory source main is eligible.'
+            return $outcome
+        }
+        $remote=[string](Get-FactoryNestedValue $config 'remote' 'origin')
+        if($remote -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9_./-]*\z'){
+            $outcome.pushReason='Factory source requires a named Git remote.'
+            return $outcome
+        }
+        $outcome.remote=$remote
+        $outcome.pushReason='Factory main must be clean and checked out at the installed commit.'
+        if((Get-FactoryIncidentCleanMain $source) -cne $commit){return $outcome}
+
+        # Verify the same single destination that will be updated. A push URL
+        # can otherwise point elsewhere or expand to several repositories.
+        $outcome.pushStatus='failed'
+        $fetchUrl=Invoke-IncidentGit @('remote','get-url','--all',$remote) 'Cannot identify the fetch remote.'
+        $pushUrl=Invoke-IncidentGit @('remote','get-url','--push','--all',$remote) 'Cannot identify the push remote.'
+        if(-not $fetchUrl -or $fetchUrl -match '[\r\n]' -or $fetchUrl -cne $pushUrl){
+            $outcome.pushStatus='skipped';$outcome.pushReason='Fetch and push must use one matching destination.'
+            return $outcome
+        }
+        $tracking="refs/remotes/$remote/main"
+        $null=Invoke-IncidentGit @('fetch','--no-tags','--no-prune','--no-recurse-submodules','--refmap=',$remote,"refs/heads/main:$tracking") 'Could not fetch remote main.'
+        $tip=Invoke-IncidentGit @('rev-parse','--verify',"$tracking^{commit}") 'Cannot verify fetched main.'
+        if($tip -cnotmatch '^[a-f0-9]{40}$'){throw 'Invalid remote revision'}
+        $outcome.pushStatus='skipped'
+        if($tip -ceq $commit){$outcome.pushReason='Remote main already contains the installed tip.';return $outcome}
+        $null=Invoke-IncidentGit @('merge-base','--is-ancestor',$tip,$commit) 'Remote main is not a verified ancestor of the installed commit.'
+        $range=Invoke-IncidentGit @('rev-list',"$tip..$commit",'--') 'Cannot enumerate unpublished commits.'
+        $outcome.pushReason='Unpublished history includes a commit without a verified incident installation.'
+        $installed=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach($record in @(Get-FactoryIncidents $RuntimeHome)){
+            if($record.status -cne 'resolved' -or -not (Test-FactorySamePath $source $record.sourceRepository)){continue}
+            $resolution=Get-FactoryNestedValue $record 'result'
+            if((Get-FactoryNestedValue $resolution 'installed') -is [bool] -and $resolution.installed){
+                $verified=[string](Get-FactoryNestedValue $resolution 'installedCommit')
+                if($verified -cmatch '^[a-f0-9]{40}$'){[void]$installed.Add($verified)}
+            }
+        }
+        if(-not $range -or -not $installed.Contains($commit)){return $outcome}
+        foreach($sha in ($range -split '\r?\n')){
+            if($sha -cnotmatch '^[a-f0-9]{40}$' -or -not $installed.Contains($sha)){return $outcome}
+        }
+
+        if(-not (Get-Command Register-FactoryCiPublication -ErrorAction SilentlyContinue)){
+            . (Join-Path $PSScriptRoot 'publication-ci.ps1')
+        }
+        $outcome.pushReason='Cannot verify the Factory publication CI gate.'
+        $slug=Get-FactoryCiRepository -Context $Context -Config $config -Remote $remote
+        if($slug -and (Get-FactoryCiStatus $Context $config).blocked){
+            $outcome.pushReason='Publication CI is blocked. Inspect factory ci.'
+            return $outcome
+        }
+        $outcome.pushReason='Factory main changed during publication checks.'
+        if((Get-FactoryIncidentCleanMain $source) -cne $commit){return $outcome}
+        $outcome.pushStatus='failed'
+        # Constrain repository defaults to a single branch, even for remotes
+        # configured to mirror, publish additional tags or recurse into submodules.
+        $null=Invoke-IncidentGit @('-c','push.followTags=false','-c','push.recurseSubmodules=no','-c',"remote.$remote.mirror=false",
+            'push',$remote,'refs/heads/main:refs/heads/main') 'Fast-forward push failed or was rejected.'
+        $published=Invoke-IncidentGit @('ls-remote','--exit-code','--refs',$remote,'refs/heads/main') 'Cannot verify remote main after push.'
+        if($published -cne "$commit$([char]9)refs/heads/main"){
+            $outcome.pushReason='Remote main differs from the installed commit after push.'
+            return $outcome
+        }
+        $outcome.pushStatus='pushed';$outcome.pushReason=''
+        $outcome.pushedCommit=$commit;$outcome.pushedAt=Get-FactoryUtcTimestamp
+        if($slug){
+            $task=[pscustomobject]@{id="incident:$($Item.id)";title="Factory repair $($Item.id.Substring(0,8))"}
+            try { Register-FactoryCiPublication -Context $Context -Task $task -Slug $slug -Branch main -Sha $commit }
+            catch { $outcome.ciError='The verified repair push could not be registered for CI.' }
+        }
+    } catch {
+        # The stage-specific reason above is safe even when Git prints credentials.
+    }
+    return $outcome
+}
+
+function Publish-FactoryInstalledIncident {
+    param($Context,$Policy,$Item,[string]$RuntimeHome)
+    $paths=Get-FactoryIncidentPaths $RuntimeHome
+    $commit=$Item.result.installedCommit
+    # Serialize with automatic installations. Network I/O never owns the queue mutex.
+    $installMutex=$null
+    try {
+        $installMutex=Enter-FactoryMutex ($paths.mutex+'-install')
+        $push=Invoke-FactoryIncidentPush $Context $Policy $Item $RuntimeHome
+    } catch {
+        $push=[ordered]@{pushStatus='failed';pushReason='Publication could not complete. Verify remote main.';remote=''}
+    } finally { Exit-FactoryMutex $installMutex }
+    $mutex=Enter-FactoryMutex $paths.mutex
+    try {
+        $path=Join-Path $paths.queue "$($Item.id).json"
+        $current=Read-FactoryJson $path
+        if($current.status -cne 'resolved' -or $current.attemptId -cne $Item.attemptId -or
+            $current.result.installedCommit -cne $commit){throw 'Incident changed after installation.'}
+        # Always use the controller-owned receipt, including for manual
+        # resolution. Never write to the operator's input file.
+        $receipt=[ordered]@{
+            attemptId=$current.attemptId;patchHash=$current.result.patchHash;installedCommit=$commit
+            restartScope=$current.completionNotice.restartScope;restartReason=$current.completionNotice.restartReason
+        }
+        foreach($key in $push.Keys){
+            $receipt[$key]=$push[$key]
+            Set-FactoryProperty $current.result $key $push[$key]
+        }
+        Write-FactoryJsonAtomic $path $current
+        $receiptPath=Join-Path $paths.root "jobs/$($Item.id)/$($Item.attemptId)/installation-receipt.json"
+        Write-FactoryJsonAtomic $receiptPath $receipt
+        return $push
+    } finally { Exit-FactoryMutex $mutex }
+}
+
 function Resolve-FactoryIncident {
     param($Context,[string]$Id,[string]$File)
     $incidentHome=Get-FactoryIncidentRuntimeHome $Context
@@ -1631,8 +1786,17 @@ function Resolve-FactoryIncident {
         Set-FactoryProperty $item 'completionNotice' ([ordered]@{version=1;installedCommit=$commit;createdAt=$completedAt;restartScope=$restart.scope;restartReason=$restart.reason})
         Write-FactoryJsonAtomic $path $item
     }finally{Exit-FactoryMutex $mutex}
+    $resolved=[pscustomobject]@{resolved=$true;id=$Id;installedCommit=$commit}
+    if(Get-FactoryNestedValue $policy 'autoPush' $false){
+        try {
+            $push=Publish-FactoryInstalledIncident $Context $policy $item $incidentHome
+            foreach($key in $push.Keys){Set-FactoryProperty $resolved $key $push[$key]}
+        } catch {
+            Write-Warning 'Repair is resolved. Automatic publication or its receipt needs inspection.'
+        }
+    }
     Sync-FactoryIncidentResultAttention $incidentHome $item
-    [pscustomobject]@{resolved=$true;id=$Id;installedCommit=$commit}
+    $resolved
 }
 
 function Resolve-FactorySupersededIncident {

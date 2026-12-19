@@ -64,4 +64,4 @@ if($Action -eq 'retry'){
 }
 if($Action -eq 'run'){Invoke-FactoryIncidentRepair $incidentHome $Id|ConvertTo-Json -EscapeHandling EscapeHtml -Depth 20;return}
 $policy=Get-FactoryIncidentPolicy $incidentHome
-[pscustomobject]@{enabled=($null -ne $policy);policyPath=$paths.policy;incidents=@(Get-FactoryIncidents $incidentHome|Where-Object {-not $Id -or $_.id -ceq $Id})}|ConvertTo-Json -EscapeHandling EscapeHtml -Depth 25
+[pscustomobject]@{enabled=($null -ne $policy);autoPush=[bool](Get-FactoryNestedValue $policy 'autoPush' $false);policyPath=$paths.policy;incidents=@(Get-FactoryIncidents $incidentHome|Where-Object {-not $Id -or $_.id -ceq $Id})}|ConvertTo-Json -EscapeHandling EscapeHtml -Depth 25
