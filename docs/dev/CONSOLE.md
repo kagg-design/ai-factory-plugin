@@ -1,0 +1,359 @@
+# Local console
+
+`factory console` runs a small local web service that shows every factory on
+this machine and updates the page live. It is a reader: it shows what the
+factory commands report, holds no factory lock, writes no factory state and is
+not needed by any factory or scheduler. Stopping it, or a crash, changes
+nothing for them.
+
+This first version is the skeleton: the service, its read API and live stream,
+and a phone-first shell with a factory list, a factory detail stub and the
+gap and error banners. The full overview, conversation and metrics screens,
+answers, GO and the inbox are separate work. Access from a phone is not part
+of it either: the service accepts direct requests from this machine only.
+
+## Requirements
+
+- Node.js 20.11 or newer on `PATH` (`node --version`), or its path in
+  `CLAUDE_FACTORY_NODE`. The service uses only Node's built-in modules, so
+  running it needs no `npm install`.
+- PowerShell 7.6, as for the rest of Factory. PHP is not needed.
+- The built interface ships in `console/dist`. Building it again is only
+  needed after changing `console/ui`.
+
+## Commands
+
+```powershell
+factory console start [--port N] [--json]
+factory console stop [--json]
+factory console status [--json]
+factory console install [--port N]
+factory console uninstall
+```
+
+| Command | Behavior |
+| --- | --- |
+| `start` | Starts the service detached and waits until it answers its health check. When it already runs, it reports that and changes nothing; a different `--port` is refused until you stop it. A stale record is removed first. |
+| `stop` | Asks the service to shut down with its token, waits up to 10 seconds, then ends that one process. When nothing runs, it reports that; a stale record is removed. |
+| `status` | `running` or `stopped`, the PID, the port, the URL, the start time and whether autostart is installed. `--json` prints the same as one document. |
+| `install` | Registers the logon task below; run it again to change the port. |
+| `uninstall` | Removes the logon task. A running console keeps running until `stop`. |
+
+The default port is **47800**. `CLAUDE_FACTORY_CONSOLE_PORT` changes the
+default, and `--port` overrides both. The port must be 1024 to 65535. The
+service always listens on `127.0.0.1`; there is no option to bind another
+address.
+
+`status --json` prints:
+
+```json
+{ "schemaVersion": 1, "state": "running", "pid": 4242, "port": 47800,
+  "url": "http://127.0.0.1:47800/", "startedAt": "2026-12-19T20:10:55.9338454Z",
+  "healthy": true, "stale": false, "logPath": "...\\console\\console.log",
+  "autostart": { "installed": true, "taskName": "AI Factory Console", "state": "Ready" } }
+```
+
+`healthy` is `false` while the process runs but does not answer. `stale` is
+`true` when a record names a process that is gone or is another program.
+
+### Files
+
+The console keeps its own files in `<runtime home>/console`, next to the
+`projects` directory and never inside it (`CLAUDE_FACTORY_CONSOLE_HOME`
+overrides the directory):
+
+| File | Content |
+| --- | --- |
+| `console.json` | PID, process start time, port, instance ID and the shutdown token of the running service. |
+| `console.log` | The service log, rotated at 1 MiB to `console.log.1`. Startup failures are written here too. |
+
+A PID counts only while a `node` process with the recorded start time runs,
+so a reused PID is never taken for the console and never ended. `start` and
+`stop` run under a per-directory named mutex; a start or stop that was killed
+while holding it leaves an abandoned mutex, which the next caller takes over.
+
+## Architecture
+
+```text
+browser ──HTTP/SSE──▶ console/server (Node, 127.0.0.1 only)
+                         ├─ factory status --json --all           (pwsh child)
+                         ├─ factory status -Repository <repo>     (pwsh child, reconcile)
+                         ├─ factory sessions <task> --limit/--offset
+                         └─ scripts/console-bridge.ps1            (one long-lived pwsh)
+                               ├─ Read-FactoryEvents -Detailed [-TaskId]
+                               ├─ Get-FactoryReplayedTaskStatuses
+                               └─ probe: file metadata of state.json and the event log
+```
+
+| Path | Role |
+| --- | --- |
+| `scripts/console-control.ps1` | `start`, `stop`, `status` and the command parser. |
+| `scripts/console-autostart.ps1`, `scripts/console-logon.vbs` | The logon task. |
+| `scripts/console-bridge.ps1` | The read bridge: one JSON request per line on stdin, one answer per line on stdout. |
+| `console/server/main.js` | Entry point. |
+| `console/server/app.js` | HTTP routes, static files, security headers. |
+| `console/server/identity.js` | The request identity hook. |
+| `console/server/read-model.js` | Caches, change polling and the `status` and `events` notifications. |
+| `console/server/contracts.js` | Schema check, sequence gaps and session problems. |
+| `console/server/sources.js` | The child processes and the bridge client. |
+| `console/server/sse.js` | The event stream and its replay buffer. |
+| `console/ui` | React sources, Tailwind configuration and the design tokens. |
+| `console/dist` | The built interface that ships with the plugin. |
+
+### What changes are polled
+
+`factory status --json --all` takes several seconds on a machine with a dozen
+factories, so it does not run on a timer. While at least one page holds the
+event stream open, the service asks the bridge every 2 seconds for file
+metadata: the size and write time of each factory's `state.json` and event
+log files, and the directory names under each runtime home's `projects`. The
+bridge never opens those files for this. The service then runs:
+
+- `factory status --json --all` when a `state.json` changed or a factory
+  appeared or disappeared, but no sooner than 20 seconds after the previous
+  read finished, so busy factories do not keep a pwsh process running; and
+  in any case 60 seconds after the last read, which keeps the scheduler
+  health and ages current. A change seen during the wait is not lost: the
+  read runs once the 20 seconds have passed;
+- `Read-FactoryEvents` for a factory whose event log files changed.
+
+With no page open, nothing is polled: an API request reads the status when
+the cached one is older than 60 seconds. `CLAUDE_FACTORY_CONSOLE_PROBE_MS`,
+`CLAUDE_FACTORY_CONSOLE_STATUS_MIN_MS` and
+`CLAUDE_FACTORY_CONSOLE_STATUS_FLOOR_MS` change the three intervals (each at
+least 250 ms).
+
+### Child processes
+
+Each read is a `pwsh -NoProfile -NonInteractive` child of the service, started
+without a window. Its environment drops `CLAUDE_FACTORY_TASK_ID`,
+`CLAUDE_FACTORY_ORCHESTRATOR`, `CLAUDE_FACTORY_EVENT_ACTOR` and the console
+token, so the factory CLI acts for the operator and never for a worker or an
+orchestrator the console was started from. A status, sessions or
+reconciliation read that takes over 2 minutes is ended.
+
+Every value from a request reaches the factory CLI as one `-Name:value`
+argument (`-Target:<task-id>`, `-Repository:<path>`), which `pwsh -File`
+binds as that parameter's value even when it starts with `-`. Before that,
+the API accepts only task IDs matching `^[A-Za-z0-9][A-Za-z0-9._-]*$` (at
+most 128 characters) and starts nothing for a task the status document does
+not list.
+
+## Read contracts
+
+The service reads factory data only through these, and nothing else:
+
+1. **Machine status**: `factory status --json --all`, schema version 1
+   ([status-json.md](../status-json.md)). A document whose `schemaVersion` is
+   not `1`, or that is not an object with a `projects` array, is an error: the
+   API returns `error.kind = "status-schema"` or `"status-invalid"` and no
+   document, and the page shows a red banner instead of guessing what the
+   fields mean. A failed read keeps the last good document with
+   `stale: true`, and the page says so.
+2. **Event log**: `Read-FactoryEvents -Detailed`, with `-TaskId` for one task,
+   and `Get-FactoryReplayedTaskStatuses`
+   ([FACTORY-EVENT-LOG.md](FACTORY-EVENT-LOG.md)). The factory's data directory
+   is `<runtimeHome>/projects/<projectId>` from the status document.
+   - `complete: false` (a missing segment, or rotations that raced the read)
+     is shown as an incomplete read; the events after the gap are still shown.
+   - Consecutive `seq` values of the whole project log are compared. A missing
+     run, a log that starts above 1 and a `seq` that is not higher than the one
+     before are each a gap entry. Events without `seq` are not counted.
+   - A task's page shows the gaps of the whole log that fall inside the task's
+     own `seq` range: a lost event can belong to any task.
+3. **Sessions**: `factory status -Repository <repo>` first, because
+   `factory sessions` does not reconcile, then
+   `factory sessions -Target:<task-id> --limit N --offset N -Repository:<repo>`
+   ([SESSION-INDEX.md](SESSION-INDEX.md)). The reconciliation runs at most once
+   per factory every 15 seconds, counted from its end; concurrent readers of
+   one factory wait for the same reconciliation instead of starting their
+   own. Only tasks listed in the status document (unfinished tasks) have a
+   conversation route. Every session the reader could not return in
+   full is a problem entry: `missing`, `rejected`, `unreadable`, `unscoped`,
+   `partial-last-line` (a running transcript) and `not-indexed` (a task
+   without an index). A factory without a known repository path cannot be
+   read and is reported as `repository-unresolved`.
+
+The console reads no structured question records and has no questions
+endpoint; the inbox task adds them.
+
+## HTTP API
+
+All routes answer JSON with `Cache-Control: no-store`. Errors have the form
+`{ "error": { "kind": "...", "message": "..." } }`.
+
+| Route | Answer |
+| --- | --- |
+| `GET /api/health` | `ok`, `instanceId`, `pid`, `port`, `host`, `startedAt`, `version`. |
+| `GET /api/factories` | `{ fetchedAt, stale, error, document }`: the status document of every factory, or `null` with an error. |
+| `GET /api/factories/<projectId>` | `{ status, project, events }`. `events` has `complete`, `passes`, `gaps`, `error`, `count`, `lastSeq`, `readAt`, `replayedStatuses` and the 50 most recent events. 404 when the factory is not in the status document. |
+| `GET /api/factories/<projectId>/tasks/<taskId>/events` | `events`, `complete`, `passes`, `error`, `replayedStatus`, `projectComplete`, `projectGaps`, `gapsInTaskRange`. |
+| `GET /api/factories/<projectId>/tasks/<taskId>/conversation?offset=0&limit=100` | `{ conversation, problems, reconcile, error }`. `conversation` is the `factory sessions` document; `limit` is 1-1000 and `offset` 0-2147483647. 404 when the task is not in the status document. |
+| `GET /api/stream` | The event stream, below. |
+| `POST /api/console/shutdown` | Used by `factory console stop`; needs the `X-Console-Token` header from `console.json`. |
+
+A task ID outside the pattern in [Child processes](#child-processes) is
+refused with 400 (`error.kind = "task-id"`) on both task routes.
+
+The API is read-only: any other method is refused with 405. Future actions
+must call existing factory CLI commands and nothing else; answers, GO and inbox
+actions are not part of this version.
+
+## Live updates
+
+`GET /api/stream` is a server-sent event stream. Messages:
+
+| Event | Data |
+| --- | --- |
+| `hello` | `instanceId` of this service run and `lastId`. Sent on every connection, without an ID. |
+| `status` | The `/api/factories` snapshot, when anything but ages and heartbeat times changed, or the error changed. |
+| `events` | `{ projectId, events, readState, baseline }`: the events that are new since the last read of that factory's log, and its read state. The first read of a log is a `baseline` with no events. |
+| `resync` | The client must reload `/api/factories`. |
+
+Every `status` and `events` message has the ID `<instanceId>-<n>`, and the
+last 500 stay in a replay buffer. The browser's `EventSource` reconnects by
+itself (the stream sends `retry: 3000`) with `Last-Event-ID`; the service then
+sends the messages after that ID. An ID from an earlier service run, older than
+the buffer or unknown gets one `resync` instead. A comment line every 15
+seconds keeps the connection open.
+
+## Request identity and security
+
+- The service listens on `127.0.0.1` only. `createConsoleApp` and the
+  configuration refuse any other host, and the service checks the address it
+  actually bound.
+- Every request passes through the resolvers in `console/server/identity.js`.
+  Today one resolver accepts a direct request from `127.0.0.1` whose `Host`
+  header is `127.0.0.1:<port>` or `localhost:<port>`. Another `Host` (DNS
+  rebinding) and any request with a proxy header (`Tailscale-User-*`,
+  `Forwarded`, `X-Forwarded-*`, `X-Real-IP`) are refused with 403.
+- A page on another site can still make the browser send a request with this
+  console's `Host` (an image, a form, a `no-cors` fetch). The loopback
+  resolver therefore refuses a request whose `Sec-Fetch-Site` is present and
+  not `same-origin` or `none`, or whose `Origin` is present and not exactly
+  `http://127.0.0.1:<port>` or `http://localhost:<port>`. A link to the
+  console on another site is refused too; open it from the address bar or a
+  bookmark. Clients outside a browser, such as `factory console stop`, send
+  neither header.
+- **Loopback is not authentication.** Any local account or process on this
+  machine can reach `127.0.0.1:<port>` and read factory status and transcript
+  text through the API. Only the shutdown route needs the token.
+- **Hook for phone access.** The phone access task adds a resolver before the
+  loopback resolver that accepts a proxied request only when its
+  `Tailscale-User-Login` header equals the configured owner, and keeps direct
+  `127.0.0.1` requests. Because a local process could send the same header,
+  that task also needs a per-start secret or an equivalent proof that the
+  request came through the configured proxy, plus its own `Origin` check for
+  the proxied host name. The console contains no Cloudflare, Funnel or DNS
+  code.
+- Pages are served with a strict Content Security Policy (`'self'` only), no
+  framing and no referrer. The page loads nothing from other hosts: no fonts,
+  no scripts and no telemetry. The service makes no network call other than
+  answering local requests.
+- The shutdown token is random per start, kept in `console.json` and passed to
+  the service in its environment, never on its command line.
+
+## Interface
+
+The page is phone-first and uses the design system's tokens, base components
+and phone layout, adapted from the in-house product app: the colour tokens in
+`console/ui/src/styles/app.css` for light and dark, the Tailwind configuration
+that names them, and the base buttons, status badge and count bubble in
+`console/ui/src/components/base.jsx`. Where the app and the design system
+artifact differ, the app wins. The theme follows the system unless chosen in
+the header, and is set before the first paint.
+
+- **Header**: the name, the live connection state and the theme switch.
+- **Factory list**: one card per factory with `running` or `idle`, paused,
+  active workers and capacity, the operator's waiting items and AI actions, and
+  the scheduler health when it is not healthy. A factory that cannot be read is
+  a red card with its error.
+- **Factory detail** (stub): status, freshness, the event log read state and
+  the unfinished tasks. A task opens its events and one page of its
+  conversation.
+- **Gap banner** (`GapBanner.jsx`): every unknown schema, stale status,
+  incomplete event read, `seq` gap and session problem is listed, never
+  collapsed into a number.
+
+## Autostart
+
+`factory console install` registers the Task Scheduler task
+**AI Factory Console** for the current user:
+
+- trigger: at logon of that user;
+- principal: the user, interactive logon, `RunLevel Limited`: it never runs
+  elevated;
+- action: `wscript.exe //B scripts\console-logon.vbs <pwsh> <factory.ps1> <port>`,
+  which runs `factory console start --port <port>` without a window and
+  returns its exit code;
+- settings: start when available, one instance, battery allowed, 5-minute
+  limit for the start command itself (the service keeps running after it).
+
+Registering a task for your own account needs no elevation. If Windows answers
+"Access is denied", run `factory console install` once from an elevated
+PowerShell; the task still runs with the limited token.
+`factory console uninstall` removes the task. `factory console status` shows
+whether it is installed.
+
+## Building the interface
+
+```powershell
+cd console
+npm ci
+npm run build
+npm test
+```
+
+`npm run build` writes `console/dist` with fixed names (`index.html`,
+`theme.js`, `assets/console.js`, `assets/console.css`, `LICENSES.md`), so the
+paths in `MANIFEST.json` and `maintenance/public-files.txt` never change.
+Commit the result. The build:
+
+- minifies without license comments and writes the notices of the bundled
+  packages to `dist/LICENSES.md`;
+- writes the name of the horizontal-rule element with an escape, because the
+  public mirror's text policy refuses that word; the browser reads the same
+  name;
+- fails when a built file contains non-ASCII text, a URL host other than the
+  XML namespaces and React's error page, or a match of the mirror's deny-list.
+
+Every dependency is a pinned development dependency in
+`console/package-lock.json`; the service itself has none. After changing a
+dependency, run `npm run lock`: it updates the lock file and removes the
+funding links npm records there, which the public mirror's URL review refuses.
+The build fails while the lock file holds any host but the npm registry.
+
+## Tests
+
+- `console/test/*.test.js` (`npm test`, Node's built-in runner): the
+  `127.0.0.1`-only bind, Host, cross-site `Origin`/`Sec-Fetch-Site` and proxy
+  refusals and the identity hook; task IDs that could bind as a parameter and
+  unknown tasks, which start no child process; the minimum interval between
+  change-driven status reads, one shared reconciliation per factory and a
+  child killed on timeout; the API
+  over fixture status JSON, including an unknown schema and a failed read;
+  event logs with gaps, reordering and incomplete reads; session pages with
+  missing, rejected, unreadable, unscoped, partial-line and unindexed cases;
+  the read bridge against a real log with a missing segment and a partial line;
+  server-sent delivery, change-driven polling, reconnect replay and resync.
+- `tests/console.tests.ps1` (run by `tests/run-tests.ps1`): start, stop and
+  status idempotency, the loopback listener, the token kept out of status,
+  dead and reused PIDs, a corrupt record, an abandoned lock, a busy port,
+  argument errors, the logon task with the Task Scheduler mocked, and the Node
+  tests.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| `start` says Node.js is required | Install Node.js 20.11 or newer, or set `CLAUDE_FACTORY_NODE`. |
+| `The console exited during startup ... Port is already in use` | Another program holds the port. Pick another with `--port` or `CLAUDE_FACTORY_CONSOLE_PORT`. |
+| `status` shows `(not answering)` | See `console.log`; `factory console stop` ends the process, then start again. |
+| A stale record is reported | The service ended without `stop` (a crash or a reboot). The next `start` or `stop` removes it. |
+| The page shows "Factory status cannot be shown" | `factory status --json --all` returned an unknown schema version or failed: the console and the plugin are from different versions, or the command fails; run it in a terminal. |
+| Event gaps or an incomplete read | The factory lost events or a segment is missing; see [FACTORY-EVENT-LOG.md](FACTORY-EVENT-LOG.md). The console only reports them. |
+| Sessions are missing or rejected | See [SESSION-INDEX.md](SESSION-INDEX.md); the reasons are those of `factory sessions`. |
+| `Request refused (cross-site)` or `(origin)` | The page was opened from a link on another site, or another page called the API. Open `http://127.0.0.1:<port>/` from the address bar or a bookmark. |
+| A task's conversation answers 404 | Only tasks in the status document (unfinished tasks) have a conversation route; read a finished task with `factory sessions <task-id>`. |
+| The page is not live | The header shows Reconnecting while the stream is down; the browser retries every 3 seconds and replays what it missed. |
+| The console does not start at logon | `factory console status` shows whether autostart is installed; Task Scheduler shows the last run result of AI Factory Console. |

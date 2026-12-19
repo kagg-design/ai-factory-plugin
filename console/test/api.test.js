@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { event, fakeSources, fixture, getJson, rawRequest, startConsole } from './helpers.js';
+
+const EXAMPLE_DATA = path.join('C:\\FactoryRuntime', 'projects', 'example-0a1b2c3d');
+
+async function withConsole(options, body) {
+    const consoleApp = await startConsole(options);
+    try { await body(consoleApp); } finally { await consoleApp.close(); }
+}
+
+test('all factories come from factory status --json schema v1', () => withConsole({}, async ({ url, sources }) => {
+    const { status, body } = await getJson(url('/api/factories'));
+    assert.equal(status, 200);
+    assert.equal(body.error, null);
+    assert.equal(body.document.schemaVersion, 1);
+    assert.deepEqual(body.document.projects.map((project) => project.projectId), ['example-0a1b2c3d', 'quiet-11223344', 'broken-0badf00d']);
+    assert.equal(body.document.projects[2].error.message, 'state.json is missing.');
+    await getJson(url('/api/factories'));
+    assert.equal(sources.calls.filter(([name]) => name === 'status').length, 1, 'a fresh status is served from memory');
+}));
+
+test('an unknown status schema version is a visible error and its data is not used', async () => {
+    const status = { ...fixture('status-v1.json'), schemaVersion: 2 };
+    await withConsole({ sources: fakeSources({ status }) }, async ({ url }) => {
+        const { body } = await getJson(url('/api/factories'));
+        assert.equal(body.error.kind, 'status-schema');
+        assert.match(body.error.message, /Unknown status schema version 2/);
+        assert.equal(body.document, null);
+        assert.equal((await getJson(url('/api/factories/example-0a1b2c3d'))).status, 404);
+    });
+});
+
+test('a failed status read keeps the last document and marks it stale', async () => {
+    const sources = fakeSources();
+    await withConsole({ sources, readModelOptions: { statusFloorMs: 0 } }, async ({ url }) => {
+        assert.equal((await getJson(url('/api/factories'))).body.stale, false);
+        sources.state.status = new Error('pwsh exited with code 1');
+        const { body } = await getJson(url('/api/factories'));
+        assert.equal(body.stale, true);
+        assert.equal(body.error.kind, 'status-read');
+        assert.match(body.error.message, /exited with code 1/);
+        assert.equal(body.document.projects.length, 3);
+    });
+});
+
+test('one factory shows its event log read state, gaps and replayed statuses', async () => {
+    const events = { [EXAMPLE_DATA]: { complete: false, passes: 50, events: [
+        event(1, 'T-42', 'task.baseline', { toStatus: 'queued' }), event(2, 'T-43', 'task.queued', { toStatus: 'queued' }),
+        event(5, 'T-42', 'task.awaiting-review', { toStatus: 'awaiting-review' }), event(null, 'T-43', 'worker-session.started'),
+        event(6, 'T-43', 'task.running', { toStatus: 'running' }),
+    ] } };
+    await withConsole({ sources: fakeSources({ events }) }, async ({ url }) => {
+        const { status, body } = await getJson(url('/api/factories/example-0a1b2c3d'));
+        assert.equal(status, 200);
+        assert.equal(body.project.name, 'example');
+        assert.equal(body.events.complete, false);
+        assert.equal(body.events.passes, 50);
+        assert.deepEqual(body.events.gaps, [{ kind: 'missing', afterSeq: 2, beforeSeq: 5, missing: 2 }]);
+        assert.equal(body.events.lastSeq, 6);
+        assert.deepEqual(body.events.replayedStatuses, { 'T-42': 'awaiting-review', 'T-43': 'running' });
+        assert.equal((await getJson(url('/api/factories/nope-00000000'))).status, 404);
+    });
+});
+
+test("a task's events carry the whole log's gaps inside the task's range", async () => {
+    const events = { [EXAMPLE_DATA]: { complete: true, passes: 1, events: [
+        event(3, 'T-42', 'task.queued', { toStatus: 'queued' }), event(4, 'T-43', 'task.queued', { toStatus: 'queued' }),
+        event(7, 'T-42', 'task.running', { toStatus: 'running' }), event(8, 'T-43', 'task.running', { toStatus: 'running' }),
+        event(10, 'T-43', 'task.blocked', { toStatus: 'blocked' }),
+    ] } };
+    await withConsole({ sources: fakeSources({ events }) }, async ({ url, sources }) => {
+        const { body } = await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-42/events'));
+        assert.deepEqual(body.events.map((item) => item.seq), [3, 7]);
+        assert.equal(body.replayedStatus, 'running');
+        assert.equal(body.complete, true);
+        assert.deepEqual(body.projectGaps.map((gap) => [gap.afterSeq, gap.beforeSeq]), [[0, 3], [4, 7], [8, 10]]);
+        assert.deepEqual(body.gapsInTaskRange.map((gap) => [gap.afterSeq, gap.beforeSeq]), [[4, 7]]);
+        assert.ok(sources.calls.some(([name, , taskId]) => name === 'events' && taskId === 'T-42'), 'the task read goes through -TaskId');
+    });
+});
+
+test('an event read failure is shown, not hidden', async () => {
+    const events = { [EXAMPLE_DATA]: new Error('Read-FactoryEvents failed: access denied') };
+    await withConsole({ sources: fakeSources({ events }) }, async ({ url }) => {
+        const factory = (await getJson(url('/api/factories/example-0a1b2c3d'))).body;
+        assert.equal(factory.events.error.kind, 'events-read');
+        assert.equal(factory.events.complete, false);
+        const task = (await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-42/events'))).body;
+        assert.match(task.error.message, /access denied/);
+    });
+});
+
+test('a conversation page reconciles first and lists every session problem', () => withConsole({}, async ({ url, sources }) => {
+    const { status, body } = await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-42/conversation?offset=0&limit=2'));
+    assert.equal(status, 200);
+    const order = sources.calls.map(([name]) => name).filter((name) => name === 'reconcile' || name === 'sessions');
+    assert.deepEqual(order, ['reconcile', 'sessions']);
+    assert.deepEqual(sources.calls.find(([name]) => name === 'sessions')[1], { repositoryPath: 'C:\\src\\example', taskId: 'T-42', offset: 0, limit: 2 });
+    assert.equal(body.reconcile.ran, true);
+    assert.deepEqual(body.problems.map((problem) => [problem.kind, problem.sessionId]),
+        [['partial-last-line', 'c1'], ['missing', 'c2'], ['rejected', 'x3'], ['unreadable', 'c4'], ['unscoped', 'g5']]);
+    assert.match(body.problems.find((problem) => problem.kind === 'rejected').reason, /outside the allowed folders/);
+    assert.deepEqual(body.conversation.paging, { offset: 0, limit: 2, returned: 2, total: 3, nextOffset: 2 });
+
+    await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-42/conversation?offset=2&limit=2'));
+    assert.equal(sources.calls.filter(([name]) => name === 'reconcile').length, 1, 'reconciliation is throttled');
+}));
+
+test('a task without an index and a factory without a repository are reported', async () => {
+    const conversation = { taskId: 'T-43', indexed: false, sessions: [], missing: [], unscoped: [], paging: { offset: 0, limit: 100, returned: 0, total: 0, nextOffset: null }, messages: [] };
+    await withConsole({ sources: fakeSources({ conversation }) }, async ({ url, sources }) => {
+        const indexed = (await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-43/conversation'))).body;
+        assert.deepEqual(indexed.problems.map((problem) => problem.kind), ['not-indexed']);
+        const quiet = (await getJson(url('/api/factories/quiet-11223344/tasks/T-1/conversation'))).body;
+        assert.equal(quiet.error.kind, 'repository-unresolved');
+        assert.ok(!sources.calls.some(([name, args]) => name === 'sessions' && args.taskId === 'T-1'));
+    });
+});
+
+test('paging is validated', () => withConsole({}, async ({ url, sources }) => {
+    for (const query of ['limit=0', 'limit=1001', 'offset=-1', 'offset=x', 'limit=2.5', 'offset=2147483648']) {
+        assert.equal((await getJson(url(`/api/factories/example-0a1b2c3d/tasks/T-42/conversation?${query}`))).status, 400, query);
+    }
+    assert.equal((await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-42/conversation?offset=2147483647'))).status, 200);
+    assert.equal(sources.calls.find(([name]) => name === 'sessions')[1].offset, 2147483647);
+}));
+
+const spawned = (sources) => sources.calls.filter(([name]) => name === 'reconcile' || name === 'sessions');
+
+test('a task ID that could be read as a parameter is refused before any read', () => withConsole({}, async ({ url, sources }) => {
+    for (const taskId of ['-Command:help', '-Command', '--limit', '.hidden', 'T 1', 'T:1', 'T-42;x']) {
+        for (const leaf of ['conversation', 'events']) {
+            const { status, body } = await getJson(url(`/api/factories/example-0a1b2c3d/tasks/${encodeURIComponent(taskId)}/${leaf}`));
+            assert.equal(status, 400, `${taskId} ${leaf}`);
+            assert.equal(body.error.kind, 'task-id');
+        }
+    }
+    assert.deepEqual(spawned(sources), []);
+    assert.ok(!sources.calls.some(([name, , taskId]) => name === 'events' && taskId), 'no task event read');
+}));
+
+test('a task the status document does not list starts no child process', () => withConsole({}, async ({ url, sources }) => {
+    const { status, body } = await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-404/conversation'));
+    assert.equal(status, 404);
+    assert.match(body.error.message, /Task 'T-404' is not in the status document/);
+    assert.equal((await getJson(url('/api/factories/nope-00000000/tasks/T-42/conversation'))).status, 404);
+    assert.deepEqual(spawned(sources), [], 'neither factory status nor factory sessions ran');
+}));
+
+test('the API is read-only and shutdown needs the console token', () => withConsole({}, async (consoleApp) => {
+    for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
+        assert.equal((await rawRequest(consoleApp.port, { path: '/api/factories', method })).status, 405, method);
+    }
+    assert.equal((await rawRequest(consoleApp.port, { path: '/api/console/shutdown', method: 'POST' })).status, 403);
+    assert.equal((await rawRequest(consoleApp.port, { path: '/api/console/shutdown', method: 'POST', headers: { 'X-Console-Token': 'wrong-token' } })).status, 403);
+    assert.equal(consoleApp.shutdowns, 0);
+    assert.equal((await rawRequest(consoleApp.port, { path: '/api/console/shutdown', method: 'POST', headers: { 'X-Console-Token': 'test-token' } })).status, 202);
+    assert.equal(consoleApp.shutdowns, 1);
+    assert.equal((await rawRequest(consoleApp.port, { path: '/api/questions' })).status, 404, 'no questions endpoint');
+}));
+
+test('the built interface is served with a strict policy and no path escapes', async () => {
+    const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'console-static-'));
+    fs.mkdirSync(path.join(staticDir, 'assets'));
+    fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><div id="root"></div>');
+    fs.writeFileSync(path.join(staticDir, 'assets', 'console.js'), 'console.log(1)');
+    try {
+        await withConsole({ staticDir }, async ({ port }) => {
+            const page = await rawRequest(port, { path: '/' });
+            assert.equal(page.status, 200);
+            assert.match(page.headers['content-security-policy'], /default-src 'self'/);
+            assert.match(page.text, /id="root"/);
+            assert.match((await rawRequest(port, { path: '/assets/console.js' })).headers['content-type'], /javascript/);
+            assert.equal((await rawRequest(port, { path: '/assets/missing.js' })).status, 404);
+            assert.match((await rawRequest(port, { path: '/factory/anything' })).text, /id="root"/);
+            const escape = await rawRequest(port, { path: '/..%2f..%2fpackage.json' });
+            assert.ok(escape.status === 404 || /id="root"/.test(escape.text), 'a path outside the interface is never served');
+        });
+    } finally {
+        fs.rmSync(staticDir, { recursive: true, force: true });
+    }
+});

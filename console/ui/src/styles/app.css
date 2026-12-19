@@ -1,0 +1,114 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * The design system's tokens: light values on :root, the dark theme under `.dark` on <html>.
+ * tailwind.config.js exposes each as a colour of the same name (`bg-card`,
+ * `text-muted-foreground`, `bg-primary-surface`). Keep them in step with the design system;
+ * outside `@layer base` on purpose, because `.dark` reaches <html> from a script and a layered
+ * rule Tailwind cannot find in the sources would be purged.
+ */
+:root {
+    color-scheme: light;
+    --background: #ffffff;
+    --app-background: oklch(0.97 0 0);
+    --card: #ffffff;
+    --foreground: oklch(0.145 0 0);
+    --muted: oklch(0.97 0 0);
+    --muted-foreground: oklch(0.52 0 0);
+    --border: oklch(0.922 0 0);
+    --input: oklch(0.922 0 0);
+    --primary: #184eba;
+    --primary-foreground: #ffffff;
+    --primary-strong: #1451ca;
+    --primary-surface: #e7effe;
+    --secondary: oklch(0.967 0.001 286.375);
+    --secondary-foreground: oklch(0.21 0.006 285.885);
+    --danger: oklch(0.52 0.21 27);
+    --danger-surface: oklch(0.97 0.02 27);
+    --count: oklch(0.55 0.22 27);
+    --on-count: #ffffff;
+    --success: oklch(0.5 0.13 175);
+    --success-surface: oklch(0.96 0.03 175);
+    --info: oklch(0.5 0.18 255);
+    --info-surface: oklch(0.96 0.03 255);
+    --info-line: oklch(0.54 0.18 255 / 0.22);
+    --caution: oklch(0.2 0.02 80);
+    --caution-icon: oklch(0.55 0.14 70);
+    --caution-surface: oklch(0.97 0.05 80);
+    --warning: oklch(0.52 0.16 45);
+    --warning-surface: oklch(0.97 0.05 45);
+    --emphasis: oklch(0.5 0.2 270);
+    --emphasis-surface: oklch(0.96 0.02 270);
+    --card-ring: 0 0 0 1px rgba(10, 10, 10, 0.1);
+    --shadow-xs: 0 1px 1px rgba(15, 23, 42, 0.04);
+    --shadow-md: 0 4px 8px -2px rgba(15, 23, 42, 0.08), 0 2px 4px -2px rgba(15, 23, 42, 0.06);
+    --shadow-lg: 0 10px 20px -6px rgba(15, 23, 42, 0.1), 0 4px 8px -2px rgba(15, 23, 42, 0.06);
+}
+
+.dark {
+    color-scheme: dark;
+    --background: oklch(0.145 0 0);
+    --app-background: oklch(0.269 0 0);
+    --card: oklch(0.205 0 0);
+    --foreground: oklch(0.985 0 0);
+    --muted: oklch(0.269 0 0);
+    --muted-foreground: oklch(0.708 0 0);
+    --border: oklch(1 0 0 / 0.1);
+    --input: oklch(1 0 0 / 0.15);
+    --primary: #7ba4f0;
+    --primary-foreground: #061432;
+    --primary-strong: #b1cbfa;
+    --primary-surface: #1d2d4b;
+    --secondary: oklch(0.274 0.006 286.033);
+    --secondary-foreground: oklch(0.985 0 0);
+    --danger: oklch(0.8 0.12 27);
+    --danger-surface: oklch(0.3 0.07 27);
+    --count: oklch(0.55 0.22 27);
+    --on-count: #ffffff;
+    --success: oklch(0.8 0.11 175);
+    --success-surface: oklch(0.3 0.05 175);
+    --info: oklch(0.82 0.09 255);
+    --info-surface: oklch(0.3 0.06 255);
+    --info-line: oklch(0.54 0.18 255 / 0.4);
+    --caution: oklch(0.86 0.12 80);
+    --caution-icon: oklch(0.82 0.14 80);
+    --caution-surface: oklch(0.32 0.05 80);
+    --warning: oklch(0.8 0.12 45);
+    --warning-surface: oklch(0.32 0.06 45);
+    --emphasis: oklch(0.82 0.09 270);
+    --emphasis-surface: oklch(0.32 0.07 270);
+    --card-ring: 0 0 0 1px rgba(255, 255, 255, 0.1);
+    --shadow-xs: 0 1px 1px rgba(0, 0, 0, 0.3);
+    --shadow-md: 0 4px 8px -2px rgba(0, 0, 0, 0.5), 0 2px 4px -2px rgba(0, 0, 0, 0.4);
+    --shadow-lg: 0 10px 20px -6px rgba(0, 0, 0, 0.6), 0 4px 8px -2px rgba(0, 0, 0, 0.4);
+}
+
+@layer base {
+    /* The page behind everything, including the overscroll area. */
+    body {
+        background-color: var(--app-background);
+        color: var(--foreground);
+    }
+
+    /* Form controls from the tokens, so a control without colour classes follows the theme. */
+    [type='text'],
+    [type='search'],
+    [type='number'],
+    select,
+    textarea {
+        background-color: var(--background);
+        border-color: var(--input);
+        color: inherit;
+    }
+
+    [type='text']:focus,
+    [type='search']:focus,
+    [type='number']:focus,
+    select:focus,
+    textarea:focus {
+        --tw-ring-color: var(--primary);
+        border-color: var(--primary);
+    }
+}

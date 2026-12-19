@@ -5,7 +5,7 @@ param(
     [ValidateSet(
         "help", "init", "status", "stats", "ci", "pr", "merge", "inspect", "sessions", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
         "cleanup", "concurrency", "completion", "start", "restart", "rotate", "agents", "codex-server", "paths", "runtime", "config",
-        "scheduler", "tick", "pause", "resume", "stop", "wait", "purge", "archive:seed", "rock", "source", "incident", "question"
+        "scheduler", "tick", "pause", "resume", "stop", "wait", "purge", "archive:seed", "rock", "source", "incident", "question", "console"
     )]
     [string]$Command = "help",
 
@@ -28,7 +28,7 @@ param(
                     "init", "status", "stats", "ci", "pr", "inspect", "sessions", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
                     "cleanup", "concurrency", "completion", "start", "restart", "agents", "codex-server", "paths", "runtime",
                     "rotate", "config", "scheduler", "tick", "pause", "resume", "stop", "wait",
-                    "purge", "archive:seed", "question", "help"
+                    "purge", "archive:seed", "question", "console", "help"
                 )
             }
             "status" {
@@ -53,6 +53,7 @@ param(
             "scheduler" { "status", "start", "stop", "restart", "tick" }
             "rotate" { "status", "cancel" }
             "preview" { "status", "stop" }
+            "console" { "start", "stop", "status", "install", "uninstall", "--port", "--json" }
         })
 
         if ($staticValues.Count -gt 0) {

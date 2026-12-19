@@ -6,3 +6,5 @@ runtime/
 *.tmp
 # Local Factory incident reports; historical reports remain in Git history.
 /docs/tasks/TASK-*.md
+# Console build dependencies; the built interface in console/dist is committed.
+console/node_modules/

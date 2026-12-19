@@ -1,0 +1,33 @@
+{
+  "taskId": "T-42",
+  "generatedAt": "2026-12-17T15:26:32.8129392Z",
+  "indexed": true,
+  "sessions": [
+    { "role": "worker", "engine": "claude", "attempt": 1, "sessionId": "c1", "status": "ok", "transcriptPath": "D:\\claude-home\\projects\\w\\c1.jsonl",
+      "messageCount": 3, "partialLastLine": true, "skippedLines": 0, "outsideWindow": 0, "untimed": 0 },
+    { "role": "worker", "engine": "claude", "attempt": 2, "sessionId": "c2", "status": "missing", "transcriptPath": "D:\\claude-home\\projects\\w\\c2.jsonl",
+      "messageCount": 0, "partialLastLine": false, "skippedLines": 0, "outsideWindow": 0, "untimed": 0 },
+    { "role": "worker", "engine": "codex", "attempt": 2, "sessionId": "x3", "status": "rejected", "transcriptPath": "D:\\elsewhere\\x3.jsonl",
+      "messageCount": 0, "partialLastLine": false, "skippedLines": 0, "outsideWindow": 0, "untimed": 0 },
+    { "role": "worker", "engine": "claude", "attempt": 2, "sessionId": "c4", "status": "unreadable", "transcriptPath": "D:\\claude-home\\projects\\w\\c4.jsonl",
+      "messageCount": 0, "partialLastLine": false, "skippedLines": 0, "outsideWindow": 0, "untimed": 0 },
+    { "role": "orchestrator", "engine": "gemini", "attempt": 2, "sessionId": "g5", "status": "unscoped", "transcriptPath": "D:\\factory\\sessions\\google-orchestrator-g5.json",
+      "messageCount": 0, "partialLastLine": false, "skippedLines": 0, "outsideWindow": 0, "untimed": 0 }
+  ],
+  "missing": [
+    { "sessionId": "c2", "role": "worker", "attempt": 2, "transcriptPath": "D:\\claude-home\\projects\\w\\c2.jsonl", "reason": "Transcript file is missing." },
+    { "sessionId": "x3", "role": "worker", "attempt": 2, "transcriptPath": "D:\\elsewhere\\x3.jsonl", "reason": "Transcript path is outside the allowed folders." },
+    { "sessionId": "c4", "role": "worker", "attempt": 2, "transcriptPath": "D:\\claude-home\\projects\\w\\c4.jsonl", "reason": "Access to the path is denied." }
+  ],
+  "unscoped": [
+    { "sessionId": "g5", "role": "orchestrator", "attempt": 2, "transcriptPath": "D:\\factory\\sessions\\google-orchestrator-g5.json",
+      "reason": "Google orchestrator turns have no timestamps and cannot be limited to this attempt." }
+  ],
+  "paging": { "offset": 0, "limit": 2, "returned": 2, "total": 3, "nextOffset": 2 },
+  "messages": [
+    { "anchor": "c1:0:2", "sessionRole": "worker", "engine": "claude", "attempt": 1, "sessionId": "c1", "role": "assistant",
+      "timestamp": "2026-12-01T10:00:05.000Z", "text": "Checking the tree", "tools": [ { "name": "Bash", "input": "git status --short", "outputLength": 15 } ] },
+    { "anchor": "c1:0:3", "sessionRole": "worker", "engine": "claude", "attempt": 1, "sessionId": "c1", "role": "user",
+      "timestamp": "2026-12-01T10:00:09.000Z", "text": "Continue", "tools": [] }
+  ]
+}

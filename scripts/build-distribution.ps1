@@ -30,10 +30,11 @@ $rootFiles = @(
     'docs/ASANA-INTEGRATION.md', 'docs/completed-task-archive.md',
     'docs/state-ledger-safety.md', 'docs/status-json.md', 'docs/dev/FACTORY-INCIDENT-HANDOFF.md',
     'docs/dev/POWERSHELL7-RUNTIME.md', 'docs/dev/PROJECT-CONFIG.md',
-    'docs/dev/FACTORY-OPERATIONS.md', 'docs/dev/SESSION-INDEX.md'
+    'docs/dev/FACTORY-OPERATIONS.md', 'docs/dev/SESSION-INDEX.md', 'docs/dev/CONSOLE.md',
+    'console/package.json', 'console/package-lock.json'
 )
 $runtimePrefixes = @('.claude-plugin/', '.codex-plugin/', 'agents/', 'hooks/',
-    'resources/', 'scripts/', 'skills/', 'standalone/')
+    'resources/', 'scripts/', 'skills/', 'standalone/', 'console/server/', 'console/dist/')
 $tracked = @(& git -C $PluginRoot ls-files --cached --full-name)
 if ($LASTEXITCODE -ne 0) { throw 'Cannot list tracked package files.' }
 $paths = [Collections.Generic.List[string]]::new()

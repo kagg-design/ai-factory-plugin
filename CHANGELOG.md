@@ -22,6 +22,24 @@
   Transitions are `question-record.*` events. See
   `docs/dev/FACTORY-QUESTION-RECORDS.md`.
 
+- Add `factory console start|stop|status|install|uninstall`: a local, read-only
+  console. A Node 20.11+ service bound to 127.0.0.1 only (default port 47800)
+  serves a phone-first React interface in the house design system, with the
+  factory list, a factory detail stub and visible gap and error banners. It
+  reads only `factory status --json --all` schema v1, `Read-FactoryEvents` and
+  `Get-FactoryReplayedTaskStatuses` through a read bridge, and
+  `factory sessions` after `factory status` reconciles; unknown schemas, stale
+  status, incomplete reads, `seq` gaps and missing, rejected, unreadable,
+  unscoped or partial sessions are shown. Server-sent events push status
+  changes and new events of every factory, with `Last-Event-ID` replay. Start
+  and stop are idempotent and clear a stale PID or lock; a logon task starts it
+  without elevation. It holds no factory lock, writes no factory state and
+  makes no external call. The built interface ships in `console/dist`. See
+  `docs/dev/CONSOLE.md`. Requests another site makes the browser send are
+  refused by `Origin` and `Sec-Fetch-Site`; task IDs are validated, must be
+  in the status document and reach the CLI as one `-Name:value` argument. A
+  changed `state.json` reads the status at most every 20 seconds, and readers
+  of one factory share one reconciliation, killed after 2 minutes.
 - Preserve the original direct GO across clean fast-forwards of development
   and production. Rebuild and rerun approved checks for up to three advances,
   including push races. Show the bases, commits, path overlap and approval

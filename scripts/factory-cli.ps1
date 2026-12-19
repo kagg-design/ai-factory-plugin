@@ -38,6 +38,8 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "publication-ci.ps1")
 . (Join-Path $PSScriptRoot "factory-status-json.ps1")
 . (Join-Path $PSScriptRoot 'session-transcripts.ps1')
+. (Join-Path $PSScriptRoot 'console-control.ps1')
+. (Join-Path $PSScriptRoot 'console-autostart.ps1')
 # The CLI acts for whoever typed it, never for an actor inherited from a worker or the scheduler.
 Set-FactoryEventActor -Actor $(if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { 'orchestrator' } else { 'operator' })
 
@@ -2152,6 +2154,7 @@ function Write-CliHelp {
             "  factory status [state|all] [-Limit 50]",
             "  factory status --json [--all]",
             "  factory stats [--days N]",
+            "  factory console start|stop|status|install|uninstall [--port N] [--json]  (local read-only console)",
             "  factory ci [status|acknowledge <full-published-sha> <reason>]",
             "  factory pr <task-id>  (recover an interrupted automatic PR opening)",
             "  factory archive:seed [--preview]",
@@ -2229,6 +2232,17 @@ function Write-CliHelp {
                 "Missing archives are reported explicitly; use 'factory archive:seed' to recover history.",
                 "Reconciliation updates session-derived state first unless -NoReconcile is supplied.",
                 "--json prints the versioned read-only document from docs/status-json.md; --all covers every factory on this machine."
+            ) | Write-Output
+        }
+        'console' {
+            @(
+                'factory console start [--port N] [--json]',
+                'factory console stop [--json]',
+                'factory console status [--json]',
+                'factory console install [--port N] | factory console uninstall',
+                'Runs the local console: a Node service bound to 127.0.0.1 that serves a read-only view of every factory on this machine.',
+                'start and stop are idempotent; a stale PID or lock is cleared. The default port is 47800 (CLAUDE_FACTORY_CONSOLE_PORT overrides it).',
+                'install registers a per-user logon task without elevation; uninstall removes it. See docs/dev/CONSOLE.md.'
             ) | Write-Output
         }
         "stats" {
@@ -2689,6 +2703,12 @@ if ($normalizedCommand -eq "status") {
     exit 0
 }
 
+if ($normalizedCommand -eq 'console') {
+    # Machine-wide: no project context, initialization or reconciliation.
+    if ($anyDestructiveOptionsUsed -or $startOptionsUsed -or $fileOptionUsed) { throw 'Use: factory console start|stop|status|install|uninstall [--port N] [--json]' }
+    Invoke-FactoryConsoleCommand -Action $Target -Options @($remainingValues) -PluginRoot $pluginRoot
+    exit 0
+}
 if ($normalizedCommand -eq 'stats') {
     if ($anyDestructiveOptionsUsed -or $startOptionsUsed -or $fileOptionUsed -or $autoOptionUsed -or
         $autoGoOptionUsed -or $directOptionUsed -or $noOpenOptionUsed) { throw 'Use: factory stats [--days N]' }

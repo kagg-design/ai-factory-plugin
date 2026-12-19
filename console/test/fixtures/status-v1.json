@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-17T15:25:22.1033541Z",
+  "scope": "all",
+  "machine": {
+    "pluginVersion": "4.0.0",
+    "runtimeHomes": ["C:\\FactoryRuntime"],
+    "shadowedProjects": [],
+    "projectCount": 3,
+    "errorCount": 1,
+    "runningCount": 1,
+    "idleCount": 1,
+    "activeWorkers": 2,
+    "operatorItems": 1,
+    "orchestratorItems": 1
+  },
+  "projects": [
+    {
+      "projectId": "example-0a1b2c3d", "name": "example", "repositoryPath": "C:\\src\\example",
+      "runtimeHome": "C:\\FactoryRuntime", "ok": true, "error": null,
+      "state": "running", "activity": "working", "active": true, "paused": false,
+      "scheduler": { "recordedStatus": "running", "health": "healthy", "alive": true, "pid": 4242, "activity": "idle",
+        "lastTickAt": "2026-12-17T15:25:20Z", "heartbeatAt": "2026-12-17T15:25:20Z", "heartbeatAgeSeconds": 2,
+        "staleAfterSeconds": 120, "lastError": null, "failureCount": 0, "actionRequired": false,
+        "summary": "native sleeping (PID 4242)" },
+      "freshness": { "stateWrittenAt": "2026-12-17T15:25:20.4410000Z", "stateAgeSeconds": 2, "reconciled": false, "keptCurrent": true },
+      "capacity": { "limit": 3, "activeWorkers": 2, "available": 1 },
+      "counts": { "unfinished": 3, "nativeRunnable": 0, "blocked": 0, "aiActions": 1, "humanDecisions": 1, "operatorItems": 1, "orchestratorItems": 1 },
+      "tasks": [
+        { "taskId": "T-42", "title": "Add export", "status": "awaiting-review", "stage": "awaiting-approval", "label": "GO",
+          "group": "Needs your action", "stateText": "approved review is waiting for your go decision",
+          "createdAt": "2026-12-17T13:00:00Z", "updatedAt": "2026-12-17T15:00:00Z", "ageSeconds": 8722, "stageAgeSeconds": 1522,
+          "waitingOn": "go", "owner": "operator", "attention": "awaiting-approval", "prerequisites": null, "reason": null, "nextAction": "factory go T-42" },
+        { "taskId": "T-43", "title": "Fix import", "status": "running", "stage": "running", "label": "RUN",
+          "group": "Working", "stateText": "worker is running", "createdAt": "2026-12-17T14:00:00Z", "updatedAt": "2026-12-17T14:10:00Z",
+          "ageSeconds": 5122, "stageAgeSeconds": 4522, "waitingOn": "worker", "owner": "worker", "attention": null,
+          "prerequisites": null, "reason": null, "nextAction": null }
+      ],
+      "operatorItems": [ { "type": "go", "kind": "awaiting-approval", "taskId": "T-42", "title": "Add export", "stage": "awaiting-approval",
+        "label": "GO", "since": "2026-12-17T15:00:00Z", "reason": "Waiting for the operator's go decision.", "command": "factory go T-42" } ],
+      "orchestratorItems": [ { "type": "blocked", "kind": "worker-session-blocked", "taskId": "T-43", "title": "Fix import", "stage": "running",
+        "label": "RUN", "since": "2026-12-17T15:10:00Z", "reason": "The worker asked a question.", "command": null } ]
+    },
+    {
+      "projectId": "quiet-11223344", "name": "quiet", "repositoryPath": null,
+      "runtimeHome": "C:\\FactoryRuntime", "ok": true, "error": null,
+      "state": "idle", "activity": "idle", "active": true, "paused": false,
+      "scheduler": { "recordedStatus": "stopped", "health": "stopped", "alive": false, "pid": null, "activity": "idle",
+        "lastTickAt": null, "heartbeatAt": null, "heartbeatAgeSeconds": null, "staleAfterSeconds": 120, "lastError": null,
+        "failureCount": 0, "actionRequired": false, "summary": "native stopped" },
+      "freshness": { "stateWrittenAt": "2026-12-16T10:00:00.0000000Z", "stateAgeSeconds": 105922, "reconciled": false, "keptCurrent": false },
+      "capacity": { "limit": 1, "activeWorkers": 0, "available": 1 },
+      "counts": { "unfinished": 0, "nativeRunnable": 0, "blocked": 0, "aiActions": 0, "humanDecisions": 0, "operatorItems": 0, "orchestratorItems": 0 },
+      "tasks": [], "operatorItems": [], "orchestratorItems": []
+    },
+    { "projectId": "broken-0badf00d", "name": "broken", "repositoryPath": null, "runtimeHome": "C:\\FactoryRuntime",
+      "ok": false, "error": { "message": "state.json is missing." } }
+  ]
+}

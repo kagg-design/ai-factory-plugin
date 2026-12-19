@@ -1,0 +1,126 @@
+// Checks over the three read contracts. Nothing here hides a problem: an
+// unknown schema, an incomplete event read, a missing sequence number or an
+// unreadable transcript becomes an entry the interface shows.
+
+import path from 'node:path';
+
+export const STATUS_SCHEMA_VERSION = 1;
+
+// A task ID the console passes to the factory CLI. It never starts with '-',
+// so PowerShell can never read it as a parameter name.
+const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export function isTaskId(value) {
+    return typeof value === 'string' && TASK_ID.test(value);
+}
+
+// docs/status-json.md, schema version 1.
+export function checkStatusDocument(document) {
+    if (document === null || typeof document !== 'object' || Array.isArray(document)) {
+        return { kind: 'status-invalid', message: 'factory status --json did not return a JSON object.' };
+    }
+    if (document.schemaVersion !== STATUS_SCHEMA_VERSION) {
+        return {
+            kind: 'status-schema',
+            message: `Unknown status schema version ${JSON.stringify(document.schemaVersion ?? null)}; this console reads version ${STATUS_SCHEMA_VERSION}.`,
+        };
+    }
+    if (!Array.isArray(document.projects)) {
+        return { kind: 'status-invalid', message: 'The status document has no projects array.' };
+    }
+    return null;
+}
+
+const VOLATILE = new Set([
+    'generatedAt', 'ageSeconds', 'stageAgeSeconds', 'stateAgeSeconds',
+    'heartbeatAgeSeconds', 'heartbeatAt', 'lastTickAt', 'stateWrittenAt',
+]);
+
+// Ages and heartbeats change on every read; a status push waits for a change
+// in anything else.
+export function statusFingerprint(document) {
+    return JSON.stringify(document, (key, value) => (VOLATILE.has(key) ? undefined : value));
+}
+
+const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+// The project data directory named by a status entry: <runtimeHome>/projects/<projectId>.
+export function projectDataPath(project) {
+    const id = String(project?.projectId ?? '');
+    const home = String(project?.runtimeHome ?? '');
+    if (!PROJECT_ID.test(id) || !home || !path.isAbsolute(home)) return null;
+    return path.join(home, 'projects', id);
+}
+
+// docs/dev/FACTORY-EVENT-LOG.md: consumers detect lost events by comparing
+// consecutive seq values. Events written outside a ledger commit carry no seq.
+export function findSequenceGaps(events) {
+    const gaps = [];
+    let previous = null;
+    for (const event of events ?? []) {
+        const seq = event?.seq;
+        if (!Number.isInteger(seq)) continue;
+        if (previous === null) {
+            if (seq > 1) gaps.push({ kind: 'missing', afterSeq: 0, beforeSeq: seq, missing: seq - 1 });
+        } else if (seq > previous + 1) {
+            gaps.push({ kind: 'missing', afterSeq: previous, beforeSeq: seq, missing: seq - previous - 1 });
+        } else if (seq <= previous) {
+            gaps.push({ kind: 'out-of-order', afterSeq: previous, beforeSeq: seq, missing: 0 });
+        }
+        previous = previous === null ? seq : Math.max(previous, seq);
+    }
+    return gaps;
+}
+
+export function lastSequence(events) {
+    let last = null;
+    for (const event of events ?? []) {
+        if (Number.isInteger(event?.seq)) last = last === null ? event.seq : Math.max(last, event.seq);
+    }
+    return last;
+}
+
+// The gaps of the whole project log that fall inside one task's seq range. A
+// lost event can belong to any task, so these are possible losses only.
+export function gapsWithin(gaps, events) {
+    const numbered = (events ?? []).map((event) => event?.seq).filter(Number.isInteger);
+    if (numbered.length === 0) return [];
+    const first = Math.min(...numbered);
+    const last = Math.max(...numbered);
+    return gaps.filter((gap) => gap.beforeSeq > first && gap.afterSeq < last);
+}
+
+const PROBLEM_STATUSES = new Set(['missing', 'rejected', 'unreadable', 'unscoped']);
+
+// docs/dev/SESSION-INDEX.md: one entry per session the reader could not fully
+// return, so the interface can show each of them.
+export function conversationProblems(conversation) {
+    const problems = [];
+    if (conversation && conversation.indexed === false) {
+        problems.push({ kind: 'not-indexed', sessionId: null, role: null, attempt: null, reason: 'The task has no session index yet.' });
+    }
+    const reasons = new Map();
+    for (const entry of [...(conversation?.missing ?? []), ...(conversation?.unscoped ?? [])]) {
+        if (entry?.sessionId) reasons.set(`${entry.sessionId}:${entry.attempt ?? ''}`, entry.reason ?? null);
+    }
+    for (const session of conversation?.sessions ?? []) {
+        const base = { sessionId: session.sessionId ?? null, role: session.role ?? null, attempt: session.attempt ?? null };
+        if (PROBLEM_STATUSES.has(session.status)) {
+            problems.push({ kind: session.status, ...base, reason: reasons.get(`${session.sessionId}:${session.attempt ?? ''}`) ?? null });
+        }
+        if (session.partialLastLine === true) {
+            problems.push({ kind: 'partial-last-line', ...base, reason: 'The transcript ends in a line that is still being written.' });
+        }
+    }
+    const known = new Set(problems.map((problem) => `${problem.sessionId}:${problem.attempt ?? ''}`));
+    for (const entry of conversation?.missing ?? []) {
+        if (!known.has(`${entry.sessionId}:${entry.attempt ?? ''}`)) {
+            problems.push({ kind: 'missing', sessionId: entry.sessionId ?? null, role: entry.role ?? null, attempt: entry.attempt ?? null, reason: entry.reason ?? null });
+        }
+    }
+    for (const entry of conversation?.unscoped ?? []) {
+        if (!known.has(`${entry.sessionId}:${entry.attempt ?? ''}`)) {
+            problems.push({ kind: 'unscoped', sessionId: entry.sessionId ?? null, role: entry.role ?? null, attempt: entry.attempt ?? null, reason: entry.reason ?? null });
+        }
+    }
+    return problems;
+}

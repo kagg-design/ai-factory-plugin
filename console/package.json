@@ -1,0 +1,27 @@
+{
+  "name": "ai-factory-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local read-only console for AI Factory: a Node service on 127.0.0.1 and its React interface.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "scripts": {
+    "build": "vite build --config ui/vite.config.js && node ui/build-check.js",
+    "lock": "npm install --package-lock-only --ignore-scripts --no-audit --no-fund && node ui/clean-lock.js",
+    "test": "node --test test/api.test.js test/bind.test.js test/config.test.js test/contracts.test.js test/read-model.test.js test/sources.test.js test/sse.test.js"
+  },
+  "devDependencies": {
+    "@tailwindcss/forms": "0.5.10",
+    "@vitejs/plugin-react": "4.5.0",
+    "autoprefixer": "10.4.21",
+    "postcss": "8.5.4",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "tailwindcss": "3.4.17",
+    "terser": "5.39.2",
+    "vite": "6.3.5"
+  }
+}

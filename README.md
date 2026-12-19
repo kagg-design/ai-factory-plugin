@@ -865,6 +865,11 @@ factory on this machine. It reconciles nothing, writes nothing and takes no
 lock, and it reports a broken project as an error entry. See
 [machine-readable status](docs/status-json.md) for schema version 1.
 
+`factory console start` serves the same data, the event log and task sessions as
+a live local page on `http://127.0.0.1:47800/`, with `stop`, `status` and a logon
+task through `install`/`uninstall`. It only reads and binds 127.0.0.1. See the
+[local console](docs/dev/CONSOLE.md).
+
 The COMPLETED figure counts distinct task IDs across the summary archive and
 live completed tasks. Rejected outcomes are archived but excluded from that
 figure. History shows the newest 50 completion rows by default; use

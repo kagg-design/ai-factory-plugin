@@ -1,0 +1,142 @@
+// The console's HTTP service: a small read-only JSON API, the server-sent
+// event stream and the built interface. It listens on 127.0.0.1 only.
+
+import { timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { assertLoopbackHost, CONSOLE_HOST } from './config.js';
+import { isTaskId } from './contracts.js';
+import { createIdentityMiddleware } from './identity.js';
+
+const MAX_INT32 = 2_147_483_647;
+
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8', '.md': 'text/markdown; charset=utf-8' };
+const SECURITY_HEADERS = {
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+};
+
+function send(response, status, body, headers = {}) {
+    const text = typeof body === 'string' ? body : JSON.stringify(body);
+    response.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+    response.end(text);
+}
+
+const notFound = (response, what = 'Not found.') => send(response, 404, { error: { kind: 'not-found', message: what } });
+
+function pageNumber(value, fallback, min, max) {
+    if (value === null) return fallback;
+    if (!/^\d+$/.test(value)) return NaN;
+    const number = Number(value);
+    return number >= min && number <= max ? number : NaN;
+}
+
+function tokenMatches(expected, given) {
+    if (!expected || typeof given !== 'string') return false;
+    const a = Buffer.from(expected);
+    const b = Buffer.from(given);
+    return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, staticDir, token = '', instanceId, version = null, identityResolvers, onShutdown = () => {}, log = () => {} }) {
+    assertLoopbackHost(host);
+    const identify = createIdentityMiddleware({ port, resolvers: identityResolvers });
+    const startedAt = new Date().toISOString();
+    const root = staticDir ? path.resolve(staticDir) : null;
+
+    async function api(request, response, url) {
+        const parts = url.pathname.split('/').slice(2).map(decodeURIComponent);
+        if (request.method === 'POST' && parts.join('/') === 'console/shutdown') {
+            if (!tokenMatches(token, request.headers['x-console-token'])) return send(response, 403, { error: { kind: 'forbidden', message: 'A valid console token is required.' } });
+            send(response, 202, { stopping: true });
+            return onShutdown();
+        }
+        if (request.method !== 'GET') return send(response, 405, { error: { kind: 'method', message: 'The console API is read-only.' } }, { Allow: 'GET' });
+        if (parts[0] === 'health' && parts.length === 1) return send(response, 200, { ok: true, instanceId, pid: process.pid, port, host, startedAt, version });
+        if (parts[0] === 'stream' && parts.length === 1) return hub.subscribe(request, response);
+        if (parts[0] !== 'factories') return notFound(response);
+        if (parts.length === 1) return send(response, 200, await readModel.getStatus());
+        const [, projectId, section, taskId, leaf] = parts;
+        if (parts.length === 2) {
+            const factory = await readModel.getFactory(projectId);
+            return factory ? send(response, 200, factory) : notFound(response, `Factory '${projectId}' is not in the status document.`);
+        }
+        if (section !== 'tasks' || !taskId || parts.length !== 5) return notFound(response);
+        if (!isTaskId(taskId)) return send(response, 400, { error: { kind: 'task-id', message: 'A task ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.' } });
+        if (leaf === 'events') {
+            const events = await readModel.getTaskEvents(projectId, taskId);
+            return events ? send(response, 200, events) : notFound(response, `Factory '${projectId}' is not in the status document.`);
+        }
+        if (leaf === 'conversation') {
+            // factory sessions parses both numbers as [int].
+            const offset = pageNumber(url.searchParams.get('offset'), 0, 0, MAX_INT32);
+            const limit = pageNumber(url.searchParams.get('limit'), 100, 1, 1000);
+            if (Number.isNaN(offset) || Number.isNaN(limit)) return send(response, 400, { error: { kind: 'paging', message: 'offset must be from 0 to 2147483647 and limit from 1 to 1000.' } });
+            const conversation = await readModel.getConversation(projectId, taskId, { offset, limit });
+            if (conversation?.unknownTask) return notFound(response, `Task '${taskId}' is not in the status document of '${projectId}'.`);
+            return conversation ? send(response, 200, conversation) : notFound(response, `Factory '${projectId}' is not in the status document.`);
+        }
+        return notFound(response);
+    }
+
+    function serveStatic(request, response, url) {
+        if (request.method !== 'GET' && request.method !== 'HEAD') return send(response, 405, { error: { kind: 'method', message: 'Method not allowed.' } }, { Allow: 'GET' });
+        if (!root) return notFound(response);
+        let relative = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+        let file = path.resolve(root, relative || 'index.html');
+        if (file !== root && !file.startsWith(root + path.sep)) return notFound(response);
+        // The interface routes in the URL hash; any other path that is not a file is the page itself.
+        if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
+            if (relative.startsWith('assets/')) return notFound(response);
+            file = path.join(root, 'index.html');
+            relative = 'index.html';
+        }
+        const type = TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
+        const cache = relative.startsWith('assets/') ? 'no-cache' : 'no-store';
+        response.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': type, 'Cache-Control': cache });
+        if (request.method === 'HEAD') return response.end();
+        fs.createReadStream(file).on('error', () => response.destroy()).pipe(response);
+    }
+
+    const server = http.createServer(async (request, response) => {
+        const who = identify(request);
+        if (!who.ok) return send(response, 403, { error: { kind: 'identity', message: `Request refused (${who.reason}).` } });
+        request.identity = who.identity;
+        const url = new URL(request.url, `http://${CONSOLE_HOST}:${port}`);
+        try {
+            if (url.pathname === '/api' || url.pathname.startsWith('/api/')) await api(request, response, url);
+            else serveStatic(request, response, url);
+        } catch (error) {
+            log(`request ${request.method} ${url.pathname} failed: ${error.stack ?? error}`);
+            if (!response.headersSent) send(response, 500, { error: { kind: 'internal', message: error.message } });
+            else response.destroy();
+        }
+    });
+    server.requestTimeout = 0;
+    server.headersTimeout = 20_000;
+
+    return {
+        server,
+        listen() {
+            return new Promise((resolve, reject) => {
+                server.once('error', reject);
+                server.listen({ host: CONSOLE_HOST, port, exclusive: true }, () => {
+                    server.off('error', reject);
+                    const address = server.address();
+                    if (address?.address !== CONSOLE_HOST) {
+                        server.close();
+                        return reject(new Error(`Console bound ${address?.address}; only ${CONSOLE_HOST} is allowed.`));
+                    }
+                    resolve(address);
+                });
+            });
+        },
+        close() {
+            hub.close();
+            return new Promise((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
+        },
+    };
+}
