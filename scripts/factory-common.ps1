@@ -1063,13 +1063,18 @@ function Get-FactoryOperatorActionEvents {
                 $blockedReason = [string](Get-FactoryNestedValue $session 'blockedReason' 'The runtime did not report a reason.')
                 # Older state may only have the reason recorded from the runtime's waitingFor field.
                 $permissionPrompt = [bool](Get-FactoryNestedValue $session 'blockedOnPermission' ($blockedReason -match '^waitingFor:.*\bpermission prompt\b'))
+                $claudeRework = -not $permissionPrompt -and (Get-FactoryNestedValue $session 'runtime' 'claude') -eq 'claude'
                 $events.Add([pscustomobject][ordered]@{
                     kind = 'worker-session-blocked'; taskId = $taskId; title = $title; status = 'blocked'; identity = $sessionId
                     audience = if ($permissionPrompt) { 'human' } else { 'orchestrator' }
                     aiActionable = -not $permissionPrompt; humanDecision = $permissionPrompt; includeInDefaultWait = $true
-                    reason = if ($permissionPrompt) { "Worker session $sessionId is waiting for operator approval. $blockedReason" } else { "Worker session $sessionId is blocked. $blockedReason" }
+                    reason = if ($permissionPrompt) { "Worker session $sessionId is waiting for operator approval. $blockedReason" }
+                        elseif ($claudeRework) { "Worker session $sessionId is blocked. $blockedReason Provide rework instructions through the orchestrator to resume in the retained worktree." }
+                        else { "Worker session $sessionId is blocked. $blockedReason" }
                     occurredAt = Get-FactoryNestedValue $session 'blockedAt' $occurredAt
-                    command = if ($permissionPrompt) { "factory chat $taskId" } else { "factory inspect $taskId" }
+                    command = if ($permissionPrompt) { "factory chat $taskId" }
+                        elseif ($claudeRework) { "factory rework $taskId" }
+                        else { "factory inspect $taskId" }
                 })
                 continue
             }

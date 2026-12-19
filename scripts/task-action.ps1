@@ -24,6 +24,25 @@ $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScript
 $config = Read-FactoryJson -Path $context.configPath
 $CodexCommand = Resolve-FactoryCodexCommand -Config $config -ExplicitCommand $CodexCommand
 
+function Get-CleanRetainedWorkerHead {
+    $worktree = [string]$task.worktree
+    $null = Test-FactoryWorkerWorktree $context $TaskId $worktree ([string]$task.branch)
+    $status = Invoke-FactoryNativeProcess git @('-C', $worktree, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none') -TimeoutSeconds 10
+    if ($status.exitCode -ne 0 -or $status.stdout) {
+        throw "Task '$TaskId' requires a clean retained worker worktree."
+    }
+    $read = Invoke-FactoryNativeProcess git @('-C', $worktree, 'rev-parse', '--verify', 'HEAD') -TimeoutSeconds 10
+    $head = $read.stdout.Trim()
+    if ($read.exitCode -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') { throw "Cannot verify worker HEAD for '$TaskId'." }
+    # Unreported corrections may extend the validated series, never replace it.
+    if ($task.commit -and $head -ne $task.commit) {
+        if ($task.commit -notmatch '^[0-9a-f]{40}$') { throw "Invalid retained commit for '$TaskId'." }
+        $series = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $head -BaseRef $task.commit
+        if ($series.baseCommit -ne $task.commit) { throw "Worker HEAD does not retain commit '$($task.commit)'." }
+    }
+    return $head
+}
+
 function Assert-RetryWorktree {
     param([switch]$AllowCreation)
 
@@ -184,9 +203,6 @@ try {
                     throw "CI failure rework requires an approved task with an open PR for its reviewed commit."
                 }
             }
-            if ($null -eq $task.backgroundSession -or -not [string]$task.backgroundSession.id) {
-                throw "Task '$TaskId' has no background session to continue."
-            }
             if (-not [string]$task.worktree -or -not (Test-Path -LiteralPath ([string]$task.worktree) -PathType Container)) {
                 throw "Task '$TaskId' has no usable retained worktree."
             }
@@ -201,17 +217,27 @@ try {
             if (-not $deliveryInstructions) {
                 throw "Rework instructions are required when the recorded review contains no findings."
             }
-            $oldBackgroundId = [string]$task.backgroundSession.id
-            $sessionCleanup = Close-FactoryTaskWorkerSessions -Config $config `
-                -Session $task.backgroundSession `
-                -TaskId $TaskId `
-                -Worktree ([string]$task.worktree) `
-                -ClaudeCommand $ClaudeCommand `
-                -CodexCommand $CodexCommand `
-                -CodexDisposition "archive"
-            if (@($sessionCleanup.stopFailures).Count -gt 0) {
-                $blockedIds = @($sessionCleanup.stopFailures | ForEach-Object { [string]$_.id }) -join ", "
-                throw "Failed to stop task session(s) $blockedIds; rework was not queued."
+            if (Test-FactoryTaskHasRecordedSession $task) {
+                $sessionCleanup = Close-FactoryTaskWorkerSessions -Config $config `
+                    -Session $task.backgroundSession `
+                    -TaskId $TaskId `
+                    -Worktree ([string]$task.worktree) `
+                    -ClaudeCommand $ClaudeCommand `
+                    -CodexCommand $CodexCommand `
+                    -CodexDisposition "archive"
+                if (@($sessionCleanup.stopFailures).Count -gt 0) {
+                    $blockedIds = @($sessionCleanup.stopFailures | ForEach-Object { [string]$_.id }) -join ", "
+                    throw "Failed to stop task session(s) $blockedIds; rework was not queued."
+                }
+            } else {
+                # Release may already have cleared the identity. Never search
+                # for sessions to stop by worktree alone in this case.
+                if ($task.status -notin @('awaiting-review', 'blocked', 'failed', 'awaiting-input') -or
+                    $task.approval -or (Get-FactoryNestedValue $task.integration 'status') -eq 'published' -or
+                    (Get-FactoryNestedValue $task 'asanaQuestion') -or (Test-FactoryTaskLauncherActive $task)) {
+                    throw "Task '$TaskId' cannot start sessionless rework from '$($task.status)'."
+                }
+                $null = Get-CleanRetainedWorkerHead
             }
             Set-FactoryProperty -Target $task -Name "approval" -Value $null
             Set-FactoryProperty -Target $task -Name "review" -Value $null
@@ -398,21 +424,32 @@ try {
                 } | Select-Object -First 1)
                 $liveSession = if ($liveSession.Count -gt 0) { $liveSession[0] } else { $null }
             }
-            $validatedResult = Test-FactoryTaskHasValidatedResult -Task $task
+            $hasReworkDelivery = (Get-FactoryNestedValue $task 'reworkRequestedAt') -and (Get-FactoryNestedValue $task 'pendingInstructions')
+            $retainedResult = Test-FactoryTaskHasValidatedResult $task
+            $releaseError = $null
+            $workerHead = $null
+            if ($retainedResult -or $hasReworkDelivery) {
+                try { $workerHead = Get-CleanRetainedWorkerHead }
+                catch { $releaseError = $_.Exception.Message }
+            }
+            $reviewable = $workerHead -and $workerHead -eq $task.commit -and (Test-FactoryTaskHasCurrentWorkerResult $task)
             $liveState = [string](Get-FactoryNestedValue -Target $liveSession -Name "state" -Default (Get-FactoryNestedValue -Target $liveSession -Name "status" -Default ""))
             if (
                 $null -ne $liveSession -and
                 $liveState -notin @("stopped", "done", "failed") -and
-                -not $validatedResult
+                -not $reviewable
             ) {
                 throw "Task '$TaskId' session is still reported as '$liveState'; use chat, answer, or rework instead of release."
             }
-            $hasReworkDelivery = [string](Get-FactoryNestedValue -Target $task -Name "reworkRequestedAt" -Default "") -and
-                [string](Get-FactoryNestedValue -Target $task -Name "pendingInstructions" -Default "")
-            $restoredStatus = if ($validatedResult) {
+            $restoredStatus = if ($releaseError) {
+                "blocked"
+            } elseif ($reviewable) {
                 "awaiting-review"
             } elseif ($hasReworkDelivery) {
                 "queued"
+            } elseif ($retainedResult) {
+                $releaseError = "No current FACTORY_RESULT for worker HEAD '$workerHead'. Use factory rework $TaskId with instructions to continue."
+                "blocked"
             } elseif ($null -ne (Get-FactoryNestedValue -Target $task -Name "plan")) {
                 "awaiting-input"
             } else {
@@ -421,7 +458,7 @@ try {
             Set-FactoryProperty -Target $task -Name "backgroundSession" -Value $null
             Set-FactoryProperty -Target $task -Name "agentId" -Value $null
             Set-FactoryProperty -Target $task -Name "status" -Value $restoredStatus
-            Set-FactoryProperty -Target $task -Name "error" -Value $null
+            Set-FactoryProperty -Target $task -Name "error" -Value $releaseError
             Set-FactoryProperty -Target $task -Name "holdReason" -Value $(if ($restoredStatus -eq "held") { "stale worker session released by operator" } else { $null })
             if ($restoredStatus -eq "queued") {
                 Set-FactoryProperty -Target $state -Name "active" -Value $true

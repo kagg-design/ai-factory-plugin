@@ -89,3 +89,78 @@ Invoke-WorktreeFixture {
     Assert-WorktreeFixture (-not (Test-Path -LiteralPath $branchOnly.worktree)) 'Launch created a worktree for an unrelated retained branch.'
     Write-Output 'Retained retry, launch, sync, ownership and development history tests passed.'
 }
+
+Invoke-WorktreeFixture {
+    # Attempt two appended two commits, then disappeared without another result.
+    $first = Invoke-WorktreeGit @('commit-tree', $tree, '-p', $tip, '-m', 'reported')
+    $second = Invoke-WorktreeGit @('commit-tree', $tree, '-p', $first, '-m', 'correction')
+    $third = Invoke-WorktreeGit @('commit-tree', $tree, '-p', $second, '-m', 'more work')
+    $findings = 'Check both unreported commits and finish the correction.'
+    $fakeClaude = Join-Path $fixture 'fake-claude.exe'
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakeClaude.cs') -OutputAssembly $fakeClaude
+    foreach ($id in 'interrupted', 'advanced', 'dirty', 'current', 'pending', 'live', 'legacy', 'diverged') {
+        $task = New-WorktreeTask $id
+        $task.status = 'running'
+        $task.attempts = 2
+        $task.commit = $first
+        $task.workerResult = [pscustomobject]@{ status = 'completed'; commit = $first }
+        $task.backgroundSession = [pscustomobject]@{ runtime = 'claude'; id = 'missing'; state = 'blocked' }
+        if ($id -in 'interrupted', 'pending', 'live', 'legacy') { Set-FactoryProperty $task reworkRequestedAt (Get-FactoryUtcTimestamp) }
+        if ($id -eq 'pending') { Set-FactoryProperty $task pendingInstructions $findings }
+        if ($id -eq 'live') { $task.backgroundSession.id = 'live-worker' }
+        if ($id -eq 'legacy') {
+            # A release before this fix already cleared the session at the wrong SHA.
+            $task.status = 'awaiting-review'
+            $task.backgroundSession = $null
+        }
+        $head = if ($id -eq 'diverged') { Invoke-WorktreeGit @('commit-tree', $tree, '-p', $tip, '-m', 'replacement') }
+            elseif ($id -in 'interrupted', 'advanced', 'live', 'legacy') { $third }
+            else { $first }
+        $null = Invoke-WorktreeGit @('worktree', 'add', '-b', $task.branch, $task.worktree, $head)
+        if ($id -eq 'dirty') { Set-Content -LiteralPath (Join-Path $task.worktree 'unfinished') -Value 'preserve' }
+        Save-WorktreeTasks @($task)
+    }
+
+    $release = Invoke-WorktreeScript task-action interrupted @('-Action', 'release')
+    $released = Get-FactoryTask (Read-FactoryJson $context.statePath) interrupted
+    Assert-WorktreeFixture ($release.exitCode -eq 0 -and $released.status -eq 'blocked' -and -not $released.backgroundSession -and
+        $released.error -match 'rework interrupted' -and $released.commit -ceq $first -and $released.workerResult.commit -ceq $first) "Stale result released for review: $($release.output)"
+    $rework = Invoke-WorktreeScript task-action interrupted @('-Action', 'rework', '-Instructions', $findings, '-ClaudeCommand', (Join-Path $fixture 'absent.exe'))
+    $queued = Get-FactoryTask (Read-FactoryJson $context.statePath) interrupted
+    Assert-WorktreeFixture ($rework.exitCode -eq 0 -and $queued.status -eq 'queued' -and $queued.pendingInstructions -ceq $findings -and
+        $queued.reworkRequestedAt -and -not $queued.backgroundSession -and $queued.commit -ceq $first -and $queued.workerResult.commit -ceq $first) "Sessionless rework failed: $($rework.output)"
+
+    # Only the disposable fake CLI receives the launch. The remote is a local bundle.
+    $launch = Invoke-WorktreeScript start-worker-session interrupted @('-ClaudeCommand', $fakeClaude)
+    $running = Get-FactoryTask (Read-FactoryJson $context.statePath) interrupted
+    Assert-WorktreeFixture ($launch.exitCode -eq 0 -and $running.status -eq 'running' -and $running.attempts -eq 3 -and
+        $running.backgroundSession.id -eq 'test1234' -and -not $running.pendingInstructions -and $running.worktree -ceq $released.worktree -and
+        $running.branch -ceq $released.branch -and (Invoke-WorktreeGit @('-C', $running.worktree, 'rev-parse', 'HEAD')) -ceq $third) "Replacement lost retained work: $($launch.output)"
+    $prompt = Get-Content -Raw -LiteralPath (Join-Path $context.sessionsPath 'interrupted-a3-prompt.txt')
+    Assert-WorktreeFixture ($prompt.Contains($findings) -and $prompt.Contains($first) -and $prompt.Contains('add one or more new logical commits')) 'Relaunch omitted findings or append-only instructions.'
+
+    $legacy = Invoke-WorktreeScript task-action legacy @('-Action', 'rework', '-Instructions', $findings)
+    Assert-WorktreeFixture ($legacy.exitCode -eq 0 -and (Get-FactoryTask (Read-FactoryJson $context.statePath) legacy).status -eq 'queued') "Already released task stayed stranded: $($legacy.output)"
+    foreach ($id in 'advanced', 'dirty', 'current', 'pending', 'diverged') {
+        $release = Invoke-WorktreeScript task-action $id @('-Action', 'release')
+        $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $id
+        $expected = switch ($id) { 'current' { 'awaiting-review' } 'pending' { 'queued' } default { 'blocked' } }
+        Assert-WorktreeFixture ($release.exitCode -eq 0 -and $saved.status -eq $expected) "Incorrect release for ${id}: $($release.output)"
+        if ($id -eq 'pending') { Assert-WorktreeFixture ($saved.pendingInstructions -ceq $findings) 'Release lost undelivered instructions.' }
+    }
+    foreach ($id in 'dirty', 'diverged') {
+        $refused = Invoke-WorktreeScript task-action $id @('-Action', 'rework', '-Instructions', $findings)
+        Assert-WorktreeFixture ($refused.exitCode -ne 0 -and (Get-FactoryTask (Read-FactoryJson $context.statePath) $id).status -eq 'blocked') "Rework accepted a $id sessionless checkout."
+    }
+
+    $savedRegistry = $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE
+    $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = Join-Path $fixture 'sessions.tsv'
+    try {
+        $live = Get-FactoryTask (Read-FactoryJson $context.statePath) live
+        Set-Content -LiteralPath $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE -Value "launch`tlive-worker`t$($live.worktree)`tlive`tblocked"
+        $release = Invoke-WorktreeScript task-action live @('-Action', 'release', '-ClaudeCommand', $fakeClaude)
+        $live = Get-FactoryTask (Read-FactoryJson $context.statePath) live
+        Assert-WorktreeFixture ($release.exitCode -ne 0 -and $release.output -match 'still reported' -and $live.backgroundSession.id -eq 'live-worker') 'A stale result detached a live rework session.'
+    } finally { $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $savedRegistry }
+    Write-Output 'Retained release and sessionless rework tests passed.'
+}

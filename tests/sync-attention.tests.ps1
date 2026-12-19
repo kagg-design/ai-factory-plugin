@@ -99,7 +99,7 @@ try {
     $block = $blockEvents[0]
     Assert-SyncAttention ($block.kind -eq 'worker-session-blocked' -and $block.aiActionable -and -not $block.humanDecision -and
         $block.reason.Contains('worker-one') -and $block.reason.Contains('pending tool call') -and
-        $block.command -eq "factory inspect $($blockedTask.id)") 'The blocked worker edge did not identify the session, reason, and orchestrator action.'
+        $block.command -eq "factory rework $($blockedTask.id)") 'The blocked Claude worker edge did not identify the session, reason, and rework action.'
     $wait = (& pwsh -NoProfile -File (Join-Path $PluginRoot 'scripts/wait-factory.ps1') -Repository $repository -Cursor $syncing.revision -TimeoutSeconds 1) | ConvertFrom-Json -DateKind String
     Assert-SyncAttention (@($wait.actions | Where-Object key -eq $block.key).Count -eq 1) 'Default wait did not deliver the blocked session edge.'
 
@@ -110,9 +110,11 @@ try {
 
     $blockedTask.backgroundSession.id = 'worker-two'
     $blockedTask.backgroundSession.sessionId = 'thread-two'
+    Set-FactoryProperty $blockedTask.backgroundSession runtime 'codex'
     $nextBlock = Sync-FactoryAttentionState -Context $context -State $state -Config $config
     $blockEvents = @($nextBlock.events | Where-Object taskId -eq $blockedTask.id)
     Assert-SyncAttention ($blockEvents.Count -eq 2 -and $blockEvents[-1].reason.Contains('worker-two') -and
+        $blockEvents[-1].command -eq "factory inspect $($blockedTask.id)" -and
         $block.key -notin $nextBlock.activeKeys) 'A replacement blocked session did not get its own attention edge.'
 
     $blockedTask.backgroundSession.state = 'working'
@@ -120,6 +122,7 @@ try {
     Assert-SyncAttention ($blockEvents[-1].key -notin $resumed.activeKeys) 'The block remained active after the worker resumed.'
 
     $blockedTask.backgroundSession.state = 'blocked'
+    $blockedTask.backgroundSession.runtime = 'claude'
     $blockedTask.backgroundSession.blockedReason = 'waitingFor: a permission prompt to run Bash'
     $permissionBlock = Sync-FactoryAttentionState -Context $context -State $state -Config $config
     $deliverable = @(Get-FactoryClaudeDeliverableEvents -Attention $permissionBlock | Where-Object taskId -eq $blockedTask.id)
