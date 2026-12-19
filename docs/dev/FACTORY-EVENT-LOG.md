@@ -64,6 +64,12 @@ Event types:
 | `worker-session.started` | A new `backgroundSession.id` was recorded, or a closed session was resumed under its ID. | `runtime`, `backgroundId`, `resumed` when resumed |
 | `worker-session.ended` | An open session reached `done`, `stopped` or `failed`, its record was cleared or replaced, or its task was removed. | `runtime`, `backgroundId`, `state` (`released` when cleared, `removed` with the task) |
 
+Question records (`docs/dev/FACTORY-QUESTION-RECORDS.md`) add
+`question-record.asked`, `question-record.updated`,
+`question-record.answered` and `question-record.withdrawn`. They are written
+with `Write-FactoryEvents` outside a ledger commit, carry no `seq`, and do not
+change the ledger's own question events.
+
 Events never contain briefs, question or answer text, review text,
 transcripts, transcript paths, tokens or other secrets. Add a field to `data`
 only if it is an identifier or a state, and increase `schemaVersion` for any

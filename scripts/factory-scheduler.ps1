@@ -17,6 +17,7 @@ $schedulerScriptPath = $MyInvocation.MyCommand.Path
 . (Join-Path $PSScriptRoot "factory-common.ps1")
 . (Join-Path $PSScriptRoot 'rock-common.ps1')
 . (Join-Path $PSScriptRoot 'attention-state.ps1')
+. (Join-Path $PSScriptRoot 'factory-questions.ps1')
 if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'factory-incidents.ps1')){. (Join-Path $PSScriptRoot 'factory-incidents.ps1')}
 
 if ($RuntimeHome) {
@@ -949,6 +950,9 @@ function Invoke-SchedulerTick {
         # Publication or a worker result may have completed during this tick.
         try { Sync-FactoryRockTaskEvents -Context $context -Config $asanaConfig -State $state }
         catch { $errors.Add("Direct ROCK event capture: $($_.Exception.Message)") }
+        # Questions of a task that is done, rejected or removed leave the operator inbox.
+        try { $null = Close-FactoryQuestionRecordsForState -Context $context -LockTimeoutMilliseconds $stateLockTimeoutMilliseconds }
+        catch { $errors.Add("Question records: $($_.Exception.Message)") }
         # Preserve an active factory until Google has handled its last event.
         # A retry needs an active queue even when the last worker just exited.
         $googlePending = $false

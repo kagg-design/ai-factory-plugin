@@ -7,7 +7,10 @@ param(
     [Parameter(Mandatory = $true)][string]$QuestionContext,
     [Parameter(Mandatory = $true)][string]$Options,
     [ValidateSet('A', 'B')][string]$Default = 'A',
-    [switch]$RequiresHuman
+    [switch]$RequiresHuman,
+    # Direct ROCK only: the answer the worker recommends, and a stable key for the question record.
+    [string]$ProposedAnswer = '',
+    [string]$QuestionKey = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,20 +40,32 @@ if ($null -ne $owner) {
         $task = Get-FactoryTask -State $state -TaskId $TaskId
         if ([string]$task.status -notin @('running', 'awaiting-input', 'planning')) { throw 'Task changed while preparing its ROCK question.' }
         $pending = Get-FactoryNestedValue $task 'asanaQuestion'
+        $alreadySaved = $false
         $questionText = "$Question`nContext: $QuestionContext`nOptions: $Options`nSuggested default: $Default"
         if ($null -ne $pending) {
             if ([string](Get-FactoryNestedValue $pending 'channel') -eq 'rock' -and [int]$pending.attempt -eq [int]$task.attempts -and [string]$pending.text -ceq $questionText -and [bool]$pending.requiresHuman -eq [bool]$RequiresHuman) {
-                Write-Output 'The same ROCK question is already saved. Emit a blocked FACTORY_RESULT and stop.'
-                return
-            }
-            throw 'A different question is already pending for this task.'
+                $alreadySaved = $true
+            } else { throw 'A different question is already pending for this task.' }
+        } else {
+            $questionRecord = [pscustomobject]@{ channel = 'rock'; rockId = [string]$owner.epicGid; storyGid = "rock:$([Guid]::NewGuid().ToString('N'))"; attempt = [int]$task.attempts; askedAt = Get-FactoryUtcTimestamp; text = $questionText; requiresHuman = [bool]$RequiresHuman; fallbackStartedAt = $null }
+            Set-FactoryProperty $task 'asanaQuestion' $questionRecord
+            Set-FactoryProperty $task 'rockId' ([string]$owner.epicGid)
+            Set-FactoryProperty $task 'asanaMode' $false
+            Write-FactoryJsonAtomic -Path $context.statePath -Value $state
         }
-        $questionRecord = [pscustomobject]@{ channel = 'rock'; rockId = [string]$owner.epicGid; storyGid = "rock:$([Guid]::NewGuid().ToString('N'))"; attempt = [int]$task.attempts; askedAt = Get-FactoryUtcTimestamp; text = $questionText; requiresHuman = [bool]$RequiresHuman; fallbackStartedAt = $null }
-        Set-FactoryProperty $task 'asanaQuestion' $questionRecord
-        Set-FactoryProperty $task 'rockId' ([string]$owner.epicGid)
-        Set-FactoryProperty $task 'asanaMode' $false
-        Write-FactoryJsonAtomic -Path $context.statePath -Value $state
     } finally { Exit-FactoryMutex -Mutex $mutex }
+    # The operator inbox keeps the question as a structured record; ROCK delivery does not depend on it.
+    try {
+        . (Join-Path $PSScriptRoot 'factory-questions.ps1')
+        $proposal = if ($ProposedAnswer.Trim()) { $ProposedAnswer.Trim() } else { "Option $Default, the default if no answer. Options: $Options" }
+        $null = Publish-FactoryQuestionRecord -Context $context -TaskId $TaskId -Source worker -Actor worker `
+            -QuestionContext (Limit-FactoryQuestionText $QuestionContext) -Questions @([pscustomobject]@{
+                key = (Limit-FactoryQuestionText $QuestionKey); text = (Limit-FactoryQuestionText $Question); proposedAnswer = (Limit-FactoryQuestionText $proposal) })
+    } catch { Write-Warning "The ROCK question is saved, but its question record was not: $($_.Exception.Message)" }
+    if ($alreadySaved) {
+        Write-Output 'The same ROCK question is already saved. Emit a blocked FACTORY_RESULT and stop.'
+        return
+    }
     # The scheduler republishes this from task state if this process is interrupted.
     Sync-FactoryRockTaskEvents -Context $context -Config $config -State $state
     Start-FactoryRockService -Context $context -Config $config

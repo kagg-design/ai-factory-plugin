@@ -2165,6 +2165,7 @@ function Write-CliHelp {
             "  factory add <GitHub issue URL> [--auto]",
             "  factory add --file <task.json>",
             "  factory answer <task-id> --text <answer>  (pending Asana question)",
+            "  factory question [list [--json] [--all]|publish --file <record.json>|answer <record-id> --q1 yes ...|withdraw <record-id> --reason <text>]",
             "  factory go <task-id> [--direct]",
             "  factory hold <task-id>",
             "  factory retry <task-id>",
@@ -2285,6 +2286,16 @@ function Write-CliHelp {
                 'factory answer <task-id> --text "your answer"',
                 'Records an operator answer for the waiting worker; direct ROCK answers are local.',
                 'Legacy Asana questions post the answer and return Factory to Taken before native resume.'
+            ) | Write-Output
+        }
+        "question" {
+            @(
+                'factory question list [--json] [--all]',
+                'factory question publish --file RECORD_JSON',
+                'factory question answer RECORD_ID --q1 yes --q2 no --q3 other:"TEXT" [--note "TEXT"]',
+                'factory question withdraw RECORD_ID --reason "TEXT"',
+                'Structured operator questions with a proposed answer. Answer every question: yes or no to its proposal, or other with text.',
+                'The answer resumes the blocked worker through the native answer path; it does not approve GO or merge gates.'
             ) | Write-Output
         }
         "hold" {
@@ -2706,6 +2717,36 @@ if ($normalizedCommand -eq 'stats') {
         Write-Output "$($script:Tree.Vertical)  $(ConvertTo-CliLine $warning)"
     }
     Write-Output "$($script:Tree.Bottom)$($script:Tree.Horizontal) Missing approval data stays unknown"
+    exit 0
+}
+if ($normalizedCommand -eq 'question') {
+    if ($anyDestructiveOptionsUsed -or $startOptionsUsed) { throw 'Use: factory help question' }
+    $questionArgs = @{ Repository = $Repository; Action = $(if ($Target) { $Target.ToLowerInvariant() } else { 'list' }) }
+    $questionValues = @($remainingValues)
+    switch ($questionArgs.Action) {
+        'list' {
+            foreach ($value in $questionValues) {
+                if ($value -ceq '--json') { $questionArgs.Json = $true } elseif ($value -ceq '--all') { $questionArgs.All = $true } else { throw 'Use: factory question list [--json] [--all]' }
+            }
+            if ($File) { throw 'Use: factory question list [--json] [--all]' }
+        }
+        'publish' {
+            if ($File -and -not $questionValues.Count) { $questionArgs.File = $File }
+            elseif (-not $File -and $questionValues.Count -eq 2 -and $questionValues[0] -ceq '--file') { $questionArgs.File = $questionValues[1] }
+            else { throw 'Use: factory question publish --file RECORD_JSON' }
+        }
+        'answer' {
+            if ($File -or $questionValues.Count -lt 3) { throw 'Use: factory question answer RECORD_ID --q1 yes|no|other:TEXT [--note TEXT]' }
+            $questionArgs.RecordId = $questionValues[0]; $questionArgs.Answer = @($questionValues | Select-Object -Skip 1)
+            $questionArgs.ClaudeCommand = $ClaudeCommand; $questionArgs.CodexCommand = $CodexCommand
+        }
+        'withdraw' {
+            if ($File -or $questionValues.Count -ne 3 -or $questionValues[1] -cne '--reason') { throw 'Use: factory question withdraw RECORD_ID --reason TEXT' }
+            $questionArgs.RecordId = $questionValues[0]; $questionArgs.Reason = $questionValues[2]
+        }
+        default { throw 'Use: factory help question' }
+    }
+    & (Join-Path $PSScriptRoot 'question-record.ps1') @questionArgs
     exit 0
 }
 $context = Get-CliContext

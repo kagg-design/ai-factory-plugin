@@ -5,7 +5,7 @@ param(
     [ValidateSet(
         "help", "init", "status", "stats", "ci", "pr", "merge", "inspect", "sessions", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
         "cleanup", "concurrency", "completion", "start", "restart", "rotate", "agents", "codex-server", "paths", "runtime", "config",
-        "scheduler", "tick", "pause", "resume", "stop", "wait", "purge", "archive:seed", "rock", "source", "incident"
+        "scheduler", "tick", "pause", "resume", "stop", "wait", "purge", "archive:seed", "rock", "source", "incident", "question"
     )]
     [string]$Command = "help",
 
@@ -28,7 +28,7 @@ param(
                     "init", "status", "stats", "ci", "pr", "inspect", "sessions", "review", "preview", "doctor", "chat", "add", "new", "answer", "go", "hold", "retry", "reject",
                     "cleanup", "concurrency", "completion", "start", "restart", "agents", "codex-server", "paths", "runtime",
                     "rotate", "config", "scheduler", "tick", "pause", "resume", "stop", "wait",
-                    "purge", "archive:seed", "help"
+                    "purge", "archive:seed", "question", "help"
                 )
             }
             "status" {
@@ -48,6 +48,7 @@ param(
             "incident" { "list", "status", "report", "configure", "run", "retry", "resolve", "supersede", "reject", "acknowledge" }
             "rock" { "status", "questions", "answer", "pause", "resume", "import", "retry" }
             "ci" { "status", "acknowledge" }
+            "question" { "list", "publish", "answer", "withdraw", "--json", "--all" }
             "codex-server" { "status", "start", "stop", "restart" }
             "scheduler" { "status", "start", "stop", "restart", "tick" }
             "rotate" { "status", "cancel" }

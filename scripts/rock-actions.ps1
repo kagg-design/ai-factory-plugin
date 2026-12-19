@@ -1,6 +1,24 @@
 #requires -Version 7.6
 . (Join-Path $PSScriptRoot 'rock-common.ps1')
 . (Join-Path $PSScriptRoot 'asana-common.ps1')
+. (Join-Path $PSScriptRoot 'factory-questions.ps1')
+
+function Publish-FactoryRockEscalationRecord {
+    <# An escalated owned worker question joins that question's record in its factory. Never throws. #>
+    param($Event, $Action, [string]$RockId, [string]$EscalationId)
+    $payload = Get-FactoryNestedValue $Event 'payload'
+    if ([string](Get-FactoryNestedValue $payload 'kind' '') -cne 'Question' -or -not [bool](Get-FactoryNestedValue $payload 'owner' $false) -or
+        -not [string](Get-FactoryNestedValue $payload 'taskId' '') -or $null -eq (Get-FactoryNestedValue $payload 'question')) { return }
+    try {
+        $context = & (Join-Path $PSScriptRoot 'project-context.ps1') -Repository ([string]$payload.repository) | ConvertFrom-Json -DateKind String
+        $default = [regex]::Match([string](Get-FactoryNestedValue $payload.question 'text' ''), '(?m)^Suggested default: (?<value>\S+)')
+        $proposal = if ($default.Success) { "Option $($default.Groups['value'].Value), the worker's suggested default." } else { "Let the worker continue with its own proposal." }
+        $text = "ROCK coordinator: $($Action.text)"
+        $null = Publish-FactoryQuestionRecord -Context $context -TaskId ([string]$payload.taskId) -Source rock-coordinator -Actor orchestrator `
+            -StoryGid ([string]$payload.question.storyGid) -Questions @([pscustomobject]@{
+                text = (Limit-FactoryQuestionText $text); proposedAnswer = $proposal; rockId = $RockId; rockQuestionId = $EscalationId })
+    } catch { Write-Warning "ROCK escalation saved, but its question record was not: $($_.Exception.Message)" }
+}
 
 function Resolve-FactoryRockAnswerCorrelation {
     param($Configuration, $Orchestrator, $Event, $Action, $Task)
@@ -112,6 +130,7 @@ function Invoke-FactoryRockAction {
             }
         }
         $null = Add-FactoryRockBrowserItem -Configuration $Configuration -EpicGid $rockId -Key $actionKey -Text "[${rockId} coordinator] Question for the operator: $($Action.text)"
+        Publish-FactoryRockEscalationRecord $Event $Action $rockId $actionKey
         return
     }
     if (-not (Test-FactoryRockBinding $Orchestrator ([string]$Action.taskId) ([string]$Action.repository))) { throw 'ROCK action targets a task outside its configured ownership.' }

@@ -435,7 +435,8 @@ DIRECT_ROCK_MODE
 Factory received this specification directly from ROCK. Ask implementation
 questions with asanaQuestionScript using its usual parameters. Add -RequiresHuman
 for scope/architecture/security/access decisions or anything requiring operator
-consent. Emit a blocked FACTORY_RESULT and stop after asking. Factory delivers
+consent. Pass -ProposedAnswer with the answer you recommend; the operator sees
+it in the question record and answers Yes, No or Other. Emit a blocked FACTORY_RESULT and stop after asking. Factory delivers
 answers locally; do not wait for Asana fields or comments. Include the task spec
 verbatim in your task commit. ROCK answers never authorize GO, merge gates,
 security exceptions, or changes outside the task's approved scope.

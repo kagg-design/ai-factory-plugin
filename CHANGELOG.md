@@ -7,6 +7,21 @@
   with `-Parallel`, `-Serial` and `-Only`, per-file logs and a JSON summary.
   Keep routine worker and review checks targeted.
 
+- Add structured operator question records, schema 1, per factory under
+  `<projectData>/questions`. A record holds the task, attempt, source, short
+  context and numbered questions, each with a stable ID and a proposed
+  answer. Republishing an open question updates its record; an answered
+  record is never reopened, and a question asked again in a later attempt
+  proposes its earlier answer. Direct ROCK worker questions and ROCK
+  coordinator escalations publish records. `factory question answer` takes
+  Yes, No or Other with text per question and an optional note, refuses
+  malformed and stale answers and worker shells, and resumes the worker
+  through the native answer path with operator attribution. Records
+  answered by another route, or left by a done, rejected or removed task,
+  close as withdrawn. `factory question list [--json] [--all]` is read-only.
+  Transitions are `question-record.*` events. See
+  `docs/dev/FACTORY-QUESTION-RECORDS.md`.
+
 - Preserve the original direct GO across clean fast-forwards of development
   and production. Rebuild and rerun approved checks for up to three advances,
   including push races. Show the bases, commits, path overlap and approval

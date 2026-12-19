@@ -14,7 +14,11 @@ param(
     [string]$RockId = '',
     [string]$RockQuestionId = '',
     [string]$RockActionId = '',
-    [string]$GoogleSnapshot = ''
+    [string]$GoogleSnapshot = '',
+    # A question record answer is for one attempt; any earlier answer advanced it.
+    [int]$ExpectedAttempt = -1,
+    # Set by Invoke-FactoryQuestionAnswer, which closes its own record as answered.
+    [switch]$FromQuestionRecord
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,6 +48,7 @@ try {
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
     $state = Read-FactoryJson -Path $context.statePath
     $task = Get-FactoryTask -State $state -TaskId $TaskId
+    if ($ExpectedAttempt -ge 0 -and [int]$task.attempts -ne $ExpectedAttempt) { throw "Stale answer refused: task '$TaskId' moved from attempt $ExpectedAttempt to $($task.attempts)." }
     if ($GoogleSnapshot) {
         . (Join-Path $PSScriptRoot 'google-attention.ps1')
         Assert-FactoryGoogleWorkerAction $context $state $task $GoogleSnapshot 'answer' $answers
@@ -162,6 +167,13 @@ try {
     }
     Set-FactoryProperty -Target $state -Name "updatedAt" -Value (Get-FactoryUtcTimestamp)
     Write-FactoryJsonAtomic -Path $context.statePath -Value $state
+    if (-not $FromQuestionRecord) {
+        # This route answered the task's open question records of earlier attempts: close them for the inbox.
+        try {
+            . (Join-Path $PSScriptRoot 'factory-questions.ps1')
+            $null = Close-FactoryQuestionRecordsAnsweredElsewhere -ProjectData (Split-Path -Parent ([string]$context.statePath)) -State $state -TaskId $TaskId
+        } catch { Write-Warning "The answer was delivered, but its open question records were not closed: $($_.Exception.Message)" }
+    }
 
     [ordered]@{
         taskId = $TaskId

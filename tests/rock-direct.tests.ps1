@@ -205,7 +205,10 @@ try {
     Update-RockFixtureState { param($state) $state.tasks[0].status='running'; $state.tasks[0].workerResult=$null }
     $null = & (Join-Path $PluginRoot 'scripts\asana-question.ps1') -Repository $repository -TaskId '123' -Question 'Approve scope?' -QuestionContext 'Needs a human decision' -Options 'A or B' -RequiresHuman
     Update-RockFixtureState { param($state) $state.tasks[0].status='blocked'; $state.tasks[0].workerResult=[pscustomobject]@{status='blocked'} }
-    $null = & (Join-Path $PluginRoot 'factory.ps1') answer '123' --text 'Keep scope A.' -Repository $repository -NoReconcile
+    $operatorOutput = @(& (Join-Path $PluginRoot 'factory.ps1') answer '123' --text 'Keep scope A.' -Repository $repository -NoReconcile 3>&1)
+    $closeWarnings = @($operatorOutput | Where-Object { $_ -is [Management.Automation.WarningRecord] -and $_.Message -match 'question records were not closed' } | ForEach-Object Message)
+    Assert-Rock ($closeWarnings.Count -eq 0) "The operator answer left its question records open: $($closeWarnings -join '; ')"
+    Assert-Rock (-not @((Read-FactoryJson (Join-Path $context.projectData 'questions\records.json')).records | Where-Object { $_.taskId -ceq '123' -and $_.status -ceq 'open' }).Count) 'The operator answer left an open question record for the task.'
     $operatorState = Read-FactoryJson $context.statePath
     Assert-Rock ($operatorState.tasks[0].rockAnswer.actor -eq 'operator' -and $operatorState.tasks[0].attempts -eq 3 -and -not $operatorState.tasks[0].approval) 'Operator answer was not attributed correctly or approved publication.'
     $env:CLAUDE_FACTORY_EVENT_ACTOR = 'worker'
@@ -299,6 +302,45 @@ try {
     $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $oldSessionRegistry
     $env:CLAUDE_FACTORY_TEST_AGENT_CWD = $oldAgentCwd
     $env:CLAUDE_FACTORY_TEST_STOP_FAIL_ID = $oldStopFailId
+
+    # A worker's ROCK question and its coordinator escalation share one question record. The
+    # operator answers through it and the same task resumes through the ROCK answer path.
+    Update-RockFixtureState { param($state) $state.tasks[0].status='running'; $state.tasks[0].workerResult=$null; $state.tasks[0].backgroundSession=$null }
+    foreach ($repeat in 1..2) {
+        $null = & (Join-Path $PluginRoot 'scripts\asana-question.ps1') -Repository $repository -TaskId '123' -Question 'Pick the log level?' -QuestionContext 'Logging defaults' -Options 'A: info or B: debug' -ProposedAnswer 'info' -RequiresHuman
+    }
+    $askingTask = (Read-FactoryJson $context.statePath).tasks[0]
+    $records = @(Get-FactoryQuestionRecordList -ProjectData $context.projectData | Where-Object taskId -eq '123')
+    Assert-Rock ($records.Count -eq 1 -and $records[0].storyGid -ceq $askingTask.asanaQuestion.storyGid -and $records[0].source -eq 'worker' -and $records[0].attempt -eq $askingTask.attempts -and
+        @($records[0].questions).Count -eq 1 -and $records[0].questions[0].proposedAnswer -eq 'info' -and $records[0].context -eq 'Logging defaults' -and -not $records[0].answerable -and $records[0].requiresHuman) 'The worker question did not reach one structured record.'
+    Update-RockFixtureState { param($state) $state.tasks[0].status='blocked'; $state.tasks[0].workerResult=[pscustomobject]@{status='blocked'} }
+    Sync-FactoryRockTaskEvents $context $config (Read-FactoryJson $context.statePath)
+    $logSource = @(Get-ChildItem (Get-FactoryRockPaths $rock '100').events -Filter '*.json' | ForEach-Object { Read-FactoryJson $_.FullName } | Where-Object { $_.payload.kind -eq 'Question' -and $_.payload.question.storyGid -ceq $askingTask.asanaQuestion.storyGid })[0]
+    # The coordinator applied two escalations with the same text; a third was never applied by it.
+    $escalate = @('ask-log', 'ask-log-again') | ForEach-Object { [pscustomobject]@{ id = $_; type = 'escalate'; text = 'Confirm the log level with the operator.' } }
+    $logSource.result = [pscustomobject]@{ version = 1; eventId = $logSource.id; summary = 'Escalate'; decisions = @(); actions = @($escalate) }
+    $logSource.receipts = @('ask-log', 'ask-log-again')
+    Write-FactoryRockJson -Path (Join-Path (Get-FactoryRockPaths $rock '100').events "$($logSource.id).json") -Value $logSource
+    foreach ($action in @($escalate) + @([pscustomobject]@{ id = 'ask-unapplied'; type = 'escalate'; text = 'Also pick a log format.' })) { Invoke-FactoryRockAction $rock $owner $logSource $action }
+    $record = @(Get-FactoryQuestionRecordList -ProjectData $context.projectData | Where-Object taskId -eq '123')
+    Assert-Rock ($record.Count -eq 1 -and @($record[0].questions).Count -eq 3 -and $record[0].questions[1].text -eq 'ROCK coordinator: Confirm the log level with the operator.' -and
+        $record[0].questions[1].proposedAnswer -like 'Option A*' -and $record[0].answerable) 'The coordinator escalation did not merge into the open record.'
+    Assert-Rock ((@($record[0].questions[1].rockQuestionIds) -join ',') -ceq "$($logSource.id)/ask-log,$($logSource.id)/ask-log-again" -and $record[0].questions[1].rockQuestionId -ceq "$($logSource.id)/ask-log-again") 'The repeated escalation was not linked to its merged question.'
+    $null = & (Join-Path $PluginRoot 'factory.ps1') question answer ([string]$record[0].id) --q1 yes --q2 'other:Use info everywhere.' --q3 yes -Repository $repository
+    $resumed = (Read-FactoryJson $context.statePath).tasks[0]
+    Assert-Rock ($resumed.status -eq 'queued' -and $resumed.attempts -eq $askingTask.attempts + 1 -and $resumed.rockAnswer.actor -eq 'operator' -and -not $resumed.approval) 'The record answer did not resume the task as the operator.'
+    Assert-Rock ((Get-Content (Join-Path $worktree 'FACTORY-DECISIONS.md') -Raw) -match 'Other: Use info everywhere\.') 'The worker did not receive the record answer.'
+    Assert-Rock (@(Get-FactoryQuestionRecordList -ProjectData $context.projectData | Where-Object taskId -eq '123').Count -eq 0) 'The answered record stayed open.'
+    $memoryQuestions = @((Read-FactoryRockMemory $rock '100').questions)
+    $escalation = @($memoryQuestions | Where-Object { $_.id -cin @("$($logSource.id)/ask-log", "$($logSource.id)/ask-log-again") })
+    Assert-Rock ($escalation.Count -eq 2 -and @($escalation | Where-Object { $_.status -ne 'answered' -or $_.answer -notmatch 'Use info everywhere' }).Count -eq 0) 'An answered escalation stayed open in ROCK memory.'
+    Assert-Rock (@($memoryQuestions | Where-Object { $_.id -ceq "$($logSource.id)/ask-unapplied" -and $_.status -eq 'open' }).Count -eq 1) 'An escalation the coordinator never applied was closed.'
+    $null = Update-FactoryRockMemory $rock '100' { param($memory) foreach ($open in @($memory.questions | Where-Object { $_.id -ceq "$($logSource.id)/ask-unapplied" })) { $open.status = 'answered'; $open.answer = 'Closed by the test.' } }
+    Sync-FactoryRockTaskEvents $context $config (Read-FactoryJson $context.statePath)
+    $decisions = @((Read-FactoryRockMemory $rock '100').decisions | Where-Object { [string](Get-FactoryNestedValue $_ 'actionId' '') -ceq "operator:question-record:$($record[0].id)" })
+    Assert-Rock ($decisions.Count -eq 1 -and $decisions[0].actor -eq 'operator') "The operator decision was not recorded exactly once: $($decisions.Count)"
+    $recordEvents = @(Read-FactoryEvents -ProjectData $context.projectData -TaskId '123' | Where-Object { [string]$_.type -like 'question-record.*' })
+    Assert-Rock ((@($recordEvents | ForEach-Object { "$($_.type):$($_.actor)" }) -join ',') -match 'question-record\.asked:worker(,question-record\.updated:orchestrator){3},question-record\.answered:operator$') "Unexpected question record events: $(@($recordEvents.type) -join ',')"
 
     $replayPath = Add-FactoryRockEvent $rock '100' 'replay' $payload
     $replay = Read-FactoryJson $replayPath

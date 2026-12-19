@@ -1189,6 +1189,20 @@ the task from factory state. Make the irreversible loss explicit; do not substit
 reason, and preserves all artifacts. This is the compatibility mode for a task
 that must remain inspectable.
 
+### `question [list|publish|answer|withdraw]`
+
+Structured operator questions with a proposed answer
+(`docs/dev/FACTORY-QUESTION-RECORDS.md`). Direct ROCK worker questions and
+coordinator escalations already publish records. To ask the operator about a
+blocked local task, write `{ taskId, source: "orchestrator", context,
+questions: [{ text, proposedAnswer }] }` and run
+`factory question publish --file FILE`. `factory question list [--json]`
+shows open records. Relay the operator's own decision only, with
+`factory question answer RECORD_ID --q1 yes --q2 other:"TEXT" --note "TEXT"`;
+never answer for them. Questions stay with the operator: never post them to
+Asana or to the ticket's reporter. An answer does not approve GO or a merge
+gate.
+
 ### `answer <task-id> (--text TEXT|--file PATH) [--interactive]`
 
 When `asanaQuestion.channel` is `rock`, show the question to the operator and, only after
