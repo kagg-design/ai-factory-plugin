@@ -1195,19 +1195,25 @@ try {
     [IO.File]::WriteAllText($schedulerOneShotMarker, "fail once", (New-Object Text.UTF8Encoding($false)))
     $env:CLAUDE_FACTORY_TEST_SCHEDULER_THROW_ONCE_MARKER = $schedulerOneShotMarker
     try {
-        $schedulerRecoveryStart = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime -IntervalSeconds 2) | ConvertFrom-Json -DateKind String
+        # Keep the automatic retry outside the observation window. Resume wakes
+        # the loop explicitly after we have observed this tick's failed state.
+        $schedulerRecoveryStart = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime -IntervalSeconds 60) | ConvertFrom-Json -DateKind String
         Assert-True ([bool]$schedulerRecoveryStart.started) "One-shot scheduler recovery fixture did not start."
-        $schedulerTransientFailure = $null
-        $schedulerTransientDeadline = [DateTime]::UtcNow.AddSeconds(8)
+        $schedulerTransientDeadline = [DateTime]::UtcNow.AddSeconds(45)
         do {
             Start-Sleep -Milliseconds 100
-            $schedulerTransientFailure = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
-        } while ([string]$schedulerTransientFailure.status -ne "failed" -and [DateTime]::UtcNow -lt $schedulerTransientDeadline)
+            $tick = (Read-FactoryJson -Path $context.statePath).scheduler
+            $failedOnce = $tick.status -eq 'failed' -and $tick.lastError -match 'Synthetic one-shot scheduler loop failure' -and
+                $tick.lastFailureAt -and -not (Test-Path -LiteralPath $schedulerOneShotMarker)
+        } while (-not $failedOnce -and [DateTime]::UtcNow -lt $schedulerTransientDeadline)
+        Assert-True $failedOnce "One-shot failure was not recorded. Last status '$($tick.status)', error '$($tick.lastError)'."
+        $schedulerTransientFailure = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
         Assert-Equal "failed" ([string]$schedulerTransientFailure.status) "The one-shot scheduler failure was not observed."
         $transientFailureAt = [string]$schedulerTransientFailure.lastFailureAt
-        $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action resume -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+        $retry = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action resume -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+        Assert-True ([bool]$retry.wakeRequested) "Scheduler resume did not request a retry."
         $schedulerRecovered = $null
-        $schedulerRecoveryDeadline = [DateTime]::UtcNow.AddSeconds(8)
+        $schedulerRecoveryDeadline = [DateTime]::UtcNow.AddSeconds(45)
         do {
             Start-Sleep -Milliseconds 100
             $schedulerRecovered = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String

@@ -18,9 +18,12 @@ $fixture = Join-Path ([IO.Path]::GetTempPath()) ('factory-reject-closed-pr-' + [
 $repository = Join-Path $fixture 'repository'
 $previousHome = $env:CLAUDE_FACTORY_HOME
 $previousPath = $env:PATH
+$previousClaudeCommand = $env:CLAUDE_FACTORY_CLAUDE_COMMAND
+$previousSessionRegistry = $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE
 $previousResponse = $env:FACTORY_TEST_REJECT_PR_RESPONSE
 try {
     $null = New-Item -ItemType Directory -Path $repository -Force
+    Set-FactoryTestClaude $fixture
     $env:CLAUDE_FACTORY_HOME = Join-Path $fixture 'runtime'
     $null = Invoke-RejectPrGit $repository @('init', '-b', 'develop')
     $null = Invoke-RejectPrGit $repository @('config', 'user.name', 'Reject fixture')
@@ -131,6 +134,8 @@ public static class FakeRejectGh {
 } finally {
     $env:CLAUDE_FACTORY_HOME = $previousHome
     $env:PATH = $previousPath
+    $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $previousClaudeCommand
+    $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $previousSessionRegistry
     $env:FACTORY_TEST_REJECT_PR_RESPONSE = $previousResponse
     Write-Host "Closed PR fixture: $fixture"
 }

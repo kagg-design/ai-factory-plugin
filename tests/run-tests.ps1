@@ -4,6 +4,7 @@ param(
     [ValidateRange(1, 64)][int]$Parallel = [Math]::Max(1, [Math]::Min(4, [Environment]::ProcessorCount - 1)),
     [switch]$Serial,
     [string[]]$Only,
+    [ValidateSet('runtime','a','b')][string]$CiGroup,
     [string]$ResultsDirectory,
     [switch]$KeepTemp,
     [switch]$LedgerOnly,
@@ -18,9 +19,21 @@ $clock = [Diagnostics.Stopwatch]::StartNew()
 $pluginRoot = Split-Path -Parent $PSScriptRoot
 $pwsh = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
 if ($Serial) { $Parallel = 1 }
-if (@($RuntimeOnly,$LedgerOnly,$ArchiveOnly,$PSBoundParameters.ContainsKey('Only') | Where-Object { $_ }).Count -gt 1) {
-    throw 'Select only one of -Only, -RuntimeOnly, -LedgerOnly or -ArchiveOnly.'
+if (@($RuntimeOnly,$LedgerOnly,$ArchiveOnly,$CiGroup,$PSBoundParameters.ContainsKey('Only') | Where-Object { $_ }).Count -gt 1) {
+    throw 'Select only one of -Only, -RuntimeOnly, -LedgerOnly, -ArchiveOnly or -CiGroup.'
 }
+
+# Do not let a nested command fall through to the operator's Claude installation.
+# Tests that need a client supply their own executable after this isolation step.
+$testPath = @(foreach ($entry in (@($PSHOME) + $env:PATH.Split([IO.Path]::PathSeparator))) {
+    $dir = $entry.Trim('"')
+    if (-not $dir) { continue }
+    $hasClaude = $false
+    foreach ($file in 'claude','claude.exe','claude.cmd','claude.bat','claude.ps1','claude.com') {
+        if ([IO.File]::Exists([IO.Path]::Combine($dir,$file))) { $hasClaude = $true; break }
+    }
+    if (-not $hasClaude) { $entry }
+}) -join [IO.Path]::PathSeparator
 
 # These fixtures assert short timing bounds under intentional lock contention.
 $exclusive = @('scheduler-tick-contention','record-review-lock')
@@ -85,6 +98,15 @@ $pending = @($cases | Sort-Object @{Expression={$_.alone}}, @{Expression={
     $index = [Array]::IndexOf($priority,$_.name.ToLowerInvariant())
     if ($index -lt 0) { $priority.Count } else { $index }
 }}, name)
+if ($CiGroup -eq 'runtime') {
+    $pending = @($pending | Where-Object name -eq 'runtime')
+} elseif ($CiGroup) {
+    # Alternate the ordered cases, including negative controls and the exclusive
+    # tail. New tests join the matrix automatically and run on just one machine.
+    $pool = @($pending | Where-Object name -ne 'runtime')
+    $pending = @(for ($i = [int]($CiGroup -eq 'b'); $i -lt $pool.Count; $i += 2) { $pool[$i] })
+}
+if (-not $pending.Count) { throw "No tests in CI group '$CiGroup'." }
 
 function Start-TestFile($Case) {
     $work = [IO.Directory]::CreateTempSubdirectory('ft-').FullName
@@ -114,7 +136,7 @@ function Start-TestFile($Case) {
     $info.Environment['GIT_CONFIG_GLOBAL'] = $gitConfig
     $info.Environment['GIT_TERMINAL_PROMPT'] = '0'
     $info.Environment['GCM_INTERACTIVE'] = 'Never'
-    $info.Environment['PATH'] = $PSHOME + [IO.Path]::PathSeparator + $info.Environment['PATH']
+    $info.Environment['PATH'] = $testPath
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $info
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -168,7 +190,7 @@ function Complete-TestFile($Job) {
     Save-TestResult $Job.case $status $Job.watch.Elapsed.TotalSeconds $exitCode $reason
 }
 
-Write-Host "Running $($cases.Count) cases with up to $Parallel processes. Results: $ResultsDirectory"
+Write-Host "Running $($pending.Count) cases with up to $Parallel processes. Results: $ResultsDirectory"
 try {
     $next = 0
     while ($next -lt $pending.Count -or $active.Count) {
@@ -200,9 +222,9 @@ try {
     $failed = @($results | Where-Object status -eq 'failed')
     $skipped = @($results | Where-Object status -eq 'skipped')
     $summary = [ordered]@{
-        parallel=$Parallel; peak=$peak; total=$cases.Count; passed=$results.Count-$failed.Count-$skipped.Count
+        parallel=$Parallel; peak=$peak; total=$pending.Count; passed=$results.Count-$failed.Count-$skipped.Count
         failed=$failed.Count; skipped=$skipped.Count; seconds=[Math]::Round($clock.Elapsed.TotalSeconds,2)
-        complete=($results.Count -eq $cases.Count); tests=$results.ToArray()
+        complete=($results.Count -eq $pending.Count); tests=$results.ToArray()
     }
     [IO.File]::WriteAllText($summaryPath, ($summary | ConvertTo-Json -Depth 6))
     Write-Host "$($summary.passed) passed, $($summary.failed) failed, $($summary.skipped) skipped in $($summary.seconds)s. Summary: $summaryPath"

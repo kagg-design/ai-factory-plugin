@@ -25,6 +25,8 @@ $repository = Join-Path $fixture 'repository'
 $remote = Join-Path $fixture 'remote.git'
 $savedHome = $env:CLAUDE_FACTORY_HOME
 $savedPath = $env:PATH
+$previousClaudeCommand = $env:CLAUDE_FACTORY_CLAUDE_COMMAND
+$previousSessionRegistry = $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE
 $savedPull11 = $env:FACTORY_TEST_REMOTE_PR11
 $savedPull12 = $env:FACTORY_TEST_REMOTE_PR12
 $savedPull13 = $env:FACTORY_TEST_REMOTE_PR13
@@ -37,6 +39,7 @@ $savedBare = $env:FACTORY_TEST_REMOTE_BARE
 $savedDenyDelete = $env:FACTORY_TEST_REMOTE_DENY_DELETE
 try {
     $null = New-Item -ItemType Directory -Path $repository -Force
+    Set-FactoryTestClaude $fixture
     $env:CLAUDE_FACTORY_HOME = Join-Path $fixture 'runtime'
     $null = Invoke-RemoteCleanupGit $repository @('init', '-b', 'develop')
     $null = Invoke-RemoteCleanupGit $repository @('config', 'user.name', 'Branch fixture')
@@ -245,6 +248,8 @@ public static class FakeRemoteBranchGit {
 } finally {
     $env:CLAUDE_FACTORY_HOME = $savedHome
     $env:PATH = $savedPath
+    $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $previousClaudeCommand
+    $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $previousSessionRegistry
     $env:FACTORY_TEST_REMOTE_PR11 = $savedPull11
     $env:FACTORY_TEST_REMOTE_PR12 = $savedPull12
     $env:FACTORY_TEST_REMOTE_PR13 = $savedPull13

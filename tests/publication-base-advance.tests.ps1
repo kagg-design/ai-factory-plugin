@@ -55,6 +55,7 @@ do
     if test "$remoteref" = "refs/heads/BRANCH" && test "$remotetip" != "NEXT"
     then
         git --git-dir="ORIGIN" update-ref "$remoteref" NEXT "$remotetip" || exit 1
+        echo "$remotetip NEXT" >> "ORIGIN/BRANCH-race.log" || exit 1
     fi
 done
 '@
@@ -247,17 +248,21 @@ if ($Name -eq 'churn') {
     Write-Output 'Reviewer binding and production advance checks passed.'
 
     $task = New-ReviewedTask pushrace
+    $advertised = Get-FixtureTip
     $pending = New-Advance 'late development.txt' -Pending
     Set-FixturePushRace develop $pending
     $saved = Invoke-FixturePublication $task
+    Assert-Advance ((Get-Content "$origin/develop-race.log" -Raw).Trim() -ceq "$advertised $pending") 'Expected one development ref race.'
     Assert-Advance ($saved.integration.baseCommit -ceq $pending -and
         @(Get-Content "$root/pushrace-integration.log").Count -eq 2) 'Development push rejection did not rebuild the candidate.'
     Remove-Item -LiteralPath (Join-Path $hooks 'pre-push')
 
     $task = New-ReviewedTask lateprod -Release
+    $advertised = Get-FixtureTip release
     $pending = New-Advance 'late production.txt' release -Pending
     Set-FixturePushRace release $pending
     $saved = Invoke-FixturePublication $task
+    Assert-Advance ((Get-Content "$origin/release-race.log" -Raw).Trim() -ceq "$advertised $pending") 'Expected one production ref race.'
     $runs = @(Get-Content "$root/lateprod-integration.log")
     Assert-Advance ($saved.production.baseCommit -ceq $pending -and $saved.production.attempts -eq 2 -and
         @(Get-Content "$root/lateprod-release.log").Count -eq 2 -and $runs.Count -eq 2 -and

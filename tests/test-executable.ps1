@@ -32,3 +32,12 @@ function Build-FactoryTestExecutable {
         if ($temporarySource -and [IO.File]::Exists($temporarySource)) { [IO.File]::Delete($temporarySource) }
     }
 }
+
+function Set-FactoryTestClaude([string]$Fixture) {
+    # These fixtures prepend their directory to PATH for git and gh too.
+    # Cover both native command lookup and children that take a command override.
+    $command = Join-Path $Fixture 'claude.exe'
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakeClaude.cs') -OutputAssembly $command
+    $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $command
+    $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = Join-Path $Fixture 'agent-sessions.tsv'
+}

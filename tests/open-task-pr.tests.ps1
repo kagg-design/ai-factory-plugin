@@ -45,6 +45,7 @@ function Invoke-PrPilotGit { param([string]$Directory, [string[]]$Arguments)
 }
 try {
     $null = New-Item -ItemType Directory -Path $repository -Force
+    Set-FactoryTestClaude $fixture
     $env:CLAUDE_FACTORY_HOME = Join-Path $fixture 'runtime'
     $null = Invoke-PrPilotGit $repository @('init', '-b', 'develop')
     $null = Invoke-PrPilotGit $repository @('config', 'user.name', 'PR fixture')
@@ -379,10 +380,6 @@ try {
     # CI rework that permits a same-commit result after an unrelated failure.
     $approvedBeforeCiRework = (Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $taskId) |
         ConvertTo-Json -Depth 100 | ConvertFrom-Json -DateKind String
-    $fakeClaude = Join-Path $fixture 'claude-fake.exe'
-    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakeClaude.cs') -OutputAssembly $fakeClaude
-    $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $fakeClaude
-    $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = Join-Path $fixture 'agent-sessions.tsv'
     [IO.File]::WriteAllText($env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE,
         "launch`tpr-ci-worker`t$worktree`tpr-ci-worker`tstopped`n")
     $mutex = Enter-FactoryMutex $context.projectKey
@@ -401,8 +398,7 @@ try {
             $reworkTask.status -eq 'queued' -and $reworkTask.reworkCause -eq 'pr-ci-failure' -and
             $null -eq $reworkTask.review -and $null -eq $reworkTask.approval) 'Failed PR check did not queue review-gated CI rework.'
     } finally {
-        $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $previousClaudeCommand
-        $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $previousSessionRegistry
+        [IO.File]::Delete($env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE)
     }
     $mutex = Enter-FactoryMutex $context.projectKey
     try {
@@ -758,6 +754,8 @@ try {
 } finally {
     $env:CLAUDE_FACTORY_HOME = $previousHome
     $env:PATH = $previousPath
+    $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $previousClaudeCommand
+    $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $previousSessionRegistry
     $env:GIT_TRACE2_EVENT = $previousGitTrace
     $env:FACTORY_TEST_PR_GH_STATE = $previousState
     $env:FACTORY_TEST_PR_GH_RESPONSE = $previousResponse

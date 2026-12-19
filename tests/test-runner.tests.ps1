@@ -13,7 +13,11 @@ $root = [IO.Directory]::CreateTempSubdirectory('factory-runner-').FullName
 $tests = [IO.Directory]::CreateDirectory((Join-Path $root 'tests')).FullName
 $runner = Join-Path $tests 'run-tests.ps1'
 Copy-Item -LiteralPath (Join-Path $PluginRoot 'tests/run-tests.ps1') -Destination $runner
+$inheritedBin = [IO.Directory]::CreateDirectory((Join-Path $root 'inherited-cli')).FullName
+[IO.File]::WriteAllText("$inheritedBin/claude.cmd",'@exit /b 99')
 $poison = @{
+    PATH = "$inheritedBin;$env:PATH"
+    CLAUDE_FACTORY_CLAUDE_COMMAND = "$inheritedBin/claude.cmd"
     CLAUDE_FACTORY_HOME = (Join-Path $root 'parent-home')
     CLAUDECODE = '1'; CLAUDE_FACTORY_ORCHESTRATOR = '1'; CLAUDE_FACTORY_TASK_ID = 'parent'
     CLAUDE_FACTORY_EVENT_ACTOR = 'parent'; FACTORY_ASANA_TOKEN = 'fixture'
@@ -27,9 +31,10 @@ $ErrorActionPreference = 'Stop'
 $name = [IO.Path]::GetFileName($PSCommandPath).Replace('.tests.ps1','')
 $start = [DateTime]::UtcNow.Ticks
 foreach ($key in 'CLAUDECODE','CLAUDE_FACTORY_ORCHESTRATOR','CLAUDE_FACTORY_TASK_ID','CLAUDE_FACTORY_EVENT_ACTOR',
-    'FACTORY_ASANA_TOKEN','CLAUDE_FACTORY_TEST_FOO','GIT_ALLOW_PROTOCOL','GIT_DIR') {
+    'FACTORY_ASANA_TOKEN','CLAUDE_FACTORY_TEST_FOO','CLAUDE_FACTORY_CLAUDE_COMMAND','GIT_ALLOW_PROTOCOL','GIT_DIR') {
     if (Test-Path "Env:$key") { throw "Inherited $key" }
 }
+if (Get-Command claude -ErrorAction SilentlyContinue) { throw 'Child can resolve an inherited Claude CLI.' }
 $temp = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())
 $own = $env:CLAUDE_FACTORY_HOME
 if (-not [IO.Directory]::Exists($own) -or $temp -ne $env:TEMP -or $temp -ne $env:TMP -or $temp -ne $env:TMPDIR -or
@@ -90,4 +95,17 @@ $limit = [Math]::Max(1,[Math]::Min(4,[Environment]::ProcessorCount - 1))
 Assert-Runner ($default.exitCode -eq 0 -and (Read-FactoryJson "$root/default/summary.json").parallel -eq $limit) 'Wrong default concurrency.'
 $invalid = Invoke-RunnerFixture invalid @('-Only','a,unknown')
 Assert-Runner ($invalid.exitCode -ne 0 -and $invalid.output -match 'Unknown test') 'Unknown selection silently passed.'
-Write-Output 'Bounded pool, exclusive tail, process and environment isolation, logs, failures, skips and selectors passed.'
+
+[IO.File]::WriteAllText("$tests/runtime.tests.ps1",$probe)
+[IO.File]::WriteAllText("$tests/rock-scheduler-compat.tests.ps1",$probe)
+$groups = @(foreach ($group in 'runtime','a','b') {
+    $job = Invoke-RunnerFixture $group @('-CiGroup',$group,'-Parallel','2')
+    $part = Read-FactoryJson "$root/$group/summary.json"
+    Assert-Runner ($part.complete -and $part.total -eq $part.tests.Count -and
+        ($job.exitCode -ne 0) -eq ($part.failed -gt 0)) "Incorrect group result for $group."
+    $part
+})
+$expected = @($report.tests.name) + @('runtime','rock-scheduler-compat','rock-scheduler-compat-inherited-pipe')
+Assert-Runner ($groups[0].total -eq 1 -and $groups[0].tests[0].name -eq 'runtime' -and
+    -not (Compare-Object $expected @($groups.tests.name))) 'CI groups omitted or duplicated cases.'
+Write-Output 'Bounded pool, isolation, logs, failures, skips, selectors and CI partition passed.'

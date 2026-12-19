@@ -1450,7 +1450,8 @@ The default pool uses one fewer than the number of logical processors, with a
 minimum of one and a maximum of four. Use `-Parallel 2` on a busy laptop.
 Each file runs in a new `pwsh` with private temp paths, Git fixture settings
 and `CLAUDE_FACTORY_HOME`. Inherited worker, orchestrator, event and token
-variables are removed. Slow files start first. The scheduler contention and
+variables and PATH entries containing Claude are removed. Tests needing Claude
+use a disposable client. Slow files start first. The scheduler contention and
 review lock tests run alone at the end because they check timing under load.
 
 Use comma-separated names with `-Only`. Combine it with `-Serial` to reproduce
@@ -1469,9 +1470,13 @@ location. `-KeepTemp` retains test data outside that directory and records
 the paths in the logs. The CI artifact contains only logs and the summary.
 
 The **Factory tests** workflow runs on Windows on pull requests and pushes to
-`main`. Its job summary shows failure tails. Download `factory-test-results`
-for full logs. For tracked pushes see `factory ci` for every workflow on the
-published SHA, including the independent public mirror.
+`main`. One job runs the long runtime test. Jobs `a` and `b` alternate the
+remaining cases in duration-priority order. All three finish even when one
+fails. Each job shows failure tails and uploads a `factory-test-results-<group>`
+artifact with its logs and JSON summary. Reproduce one job locally with
+`-CiGroup runtime`, `-CiGroup a` or `-CiGroup b`. For tracked pushes see
+`factory ci` for every workflow on the published SHA, including the independent
+public mirror.
 
 ## 16. Operations to avoid
 

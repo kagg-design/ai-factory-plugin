@@ -2,6 +2,12 @@
 
 ## Unreleased — 4.0.0
 
+- Fix Windows CI failures in PR cleanup, scheduler recovery and publication
+  retries. Use disposable Claude clients throughout cleanup and reject flows,
+  observe the one-shot failure before waking the scheduler, and recognize
+  Git 2.56's stale-ref response after a concurrent push. Split the Windows
+  suite across three jobs with independent logs and summaries.
+
 - Run the full Factory suite on Windows in GitHub Actions for pull requests
   and pushes to `main`. Isolate each test in a bounded PowerShell process pool
   with `-Parallel`, `-Serial` and `-Only`, per-file logs and a JSON summary.

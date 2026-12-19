@@ -19,6 +19,8 @@ $remotePath = Join-Path $fixture 'remote.git'
 $remote = '../remote.git'
 $savedHome = $env:CLAUDE_FACTORY_HOME
 $savedPath = $env:PATH
+$previousClaudeCommand = $env:CLAUDE_FACTORY_CLAUDE_COMMAND
+$previousSessionRegistry = $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE
 $savedGitGlobal = $env:GIT_CONFIG_GLOBAL
 $savedGitNoSystem = $env:GIT_CONFIG_NOSYSTEM
 $savedRealGit = $env:FACTORY_TEST_PR_REAL_GIT
@@ -31,6 +33,7 @@ $savedFake = @{}
 foreach ($name in $fakeNames) { $savedFake[$name] = [Environment]::GetEnvironmentVariable($name) }
 try {
     $null = New-Item -ItemType Directory -Path $repository -Force
+    Set-FactoryTestClaude $fixture
     $env:CLAUDE_FACTORY_HOME = Join-Path $fixture 'fixture-data'
     $env:GIT_CONFIG_GLOBAL = 'NUL'
     $env:GIT_CONFIG_NOSYSTEM = '1'
@@ -194,6 +197,8 @@ try {
 } finally {
     $env:CLAUDE_FACTORY_HOME = $savedHome
     $env:PATH = $savedPath
+    $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $previousClaudeCommand
+    $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $previousSessionRegistry
     $env:GIT_CONFIG_GLOBAL = $savedGitGlobal
     $env:GIT_CONFIG_NOSYSTEM = $savedGitNoSystem
     $env:FACTORY_TEST_PR_REAL_GIT = $savedRealGit

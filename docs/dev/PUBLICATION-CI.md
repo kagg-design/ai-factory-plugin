@@ -21,7 +21,8 @@ The default verification policy is:
 requests and pushes to `main`. The push event lets the existing observer match
 both `Factory tests` and `Public mirror` to the same registered SHA. A successful
 mirror does not clear a suite failure. Follow the failed run link in
-`factory ci` and download `factory-test-results` for the logs and JSON summary.
+`factory ci` and download the failed job's `factory-test-results-runtime`,
+`factory-test-results-a` or `factory-test-results-b` artifact for logs and a JSON summary.
 Workers and reviewers list their targeted checks and report "full suite deferred to CI"
 unless their task explicitly requires the full local run.
 

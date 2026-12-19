@@ -318,7 +318,8 @@ function Push-PipelineCandidate {
     if ($run.exitCode -eq 0) { return }
     # Only a stale ref rejection can restart checks. Never retry auth, hooks,
     # transport errors or an ambiguous push that already published this SHA.
-    if ($run.stdout -match '(?m)^!\t[^\t]+\t\[(?:remote )?rejected\] \((?:fetch first|non-fast-forward|failed to update ref)\)') {
+    # Git 2.56 reports a failed compare-and-swap as "incorrect old value provided".
+    if ($run.stdout -match '(?m)^!\t[^\t]+\t\[(?:remote )?rejected\] \((?:fetch first|non-fast-forward|failed to update ref|incorrect old value provided)\)') {
         $fresh = Get-PipelineTips
         $tip = if ($Branch -ceq $developmentBranch) { $fresh.development } else { $fresh.production }
         if ($tip -cne $Base -and $tip -cne $Candidate -and -not (Test-PipelineAncestor $repositoryRoot $Candidate $tip)) {
