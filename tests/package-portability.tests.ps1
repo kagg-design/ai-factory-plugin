@@ -18,6 +18,19 @@ Assert-Portable (@($defaults.asana.fields.PSObject.Properties | Where-Object { [
 Assert-Portable (@($defaults.asana.sections.PSObject.Properties | Where-Object { [string]$_.Value }).Count -eq 0) 'Default configuration contains Asana section IDs.'
 Assert-Portable (-not $rock.operatorGid -and @($rock.orchestrators).Count -eq 0) 'ROCK example contains a personal operator or repository binding.'
 Assert-Portable ('rock-cycle.example.json' -in @($manifest.files)) 'ROCK example is missing from the package manifest.'
+
+# Include helpers and opt-in tests that run-tests.ps1 never invokes.
+if (Test-Path -LiteralPath (Join-Path $PluginRoot '.git')) {
+    $testScripts = @(& git -C $PluginRoot ls-files -- 'tests/*.ps1')
+    Assert-Portable ($LASTEXITCODE -eq 0) 'Could not list tracked test scripts.'
+} else {
+    # Source archives have no Git index. Check the scripts shipped in the archive.
+    $testScripts = @(Get-ChildItem -LiteralPath (Join-Path $PluginRoot 'tests') -File -Recurse -Filter '*.ps1' |
+        ForEach-Object { [IO.Path]::GetRelativePath($PluginRoot, $_.FullName).Replace('\', '/') })
+}
+$missingTests = @($testScripts | Where-Object { $_ -cnotin $manifest.files })
+Assert-Portable ($missingTests.Count -eq 0) "Test scripts missing from MANIFEST.json: $($missingTests -join ', ')"
+
 foreach ($relative in @('config.default.json', 'rock-cycle.example.json', 'scripts/metrics-common.ps1')) {
     $content = Get-Content -LiteralPath (Join-Path $PluginRoot $relative) -Raw
     Assert-Portable ($content -notmatch '(?i)(?<![a-z])[a-z]:\\|(?<!\d)1\d{15}(?!\d)') "Absolute local path or Asana-style ID remains in $relative."
