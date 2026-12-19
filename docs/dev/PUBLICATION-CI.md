@@ -17,7 +17,14 @@ The default verification policy is:
    selected private project runtime. This journal survives task cleanup/archive.
    CI does not hold the test lane or delay the next task until it finishes.
 
-No workflow file, deployment dependency, or skip/hotfix marker is changed.
+`Factory tests` runs the full Windows suite for the Factory plugin on pull
+requests and pushes to `main`. The push event lets the existing observer match
+both `Factory tests` and `Public mirror` to the same registered SHA. A successful
+mirror does not clear a suite failure. Follow the failed run link in
+`factory ci` and download `factory-test-results` for the logs and JSON summary.
+Workers and reviewers list their targeted checks and report "full suite deferred to CI"
+unless their task explicitly requires the full local run.
+
 `done` continues to mean that local publication and cleanup finished, not that
 CI passed or deployment completed. Worker notes must describe actual targeted
 coverage rather than imply a full-suite pass.

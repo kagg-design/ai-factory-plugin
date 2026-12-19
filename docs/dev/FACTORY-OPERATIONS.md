@@ -1428,6 +1428,51 @@ inferred as `php artisan test --parallel --processes=N`, where `N` is half the
 logical CPU count rounded up and clamped to 1–5. The explicit value appears in
 logs and audits.
 
+### Running Factory tests
+
+For changes to the Factory plugin, run affected files locally and list the
+results in the handoff with "full suite deferred to CI". These targeted checks
+can run while another task owns the full-suite lane. Only take that lane for
+a local full Factory suite when the task explicitly requires it. Normal sync,
+integration and release checks retain their leases.
+
+Run from the plugin root on Windows with PowerShell 7.6 or newer, Git, Python
+and the .NET Framework C# compiler for disposable CLI fixtures.
+
+```powershell
+pwsh -NoProfile -File tests/run-tests.ps1 -Only project-profile,open-task-pr
+pwsh -NoProfile -File tests/run-tests.ps1 -Only google-orchestrator.tests.ps1
+pwsh -NoProfile -File tests/run-tests.ps1 -Parallel 2
+pwsh -NoProfile -File tests/run-tests.ps1 -Serial -KeepTemp
+```
+
+The default pool uses one fewer than the number of logical processors, with a
+minimum of one and a maximum of four. Use `-Parallel 2` on a busy laptop.
+Each file runs in a new `pwsh` with private temp paths, Git fixture settings
+and `CLAUDE_FACTORY_HOME`. Inherited worker, orchestrator, event and token
+variables are removed. Slow files start first. The scheduler contention and
+review lock tests run alone at the end because they check timing under load.
+
+Use comma-separated names with `-Only`. Combine it with `-Serial` to reproduce
+a sequence in the order given. Exclusive cases still run last. An unknown
+name fails the command.
+`-RuntimeOnly`, `-LedgerOnly`, `-NativeLedgerRace`, `-ArchiveOnly` and
+`-ArchiveBaseline` remain available. The runtime scenarios formerly inline
+in the runner are selectable as `-Only runtime`. The two live Claude probes
+are reported as skipped because they require real accounts or machine state.
+
+The runner prints the result directory, one timed result per case and the
+failed file names. It returns a nonzero exit code if any test fails. Each
+case has a log alongside `summary.json` with its exit code, duration and
+skip reason. Supply a new or empty `-ResultsDirectory` for a predictable
+location. `-KeepTemp` retains test data outside that directory and records
+the paths in the logs. The CI artifact contains only logs and the summary.
+
+The **Factory tests** workflow runs on Windows on pull requests and pushes to
+`main`. Its job summary shows failure tails. Download `factory-test-results`
+for full logs. For tracked pushes see `factory ci` for every workflow on the
+published SHA, including the independent public mirror.
+
 ## 16. Operations to avoid
 
 - Do not enter `/factory ...` commands directly in Agent View.

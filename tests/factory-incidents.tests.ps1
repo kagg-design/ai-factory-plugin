@@ -318,7 +318,6 @@ Write-Output 'Independent native regression passed.'
     try{$lost=Read-FactoryJson (Join-Path $paths.queue "$($new.id).json");$lost.status='running';$lost.attempts=1;$lost.attemptId='lost-attempt';$lost.runner=@{pid=0};Write-FactoryJsonAtomic (Join-Path $paths.queue "$($new.id).json") $lost}finally{Exit-FactoryMutex $mutex}
     Assert-Incident (Invoke-FactoryIncidentRepair $one.runtimeHome -RepairInvoker {throw 'An interrupted repair was repeated.'}).blocked 'A dead parent allowed an uncertain repair child to be duplicated.'
     Assert-Incident (@(Get-FactoryIncidents $one.runtimeHome|Where-Object id -eq $new.id)[0].status -eq 'interrupted') 'Interrupted repair evidence was discarded.'
-    & (Join-Path $PluginRoot 'tests/incident-queue-recovery.tests.ps1') -PluginRoot $PluginRoot
     Write-Output 'Factory incident handoff tests passed (shared dedupe, one repair, native validation, protected paths, no install, receipts, no-change and bounded failures).'
 }finally{
     $env:CLAUDE_FACTORY_HOME=$oldHome

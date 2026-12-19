@@ -7,9 +7,33 @@ function Assert-Distribution { param([bool]$Condition, [string]$Message) if (-no
 $builder = Join-Path $PluginRoot 'scripts/build-distribution.ps1'
 $firstPath = Join-Path ([IO.Path]::GetTempPath()) "ai-factory-distribution-$([Guid]::NewGuid().ToString('N')).zip"
 $secondPath = Join-Path ([IO.Path]::GetTempPath()) "ai-factory-distribution-$([Guid]::NewGuid().ToString('N')).zip"
+$source = [IO.Directory]::CreateTempSubdirectory('factory-distribution-').FullName
 
 try {
-    $first = & $builder -PluginRoot $PluginRoot -OutputPath $firstPath
+    # The release builder requires a clean commit. Exercise current edits too,
+    # without staging anything in the operator's checkout or copying live state.
+    $files = if (Test-Path -LiteralPath (Join-Path $PluginRoot '.git')) {
+        & git -C $PluginRoot ls-files --cached
+        if ($LASTEXITCODE) { throw 'Cannot enumerate distribution fixture files.' }
+    } else {
+        (Get-Content (Join-Path $PluginRoot 'MANIFEST.json') -Raw | ConvertFrom-Json).files
+    }
+    foreach ($file in $files) {
+        if ($file -match '(^|[\\/])(\.\.?|\.git|runtime)([\\/]|$)' -or [IO.Path]::IsPathRooted($file)) {
+            throw "Unexpected distribution fixture path: $file"
+        }
+        $target = Join-Path $source $file
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+        [IO.File]::Copy((Join-Path $PluginRoot $file),$target)
+    }
+    & git -C $source init -q
+    if ($LASTEXITCODE) { throw 'Cannot initialize distribution fixture.' }
+    & git -C $source add -f -- .
+    if ($LASTEXITCODE) { throw 'Cannot stage distribution fixture.' }
+    & git -C $source -c user.name=Fixture -c user.email=fixture@example.invalid commit --no-gpg-sign -qm 'Distribution fixture'
+    if ($LASTEXITCODE) { throw 'Cannot commit distribution fixture.' }
+
+    $first = & $builder -PluginRoot $source -OutputPath $firstPath
     Assert-Distribution ($first.path -ceq $firstPath) 'Builder returned the wrong output path.'
     $archive = [IO.Compression.ZipFile]::OpenRead($firstPath)
     try {
@@ -38,10 +62,14 @@ try {
         }
     } finally { $archive.Dispose() }
 
-    $second = & $builder -PluginRoot $PluginRoot -OutputPath $secondPath
+    $second = & $builder -PluginRoot $source -OutputPath $secondPath
     Assert-Distribution ($first.sha256 -ceq $second.sha256) 'Identical source produced different ZIP bytes.'
     Write-Output "Distribution archive checks passed ($($first.fileCount) files, reproducible SHA-256)."
 } finally {
+    $temp = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())
+    if ([IO.Path]::GetDirectoryName($source) -eq $temp -and [IO.Path]::GetFileName($source) -like 'factory-distribution-*') {
+        Remove-Item -LiteralPath $source -Recurse -Force
+    }
     foreach ($path in @($firstPath, $secondPath)) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
     }

@@ -1431,11 +1431,27 @@ config`, and the other `factory ...` subcommands.
 
 ## Tests
 
-Run the local PowerShell runtime suite:
+For this plugin, workers and reviewers run targeted tests locally and report
+"full suite deferred to CI". The **Factory tests** workflow runs the Windows
+suite on pull requests and pushes to `main`. A failure on a tracked publication
+appears in `factory ci` and `factory status`.
+
+Use PowerShell 7.6 or newer on Windows. The first example runs two files.
+The other commands run the full suite locally when a task requires it.
 
 ```powershell
+pwsh -NoProfile -File tests/run-tests.ps1 -Only project-profile,open-task-pr
 .\tests\run-tests.ps1
+.\tests\run-tests.ps1 -Parallel 2
+.\tests\run-tests.ps1 -Serial
 ```
+
+The pool defaults to one fewer than the number of logical processors, capped
+at four with a minimum of one. Each test has a private temporary directory,
+Factory home and PowerShell process. The runner prints durations and a path
+to per-test logs and `summary.json`. Use `-ResultsDirectory` for a new or empty
+output directory. See [running Factory tests](docs/dev/FACTORY-OPERATIONS.md#running-factory-tests)
+for details.
 
 The suite uses a temporary local Git remote and a fake Claude CLI. It does not
 call a model, Asana, or a real project remote. It verifies external worktree

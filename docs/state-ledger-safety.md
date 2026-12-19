@@ -118,9 +118,10 @@ git diff --check
 ```
 
 The full harness retains its existing worker, sync, review, publication,
-cleanup, reject, lease, and doctor checks. Ledger fixtures and measurement logs
-remain under the OS temporary directory for inspection; they never target the
-live factory runtime.
+cleanup, reject, lease, and doctor checks. The ledger and scheduler measurements
+run in separate temporary fixtures. Use `-KeepTemp` to retain the fixtures
+and their measurement files. The runner keeps per-file logs and a JSON summary
+even without that flag.
 
 Completed verification: the full harness returned exit code 0 with
 `All factory runtime tests passed.` Both focused ledger modes passed, and

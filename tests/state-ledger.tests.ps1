@@ -194,10 +194,6 @@ if ($env:FACTORY_LEDGER_GAP -and [IO.Path]::GetFileName($fullPath) -eq 'state.js
         Exit-FactoryMutex $missingMutex
     }
     Write-Host 'Ledger guard, scheduler error log, mutex attribution, backup, idempotence, migration, and legitimate reject passed.'
-    if (-not $NativeRace) {
-        & (Join-Path $PluginRoot 'tests\scheduler-ledger.tests.ps1') -PluginRoot $PluginRoot -Repository $fixtureRepo -RuntimeHome $env:CLAUDE_FACTORY_HOME -ClaudeCommand $fakeClaude
-        & (Join-Path $PluginRoot 'tests\scheduler-ledger.tests.ps1') -PluginRoot $PluginRoot -Repository $fixtureRepo -RuntimeHome $env:CLAUDE_FACTORY_HOME -ClaudeCommand $fakeClaude -Busy -Seconds 15
-    }
 } finally {
     if ($null -ne $writer) {
         if ($writer.State -eq 'Running') { Stop-Job $writer }

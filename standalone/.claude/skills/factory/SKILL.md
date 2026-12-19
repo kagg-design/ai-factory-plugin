@@ -916,6 +916,14 @@ If result notes include a before/after example, verify it against the changed
 fixture or test and its reported check. Include it in the review summary only
 when supported. The absence of such an example is not a review failure.
 
+For the Factory plugin's own source, workers and the orchestrator run targeted
+tests locally. Use `pwsh -NoProfile -File tests/run-tests.ps1 -Only name1,name2`
+with the affected files. Record those results and report "full suite deferred to CI".
+GitHub Actions runs the complete Windows suite for pull requests and pushes to
+`main`. Only occupy the exclusive lane for a local full Factory suite if the
+task explicitly requires it. Keep the approved integration and release checks
+in the native publication plan.
+
 Workers default to targeted regression tests and relevant analyzers after native
 sync, not the whole integration suite. Assess whether their coverage is adequate;
 do not demand blanket full-suite worker/review runs merely for handoff. Native

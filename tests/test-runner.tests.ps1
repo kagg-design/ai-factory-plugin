@@ -1,0 +1,93 @@
+#requires -Version 7.6
+param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PluginRoot 'scripts/factory-common.ps1')
+
+function Assert-Runner([bool]$Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+# Run the real entry point against a tiny synthetic tests directory. There
+# are no special discovery switches that could change the production suite.
+$root = [IO.Directory]::CreateTempSubdirectory('factory-runner-').FullName
+$tests = [IO.Directory]::CreateDirectory((Join-Path $root 'tests')).FullName
+$runner = Join-Path $tests 'run-tests.ps1'
+Copy-Item -LiteralPath (Join-Path $PluginRoot 'tests/run-tests.ps1') -Destination $runner
+$poison = @{
+    CLAUDE_FACTORY_HOME = (Join-Path $root 'parent-home')
+    CLAUDECODE = '1'; CLAUDE_FACTORY_ORCHESTRATOR = '1'; CLAUDE_FACTORY_TASK_ID = 'parent'
+    CLAUDE_FACTORY_EVENT_ACTOR = 'parent'; FACTORY_ASANA_TOKEN = 'fixture'
+    CLAUDE_FACTORY_TEST_FOO = 'parent'; GIT_ALLOW_PROTOCOL = 'https'
+    GIT_DIR = (Join-Path $root 'not-a-repository')
+}
+
+$probe = @'
+param($PluginRoot)
+$ErrorActionPreference = 'Stop'
+$name = [IO.Path]::GetFileName($PSCommandPath).Replace('.tests.ps1','')
+$start = [DateTime]::UtcNow.Ticks
+foreach ($key in 'CLAUDECODE','CLAUDE_FACTORY_ORCHESTRATOR','CLAUDE_FACTORY_TASK_ID','CLAUDE_FACTORY_EVENT_ACTOR',
+    'FACTORY_ASANA_TOKEN','CLAUDE_FACTORY_TEST_FOO','GIT_ALLOW_PROTOCOL','GIT_DIR') {
+    if (Test-Path "Env:$key") { throw "Inherited $key" }
+}
+$temp = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())
+$own = $env:CLAUDE_FACTORY_HOME
+if (-not [IO.Directory]::Exists($own) -or $temp -ne $env:TEMP -or $temp -ne $env:TMP -or $temp -ne $env:TMPDIR -or
+    [IO.Path]::GetDirectoryName($own) -ne $temp) { throw 'Unexpected test home or temp directory.' }
+foreach ($path in (Join-Path $temp 'sentinel'),(Join-Path $own 'sentinel')) {
+    if (Test-Path $path) { throw 'Another test used this directory.' }
+    [IO.File]::WriteAllText($path,$name)
+}
+if ($name -in 'a','b' -and (Test-Path "$PluginRoot/barrier")) {
+    [IO.File]::WriteAllText("$PluginRoot/$name.ready",$name)
+    $until = [DateTime]::UtcNow.AddSeconds(20)
+    while (-not ((Test-Path "$PluginRoot/a.ready") -and (Test-Path "$PluginRoot/b.ready"))) {
+        if ([DateTime]::UtcNow -gt $until) { throw 'Workers did not overlap.' }
+        Start-Sleep -Milliseconds 50
+    }
+}
+Start-Sleep -Milliseconds 120
+@{pid=$PID;home=$own;temp=$temp;start=$start;end=[DateTime]::UtcNow.Ticks} |
+    ConvertTo-Json | Set-Content -LiteralPath "$PluginRoot/$name.json"
+Write-Output "stdout from $name"
+if ($name -eq 'bad') { [Console]::Error.WriteLine('synthetic failure'); exit 7 }
+'@
+foreach ($name in 'a','b','c','bad','scheduler-tick-contention','worker-reply-origin-live') {
+    [IO.File]::WriteAllText("$tests/$name.tests.ps1",$probe)
+}
+function Invoke-RunnerFixture([string]$Label, [string[]]$Options) {
+    Invoke-FactoryNativeProcess pwsh (@('-NoProfile','-File',$runner,'-ResultsDirectory',(Join-Path $root $Label)) + $Options) -Environment $poison -TimeoutSeconds 90 -KillProcessTreeOnTimeout
+}
+
+$null = New-Item "$root/barrier" -ItemType File
+$run = Invoke-RunnerFixture pool @('-Parallel','2')
+$report = Read-FactoryJson "$root/pool/summary.json"
+Assert-Runner ($run.exitCode -ne 0 -and $report.complete -and $report.peak -eq 2 -and $report.passed -eq 4 -and
+    $report.failed -eq 1 -and $report.skipped -eq 1 -and $run.stdout -match 'Failed: bad.tests.ps1') "Bad failure or pool accounting: $($run.output)"
+$failure = @($report.tests | Where-Object name -eq 'bad')[0]
+$log = Get-Content -Raw -LiteralPath "$root/pool/bad.log"
+Assert-Runner ($failure.exitCode -eq 7 -and $log -match 'stdout from bad' -and $log -match 'synthetic failure') 'Lost test exit code or log.'
+Assert-Runner (-not (Test-Path "$root/worker-reply-origin-live.json") -and
+    ($report.tests | Where-Object status -eq skipped).reason) 'Live test ran or skipped without a reason.'
+$workers = @(foreach ($name in 'a','b','c','bad','scheduler-tick-contention') { Read-FactoryJson "$root/$name.json" })
+foreach ($field in 'home','temp','pid') {
+    Assert-Runner (@($workers.$field | Sort-Object -Unique).Count -eq 5) "Workers shared $field."
+}
+foreach ($tick in $workers.start) {
+    $running = @($workers | Where-Object { $_.start -le $tick -and $_.end -gt $tick })
+    Assert-Runner ($running.Count -le 2) 'More than two test processes overlapped.'
+}
+Assert-Runner ($workers[4].start -ge ($workers[0..3].end | Measure-Object -Maximum).Maximum) 'Exclusive test overlapped the pool.'
+Assert-Runner (-not (Test-Path $poison.CLAUDE_FACTORY_HOME)) 'Runner wrote to the inherited Factory home.'
+
+$serial = Invoke-RunnerFixture serial @('-Serial','-Only','tests/B.tests.ps1,a,b')
+$selected = Read-FactoryJson "$root/serial/summary.json"
+Assert-Runner ($serial.exitCode -eq 0 -and $selected.parallel -eq 1 -and $selected.peak -eq 1 -and
+    ($selected.tests.name -join ',') -ceq 'b,a' -and
+    (Read-FactoryJson "$root/a.json").start -ge (Read-FactoryJson "$root/b.json").end) "Bad serial subset: $($serial.output)"
+$default = Invoke-RunnerFixture default @('-Only','c')
+$limit = [Math]::Max(1,[Math]::Min(4,[Environment]::ProcessorCount - 1))
+Assert-Runner ($default.exitCode -eq 0 -and (Read-FactoryJson "$root/default/summary.json").parallel -eq $limit) 'Wrong default concurrency.'
+$invalid = Invoke-RunnerFixture invalid @('-Only','a,unknown')
+Assert-Runner ($invalid.exitCode -ne 0 -and $invalid.output -match 'Unknown test') 'Unknown selection silently passed.'
+Write-Output 'Bounded pool, exclusive tail, process and environment isolation, logs, failures, skips and selectors passed.'

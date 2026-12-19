@@ -1,7 +1,7 @@
 #requires -Version 7.6
 param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
-. "$PSScriptRoot/google-worker-merge.tests.ps1" -PluginRoot $PluginRoot
+. "$PSScriptRoot/google-worker-merge.helpers.ps1" -PluginRoot $PluginRoot
 
 $directory = Join-Path ([IO.Path]::GetTempPath()) ('factory-google-merge-' + [Guid]::NewGuid().ToString('N'))
 $repo = Join-Path $directory 'repo'

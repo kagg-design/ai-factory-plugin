@@ -147,6 +147,20 @@ try {
     Assert-Ci ($journal.entries.Count -eq 1) 'Register was not idempotent.'
     Assert-Ci (-not (Get-FactoryCiStatus $ciContext).blocked) 'Pending CI blocked publication.'
     $entry = $journal.entries[0]
+    # The independent test suite can turn a push red even if its mirror passed.
+    $mainEntry = $entry | ConvertTo-Json -Depth 20 | ConvertFrom-Json -DateKind String
+    $mainEntry.branch = 'main'
+    $mainEntry.key = "fixture/project|main|$sha"
+    $mirror = New-CiRun $sha success 1 '20' main
+    $mirror.name = 'Public mirror'
+    $suite = New-CiRun $sha failure 1 '21' main
+    $suite.name = 'Factory tests'
+    Set-FactoryCiObservation $mainEntry ([pscustomobject]@{complete=$true; runs=@($mirror,$suite)})
+    Save-CiFixture ([pscustomobject]@{version=1;entries=@($mainEntry)})
+    $notice = @(Get-FactoryCiAttentionEvents $ciContext)
+    Assert-Ci ((Get-FactoryCiStatus $ciContext).blocked -and $notice.Count -eq 1 -and $notice[0].reason -match 'Factory tests: failure' -and
+        $notice[0].command -eq 'factory ci') 'A green mirror hid the failed Windows suite on main.'
+    Save-CiFixture $journal
     Set-FactoryCiObservation $entry ([pscustomobject]@{ complete = $true; runs = @() })
     Assert-Ci ($entry.status -eq 'pending') 'No workflow was treated as passing CI.'
     $run = New-CiRun $sha

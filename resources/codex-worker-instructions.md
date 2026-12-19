@@ -90,6 +90,11 @@ blocked result instead of guessing.
   resolve conflicts in that worktree. Run targeted regression tests and the
   nearest required lint/static checks on the resulting commit outside the
   full-suite lane.
+- For changes to the Factory plugin itself, run affected tests locally with
+  `pwsh -NoProfile -File tests/run-tests.ps1 -Only factory-status` or the
+  relevant test names. Report the checks and "full suite deferred to CI".
+  Only run the full Factory suite locally under the verify lease when
+  the task explicitly requires it.
 - The default worker policy is targeted verification. Do not run full suites
   just because implementation is finished or an older payload contains
   `fullTestCommands`; native `go` owns full local candidate verification.

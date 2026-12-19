@@ -2,6 +2,11 @@
 
 ## Unreleased — 4.0.0
 
+- Run the full Factory suite on Windows in GitHub Actions for pull requests
+  and pushes to `main`. Isolate each test in a bounded PowerShell process pool
+  with `-Parallel`, `-Serial` and `-Only`, per-file logs and a JSON summary.
+  Keep routine worker and review checks targeted.
+
 - Preserve the original direct GO across clean fast-forwards of development
   and production. Rebuild and rerun approved checks for up to three advances,
   including push races. Show the bases, commits, path overlap and approval

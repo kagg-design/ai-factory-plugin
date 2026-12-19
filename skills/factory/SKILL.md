@@ -81,6 +81,9 @@ integration, and output. Apply these Codex adaptations:
   internal explicit skill name used during bootstrap.
 - Run native operations through the installed `factory` command. In the Codex
   TUI the user may also run them directly as `!factory ...`.
+- For Factory source work, run affected tests locally and report the checks
+  plus "full suite deferred to CI". Reserve the local full-suite lease for
+  tasks that explicitly require that run. Preserve approved publication checks.
 - Keep scheduler `stop`/`start` separate from factory `pause`/`resume`:
   stop/start control only the native process and preserve the pause flag;
   pause/resume control whether queued or approved work may run. Surface the

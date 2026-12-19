@@ -217,7 +217,10 @@ $wpConfig = Join-Path $wp 'wp-config.php'
     Assert-Profile ([IO.File]::ReadAllText((Join-Path $temp 'requests')) -notmatch 'PUT |DELETE |PATCH |/merge') 'Unexpected remote mutation.'
     Write-Output 'Project profile, GitHub intake and handoff checks passed.'
 } finally {
-    foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key,$previous[$key]) }
+    foreach ($key in $previous.Keys) {
+        if ($null -eq $previous[$key]) { Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue }
+        else { [Environment]::SetEnvironmentVariable($key,$previous[$key]) }
+    }
     $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\','/')
     if ([IO.Path]::GetDirectoryName($temp) -eq $parent -and (Split-Path $temp -Leaf) -like 'factory-profile-test-*') {
         Remove-Item -LiteralPath $temp -Recurse -Force

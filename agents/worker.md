@@ -129,6 +129,11 @@ grounded in the task, code, or tests, ask the user instead of guessing.
   cherry-pick the task commits in order. Resolve conflicts in that worktree.
   Run targeted regression tests and the nearest required lint/static checks on
   the resulting commit, without occupying the full-suite lane.
+- When working on the Factory plugin itself, run the affected tests locally,
+  for example `pwsh -NoProfile -File tests/run-tests.ps1 -Only factory-status`.
+  List the checks you ran and report "full suite deferred to CI". Only take
+  the verify lease for the full Factory suite when the task explicitly
+  requires it. Follow the normal lease and release procedure in that case.
 - The default worker policy is targeted verification. Do not run the full
   integration/release suite merely because implementation is finished or an
   older payload contains `fullTestCommands`. Native `go` owns full local

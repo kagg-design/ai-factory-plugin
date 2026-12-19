@@ -10,6 +10,35 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $Repository -and -not $RuntimeHome -and -not $ClaudeCommand) {
+    # Measure idle and busy ticks with the five held tasks previously left by
+    # the state-ledger test. No other test needs to run or remain on disk.
+    . (Join-Path $PSScriptRoot 'test-executable.ps1')
+    $fixture = [IO.Directory]::CreateTempSubdirectory('factory-ledger-').FullName
+    $repo = [IO.Directory]::CreateDirectory((Join-Path $fixture 'repository')).FullName
+    $runtime = Join-Path $fixture 'runtime'
+    $fake = Join-Path $fixture 'claude-fake.exe'
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakeClaude.cs') -OutputAssembly $fake
+    & git init --quiet $repo
+    if ($LASTEXITCODE) { throw 'Cannot initialize scheduler ledger fixture.' }
+    $previousHome = $env:CLAUDE_FACTORY_HOME
+    try {
+        $env:CLAUDE_FACTORY_HOME = $runtime
+        $fixtureContext = & (Join-Path $PluginRoot 'scripts/project-context.ps1') -Repository $repo -Initialize | ConvertFrom-Json -DateKind String
+        $mutex = Enter-FactoryMutex -ProjectKey $fixtureContext.projectKey
+        try {
+            $state = Read-FactoryJson $fixtureContext.statePath
+            $state.tasks = @(2..6 | ForEach-Object { [pscustomobject]@{
+                id="ledger-$_"; status='held'; title="Ledger fixture $_"; worktree=$null; branch=$null; commit=$null
+            } })
+            Write-FactoryJsonAtomic $fixtureContext.statePath $state
+        } finally { Exit-FactoryMutex $mutex }
+    } finally { $env:CLAUDE_FACTORY_HOME = $previousHome }
+    $fixtureArgs = @{ PluginRoot=$PluginRoot; Repository=$repo; RuntimeHome=$runtime; ClaudeCommand=$fake; ObserveOnly=$ObserveOnly }
+    if (-not $Busy) { & $PSCommandPath @fixtureArgs -Seconds $Seconds }
+    & $PSCommandPath @fixtureArgs -Busy -Seconds 15
+    return
+}
 $fixturePrefix = Join-Path ([IO.Path]::GetTempPath()) 'factory-ledger-'
 if (-not ([IO.Path]::GetFullPath($RuntimeHome)).StartsWith($fixturePrefix, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Scheduler measurement requires an isolated factory-ledger-* temporary runtime.'
