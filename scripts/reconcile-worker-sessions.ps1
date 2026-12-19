@@ -153,7 +153,7 @@ try {
             }
         }
         $recordedSessionState = [string](Get-FactoryNestedValue -Target $task.backgroundSession -Name "state" -Default "")
-        $conflictRecoveryCheckVersion = 'same-rework-conflicts-v5'
+        $conflictRecoveryCheckVersion = 'same-rework-conflicts-v6'
         $conflictRecoveryFailure = [string](Get-FactoryNestedValue -Target $task -Name 'error')
         $previousConflictCheck = Get-FactoryNestedValue -Target $task -Name 'conflictRecoveryCheckedAt'
         $recoverFailedConflictResult = $before -eq 'failed' -and
@@ -558,12 +558,15 @@ try {
 
         if ($resultIsCurrent -or $followupAfterResult) {
             $result = $resultEvent.payload
+            # Only native conflict validation can populate this review evidence.
+            $result.PSObject.Properties.Remove('conflictsResolvedToBase')
             $resultStatus = [string]$result.status
             $validationError = $null
             $invalidReportedCommit = $false
             $series = $null
             $conflictRecovery = $false
             $unrecordedConflict = $null
+            $resolvedToBase = @()
             $sizeCorrection = $null
 
             if ([string]$result.taskId -ne $taskId) {
@@ -701,7 +704,11 @@ try {
                                 }
                                 $derivedFiles = @(Get-FactoryChangedFiles -Worktree ([string]$task.worktree) -Commit $resolvedCommit -BaseCommit $series.baseCommit)
                                 if ($conflictRecovery) {
-                                    Assert-FactoryReworkConflictFiles -Task $task -Series $series -DerivedFiles $derivedFiles -UnrecordedConflict $unrecordedConflict
+                                    $resolvedToBase = @(Assert-FactoryReworkConflictFiles -Task $task -Series $series `
+                                        -DerivedFiles $derivedFiles -UnrecordedConflict $unrecordedConflict -Config $config)
+                                } elseif ($resultCommitMatchesTask -and (Test-FactoryTaskHasValidatedResult $task)) {
+                                    # A follow-up can revalidate the accepted event after its marker was cleared.
+                                    $resolvedToBase = @(Get-FactoryNestedValue $task.workerResult 'conflictsResolvedToBase' @())
                                 }
                                 $sizeResult = Get-FactoryCommitSizeResult -Task $task -Series $series -Policy $commitSizePolicy -Report $result
                                 if ($sizeResult.violations.Count -gt 0) {
@@ -717,6 +724,7 @@ try {
                                 @(Get-FactoryNestedValue -Target $result -Name "changedFiles" -Default @() | ForEach-Object { [string]$_ })
                             } else { @() }
                             Set-FactoryProperty -Target $result -Name "changedFiles" -Value $derivedFiles
+                            if ($resolvedToBase.Count) { Set-FactoryProperty $result 'conflictsResolvedToBase' $resolvedToBase }
                             Set-FactoryProperty -Target $result -Name 'baseCommit' -Value ([string]$series.baseCommit)
                             Set-FactoryProperty -Target $result -Name 'commits' -Value @($series.commits)
                             Set-FactoryProperty -Target $result -Name 'commitSizes' -Value $sizeResult.sizes

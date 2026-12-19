@@ -361,11 +361,12 @@ try {
             throw 'Rework recovery requires the retained task series followed by at least one appended commit.'
         }
         $changedFiles = @(Get-FactoryChangedFiles -Worktree $worktree -Commit $head -BaseCommit $series.baseCommit)
+        $resolvedToBase = @()
         if ($reworkRecoveryMode -eq 'conflict') {
             if (-not (Test-FactoryReworkBaseConflict -Worktree $worktree -RetainedCommit $commit -BaseCommit $baseCommit)) {
                 throw 'Rework conflict recovery requires a retained task series that conflicts with current development.'
             }
-            Assert-FactoryReworkConflictFiles -Task $task -Series $series -DerivedFiles $changedFiles
+            $resolvedToBase = @(Assert-FactoryReworkConflictFiles -Task $task -Series $series -DerivedFiles $changedFiles -Config $config)
         }
         $notes = [string](Get-FactoryNestedValue -Target $testReport -Name "notes" -Default "")
         $retainedReplays = if ($reworkRecoveryMode) { @{} } else { Get-SyncRetainedReplays -Task $task -Series $series -Git $controlGit }
@@ -391,6 +392,7 @@ try {
             }
             blockingReason = ""
         }
+        if ($resolvedToBase.Count) { Set-FactoryProperty $result 'conflictsResolvedToBase' $resolvedToBase }
         $now = Get-FactoryUtcTimestamp
         $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
         try {
@@ -408,6 +410,7 @@ try {
                 )) -or
                 ($reworkRecoveryMode -eq 'conflict' -and (
                     [string](Get-FactoryNestedValue $currentTask.backgroundSession 'state') -eq 'working' -or
+                    ($resolvedToBase.Count -and ($currentTask.syncConflict | ConvertTo-Json -Depth 100 -Compress) -cne ($task.syncConflict | ConvertTo-Json -Depth 100 -Compress)) -or
                     ($currentTask.workerResult | ConvertTo-Json -Depth 100 -Compress) -cne ($task.workerResult | ConvertTo-Json -Depth 100 -Compress)
                 ))
             ) {

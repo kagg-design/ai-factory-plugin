@@ -2199,6 +2199,19 @@ function Test-FactoryReworkBaseConflict {
     return $replay.exitCode -eq 1 -and [string]$replay.stdout -match '(?m)^CONFLICT '
 }
 
+function Get-FactoryConflictDiffPaths {
+    param([string]$Worktree, [string]$From, [string]$To)
+
+    # Match the name-only format used for syncConflict and changedFiles.
+    # Git can quote paths, so passing those names back as pathspecs is unsafe.
+    $comparison = Invoke-FactoryNativeProcess -Command git -Arguments @(
+        '-C', $Worktree, 'diff', '--name-only', '--no-renames', '--no-ext-diff',
+        '--ignore-submodules=none', $From, $To, '--'
+    ) -TimeoutSeconds 20
+    if ($comparison.exitCode -ne 0) { throw "Cannot compare conflict recovery trees '$From' and '$To'." }
+    return @(([string]$comparison.stdout) -split "`r?`n" | Where-Object { $_ })
+}
+
 function Get-FactoryUnexplainedConflictRecoveryFiles {
     param(
         [string]$Worktree,
@@ -2212,21 +2225,11 @@ function Get-FactoryUnexplainedConflictRecoveryFiles {
 
     $previousHead = [string]$PreviousCommits[-1]
     $replacementHead = [string]$Commits[-1]
-    $missing = @($PreviousFiles | Where-Object {
-        $path = [string]$_
-        if ($DerivedFiles -ccontains $path) { return $false }
-        # A new development base may already contain the old task's exact
-        # result. Compare tree entries so content, mode, and deletion count.
-        $comparison = Invoke-FactoryNativeProcess -Command git -Arguments @(
-            '-C', $Worktree, 'diff', '--quiet', '--no-renames', '--no-ext-diff',
-            '--ignore-submodules=none', $previousHead, $replacementHead,
-            '--', ":(literal)$path"
-        ) -TimeoutSeconds 20
-        if ($comparison.exitCode -notin @(0, 1)) {
-            throw "Cannot compare conflict recovery path '$path'."
-        }
-        return $comparison.exitCode -eq 1
-    })
+    $missing = @($PreviousFiles | Where-Object { $DerivedFiles -cnotcontains $_ })
+    if ($missing.Count -eq 0) { return @() }
+    # Exclude exact task results already absorbed by the new development base.
+    $changedSinceTask = @(Get-FactoryConflictDiffPaths $Worktree $previousHead $replacementHead)
+    $missing = @($missing | Where-Object { $changedSinceTask -ccontains $_ })
     if ($missing.Count -eq 0) { return @() }
 
     $changedByCommit = @{}
@@ -2349,7 +2352,7 @@ function Get-FactoryUnexplainedConflictRecoveryFiles {
 }
 
 function Assert-FactoryReworkConflictFiles {
-    param($Task, $Series, [string[]]$DerivedFiles, $UnrecordedConflict)
+    param($Task, $Series, [string[]]$DerivedFiles, $UnrecordedConflict, $Config)
 
     $worktree = [string]$Task.worktree
     $retainedCommit = [string]$Task.commit
@@ -2405,9 +2408,25 @@ function Assert-FactoryReworkConflictFiles {
         -PreviousCommits @($previousSeries.commits) `
         -PreviousFiles $previousFiles `
         -DerivedFiles $derivedFiles)
-    if ($unexplainedFiles.Count -gt 0) {
+    if (-not $unexplainedFiles.Count) { return }
+
+    # A recorded conflict can explain an omitted hunk, but cannot by itself
+    # justify replacing the entire task with unrelated work.
+    $conflict = Get-FactoryReworkSyncConflict -Task $Task -Config $Config
+    if ($unexplainedFiles.Count -eq $previousFiles.Count -or
+        $null -eq $conflict -or $conflict.baseCommit -cne $baseCommit) {
         throw 'Conflict recovery dropped a task-changed file.'
     }
+    $baseChanges = @(Get-FactoryConflictDiffPaths $worktree $previousSeries.baseCommit $baseCommit)
+    $replacementChanges = @(Get-FactoryConflictDiffPaths $worktree $baseCommit $Series.head)
+    foreach ($path in $unexplainedFiles) {
+        if ($conflict.conflicts -cnotcontains $path -or
+            $baseChanges -cnotcontains $path -or $replacementChanges -ccontains $path) {
+            throw 'Conflict recovery dropped a task-changed file.'
+        }
+    }
+    # Only paths that needed this exception belong in the review evidence.
+    return $unexplainedFiles | Sort-Object -CaseSensitive -Unique
 }
 
 function Get-FactoryCommitSizePolicy {

@@ -84,6 +84,7 @@ function Get-FactoryReviewEvidence {
         workerNotes = Get-FactoryNestedValue $Task.workerResult 'notes'
         workerTests = Get-FactoryNestedValue $Task.workerResult 'tests' @()
         workerCommits = Get-FactoryNestedValue $Task.workerResult 'commits' @()
+        conflictsResolvedToBase = @(Get-FactoryNestedValue $Task.workerResult 'conflictsResolvedToBase' @())
         baseCommit = $tip
         commit = $Task.commit
         target = $policy.target

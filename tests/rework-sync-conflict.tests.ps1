@@ -195,7 +195,7 @@ function Test-ConflictRecoveryAcrossBaseRename {
                 Save-ConflictTask $context $task
                 $rechecked = Reconcile-Conflict $repository $context
                 Assert-Conflict ($rechecked.status -eq 'awaiting-review' -and $rechecked.commit -ceq $head -and
-                    $rechecked.conflictRecoveryCheckVersion -ceq 'same-rework-conflicts-v5') "Previously rejected base rename was not recovered: $($rechecked.error)"
+                    $rechecked.conflictRecoveryCheckVersion -ceq 'same-rework-conflicts-v6') "Previously rejected base rename was not recovered: $($rechecked.error)"
             } else {
                 Assert-Conflict ($reconciled.status -eq 'failed' -and $reconciled.commit -ceq $retained -and
                     $reconciled.error -match 'dropped a task-changed file') "Rework that omitted the destination edit was not rejected as a dropped file: $($reconciled.error)"
@@ -357,21 +357,77 @@ try {
     Assert-Conflict ($pick.exitCode -eq 0) "Unrecorded task's later commit could not be replayed: $($pick.output)"
     $fullReplay = (& git -C $worktree rev-parse HEAD).Trim()
 
-    foreach ($replacement in @($fullReplay, $partialReplay)) {
+    # Resolve the recorded conflict entirely to B2, replaying only the
+    # independent worker-progress.txt commit from the unrecorded series.
+    & git -C $worktree reset --hard $b2 | Out-Null
+    & git -C $worktree cherry-pick $progress | Out-Null
+    Assert-Conflict ($LASTEXITCODE -eq 0) 'Could not replay the independent worker change.'
+    $baseReplay = (& git -C $worktree rev-parse HEAD).Trim()
+    foreach ($replacement in @($fullReplay, $partialReplay, $baseReplay)) {
         & git -C $worktree reset --hard $replacement | Out-Null
         $unrecorded.backgroundSession.sessionId = "unrecorded-result-$replacement"
         Save-ConflictTask $context $unrecorded
-        $result = [pscustomobject]@{ taskId = $unrecorded.id; status = 'completed'; branch = $branch; worktree = $worktree; commit = $replacement; tests = @() }
+        $result = [pscustomobject]@{
+            taskId = $unrecorded.id; status = 'completed'; branch = $branch; worktree = $worktree
+            commit = $replacement; tests = @(); conflictsResolvedToBase = @('bogus.txt')
+        }
         $null = Publish-FactoryWorkerEvent -Context $context -Task $unrecorded -SessionId $unrecorded.backgroundSession.sessionId -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($result | ConvertTo-Json -Depth 10))
         $reconciled = Reconcile-Conflict $repository $context
         if ($replacement -ceq $fullReplay) {
             Assert-Conflict ($reconciled.status -eq 'awaiting-review' -and $reconciled.commit -ceq $fullReplay -and
                 $reconciled.workerResult.baseCommit -ceq $b2 -and $null -eq $reconciled.syncConflict -and
-                $reconciled.workerResult.changedFiles -ccontains 'worker-progress.txt') "Unrecorded task's full replay was rejected: $($reconciled.error)"
+                $reconciled.workerResult.changedFiles -ccontains 'worker-progress.txt' -and
+                -not (Get-FactoryNestedValue $reconciled.workerResult 'conflictsResolvedToBase')) "Invalid full replay result: $($reconciled.error)"
+        } elseif ($replacement -ceq $baseReplay) {
+            Assert-Conflict ($reconciled.status -eq 'awaiting-review' -and $reconciled.commit -ceq $baseReplay -and
+                $null -eq $reconciled.syncConflict -and ($reconciled.workerResult.changedFiles -join ',') -ceq 'worker-progress.txt' -and
+                ($reconciled.workerResult.conflictsResolvedToBase -join ',') -ceq 'changed.txt') "Base-side replay was rejected or misreported: $($reconciled.error)"
+
+            # A terminal task may already have consumed its one recheck under v5.
+            $failed = $unrecorded | ConvertTo-Json -Depth 30 | ConvertFrom-Json -DateKind String
+            $failed.status = 'failed'
+            $failed.backgroundSession.state = 'done'
+            Set-FactoryProperty $failed 'resultRecordedAt' $reconciled.resultRecordedAt
+            Set-FactoryProperty $failed 'error' 'Worker commit series is invalid: Conflict recovery dropped a task-changed file.'
+            Set-FactoryProperty $failed 'conflictRecoveryCheckedAt' (Get-FactoryUtcTimestamp)
+            Set-FactoryProperty $failed 'conflictRecoveryCheckVersion' 'same-rework-conflicts-v5'
+            Save-ConflictTask $context $failed
+            $rechecked = Reconcile-Conflict $repository $context
+            Assert-Conflict ($rechecked.status -eq 'awaiting-review' -and $rechecked.commit -ceq $baseReplay -and
+                ($rechecked.workerResult.conflictsResolvedToBase -join ',') -ceq 'changed.txt') "Base-side replay was not recovered: $($rechecked.error)"
+            . (Join-Path $PluginRoot 'scripts/reviewer.ps1')
+            $evidence = Get-FactoryReviewEvidence $context (Read-FactoryJson $context.configPath) $rechecked
+            Assert-Conflict ((($evidence.payload | ConvertFrom-Json).conflictsResolvedToBase -join ',') -ceq 'changed.txt') 'Review omitted the base-side resolution.'
+            $inspect = Invoke-FactoryNativeProcess pwsh @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/factory-cli.ps1'),
+                '-Repository', $repository, '-Command', 'inspect', '-Target', $unrecorded.id, '-NoReconcile')
+            Assert-Conflict ($inspect.exitCode -eq 0 -and $inspect.stdout.Contains('Conflict resolved to base: changed.txt')) "Inspect omitted the base-side resolution: $($inspect.output)"
         } else {
             Assert-Conflict ($reconciled.status -eq 'failed' -and $null -eq $reconciled.commit -and
                 $reconciled.error -match 'dropped a task-changed file') "An unrecorded replay that dropped a task file was accepted: $($reconciled.error)"
         }
+    }
+
+    # Finalize the same replacement with the original series already recorded.
+    $finalizeTask = $task | ConvertTo-Json -Depth 30 | ConvertFrom-Json -DateKind String
+    $finalizeTask.status = 'failed'
+    $finalizeTask.backgroundSession.state = 'done'
+    $finalizeTask.commit = $finalizeTask.workerResult.commit = $finalizeTask.syncConflict.retainedCommit = $progress
+    $finalizeTask.syncConflict.unrecordedHead = $null
+    $finalizeTask.workerResult.changedFiles = @('changed.txt', 'worker-progress.txt')
+    Set-FactoryProperty $finalizeTask 'error' 'Worker commit series is invalid: Rework must append commits after the retained task history.'
+    Save-ConflictTask $context $finalizeTask
+    $checksPath = Join-Path $context.sessionsPath 'base-side-checks.json'
+    & git -c core.whitespace=cr-at-eol -C $worktree diff --check "$b2..$baseReplay"
+    Assert-Conflict ($LASTEXITCODE -eq 0) 'The base-side replay failed its whitespace check.'
+    Write-FactoryJsonAtomic $checksPath @{ tests = @(@{ command = 'git diff --check'; status = 'passed'; summary = 'Clean replay.' }) }
+    $lease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', $task.id, '-Phase', 'verify', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    try {
+        $null = Invoke-ConflictScript 'sync-task.ps1' @('-Repository', $repository, '-TaskId', $task.id, '-Action', 'finalize', '-LeaseToken', $lease.token, '-TestsPath', $checksPath)
+        $finalized = (Read-FactoryJson $context.statePath).tasks[0]
+        Assert-Conflict ($finalized.status -eq 'awaiting-review' -and $finalized.commit -ceq $baseReplay -and
+            ($finalized.workerResult.conflictsResolvedToBase -join ',') -ceq 'changed.txt') 'Finalize lost the base-side resolution.'
+    } finally {
+        $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', $lease.token)
     }
 
     & git -C $worktree reset --hard $oldCommit | Out-Null
@@ -532,7 +588,7 @@ try {
     Set-FactoryProperty $task 'conflictRecoveryCheckedAt' ([DateTime]::UtcNow.AddMinutes(-1).ToString('o'))
     Save-ConflictTask $context $task
     $task = Reconcile-Conflict $repository $context
-    Assert-Conflict ($task.status -eq 'awaiting-review' -and $task.commit -eq $revertHead -and $task.conflictRecoveryCheckVersion -ceq 'same-rework-conflicts-v5') "Old one-time recheck marker prevented recovery: $($task.error)"
+    Assert-Conflict ($task.status -eq 'awaiting-review' -and $task.commit -eq $revertHead -and $task.conflictRecoveryCheckVersion -ceq 'same-rework-conflicts-v6') "Old one-time recheck marker prevented recovery: $($task.error)"
 
     # The old series added a file. The replacement replays it and then moves
     # it; the new base-to-head diff contains only its destination path.

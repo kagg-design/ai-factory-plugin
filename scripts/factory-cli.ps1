@@ -1027,6 +1027,9 @@ function Write-CliInspect {
     foreach ($file in @(Get-CliProperty -InputObject $result -Name "changedFiles" -Default @())) {
         Add-CliInspectLine -Lines $lines -Text "Changed: $(ConvertTo-CliLine -Value $file)"
     }
+    foreach ($file in @(Get-CliProperty $result 'conflictsResolvedToBase' @())) {
+        Add-CliInspectLine -Lines $lines -Text "Conflict resolved to base: $(ConvertTo-CliLine -Value $file)"
+    }
     foreach ($test in @(Get-CliProperty -InputObject $result -Name "tests" -Default @())) {
         $testCommand = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $test -Name "command") -Fallback "unnamed check"
         $testStatus = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $test -Name "status") -Fallback "unknown"
