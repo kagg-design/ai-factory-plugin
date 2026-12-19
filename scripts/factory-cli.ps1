@@ -37,6 +37,8 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "codex-orchestrator.ps1")
 . (Join-Path $PSScriptRoot "publication-ci.ps1")
 . (Join-Path $PSScriptRoot "factory-status-json.ps1")
+# The CLI acts for whoever typed it, never for an actor inherited from a worker or the scheduler.
+Set-FactoryEventActor -Actor $(if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { 'orchestrator' } else { 'operator' })
 
 $script:Tree = @{
     Top = [char]0x256D

@@ -34,6 +34,10 @@ if (-not $RuntimeOnly) {
         & (Join-Path $PSScriptRoot "factory-stats.tests.ps1") -PluginRoot $pluginRoot
     }
     & (Join-Path $PSScriptRoot "state-ledger.tests.ps1") -PluginRoot $pluginRoot -NativeRace:$NativeLedgerRace
+    & (Join-Path $PSScriptRoot 'factory-event-log.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'factory-event-ledger.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'factory-event-replay.tests.ps1') -PluginRoot $pluginRoot
+    & (Join-Path $PSScriptRoot 'factory-event-actor.tests.ps1') -PluginRoot $pluginRoot
     if ($LedgerOnly) { return }
     & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'rock-scheduler-compat.tests.ps1') -PluginRoot $pluginRoot -InjectInheritedPipe
     if ($LASTEXITCODE -ne 0) { throw 'Codex inherited-pipe negative control failed.' }

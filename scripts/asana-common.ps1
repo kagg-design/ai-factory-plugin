@@ -276,5 +276,6 @@ function Start-FactoryRockCycle {
     $hostPath = (Get-Process -Id $PID).Path
     $items = @('-NoProfile', '-File', $path, '-Reason', $Reason, '-Task', $Gid)
     $arguments = $items | ForEach-Object { ConvertTo-FactoryWindowsArgument -Value ([string]$_) }
-    $null = Start-Process -FilePath $hostPath -WindowStyle Hidden -ArgumentList ($arguments -join ' ') -PassThru
+    # A worker may wake the ROCK launcher; the long-lived launcher acts as the ROCK orchestrator.
+    $null = Invoke-FactoryWithEventActor -Actor orchestrator { Start-Process -FilePath $hostPath -WindowStyle Hidden -ArgumentList ($arguments -join ' ') -PassThru }
 }

@@ -506,9 +506,10 @@ function Start-FactoryCodexSharedServer {
         $previousRuntimeHome = [Environment]::GetEnvironmentVariable("CLAUDE_FACTORY_HOME", "Process")
         try {
             # Tool processes for phone-hosted turns inherit from app-server, not
-            # from the terminal client that attached later.
+            # from the terminal client that attached later. The shared server
+            # outlives that client, so it inherits no event actor either.
             [Environment]::SetEnvironmentVariable("CLAUDE_FACTORY_HOME", $runtimeRoot, "Process")
-            $process = Start-Process @startParams
+            $process = Invoke-FactoryWithoutEventActor { Start-Process @startParams }
         } finally {
             [Environment]::SetEnvironmentVariable("CLAUDE_FACTORY_HOME", $previousRuntimeHome, "Process")
         }

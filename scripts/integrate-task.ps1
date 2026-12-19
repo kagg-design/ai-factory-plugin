@@ -8,6 +8,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "factory-common.ps1")
+# Publication is the factory's native pipeline, whoever started it.
+Set-FactoryEventActor -Actor factory
 . (Join-Path $PSScriptRoot 'quality-gates.ps1')
 if (-not $ClaudeCommand) {
     $ClaudeCommand = if ($env:CLAUDE_FACTORY_CLAUDE_COMMAND) { $env:CLAUDE_FACTORY_CLAUDE_COMMAND } else { "claude" }

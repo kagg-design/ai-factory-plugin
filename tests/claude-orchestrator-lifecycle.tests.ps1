@@ -71,6 +71,8 @@ $environment = @{
     CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $registryPath
     CLAUDE_FACTORY_TEST_ARGV_FILE = $argvPath
     CLAUDE_FACTORY_TEST_BACKGROUND_ARGV_FILE = $backgroundArgvPath
+    CLAUDE_FACTORY_TEST_ORCHESTRATOR_ACTOR_FILE = (Join-Path $fixtureRoot 'orchestrator-actor.txt')
+    CLAUDE_FACTORY_EVENT_ACTOR = 'factory'
     CLAUDE_FACTORY_TEST_ORCHESTRATOR_LAUNCH_COUNT_FILE = $launchCountPath
     CLAUDE_FACTORY_TEST_ORCHESTRATOR_LAUNCH_MODE = $null
     CLAUDE_FACTORY_TEST_ORCHESTRATOR_TRANSCRIPTS = $transcriptsPath
@@ -284,6 +286,9 @@ try {
         Assert-Lifecycle ($freshArgs -contains $preservedFlag) "Background launch lost $preservedFlag."
     }
     Assert-Lifecycle ($freshArgs[-1] -match 'Do not call tools, resume previous actions') 'UI startup can replay previous work.'
+    # The CLI pins operator for itself; the orchestrator it starts resolves its own actor.
+    $orchestratorActor = [IO.File]::ReadAllText((Join-Path $fixtureRoot 'orchestrator-actor.txt'))
+    Assert-Lifecycle ($orchestratorActor -ceq 'actor=') "The orchestrator inherited an event actor: $orchestratorActor"
     Assert-Lifecycle ([IO.File]::ReadAllLines($argvPath)[1] -eq $freshIdentity.backgroundId) 'Fresh launch attached a guessed background ID.'
     [IO.File]::AppendAllText($registryPath, "stop`t$($freshIdentity.backgroundId)`n", $script:FactoryUtf8NoBom)
     $replacement = Invoke-LifecycleCommand 'start' @('-New')

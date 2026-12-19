@@ -3,6 +3,8 @@
 param([Parameter(Mandatory = $true)][string]$ConfigPath, [string]$Epic = '', [string]$Reason = '', [string]$Task = '', [switch]$DryRun)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'rock-actions.ps1')
+# The ROCK service may be started from a worker; its decisions are the ROCK orchestrator's.
+Set-FactoryEventActor -Actor orchestrator
 $configuration = Get-FactoryRockConfiguration -ConfigPath $ConfigPath
 if ($null -eq $configuration) { throw 'Direct ROCK transport is disabled.' }
 if ($Epic -and -not @($configuration.orchestrators | Where-Object { [string]$_.name -ceq $Epic -or [string]$_.epicGid -ceq $Epic }).Count) { throw 'Unknown direct ROCK selector.' }

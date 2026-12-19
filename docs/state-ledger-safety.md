@@ -48,6 +48,12 @@ IDs require exact declarations through `-RemovedTaskIds`; production uses that
 parameter only for the task selected by `reject-task.ps1`. Cleanup retains the
 task ID and needs no exception.
 
+Before serializing a replacement the writer derives task events from the
+previous and the new ledger, numbers them from the top-level `eventSequence`
+counter and stores the new counter in the same replacement. It appends the
+events after the replacement, before the mutex is released; see
+`dev/FACTORY-EVENT-LOG.md`. Refused writes emit no events and keep the counter.
+
 Refusals throw and append a `state-write-refused` record, including caller,
 PID, and the reason, to the project's `scheduler.stderr.log`. Neither the
 ledger nor its backup is replaced on a refused write.
@@ -68,6 +74,8 @@ create a blank ledger and reports the recovery path.
 
 Recover by copying the inspected backup to `state.json` while all project
 writers are stopped, preserving another copy of the damaged ledger first.
+The restored `eventSequence` is behind the event log; the next numbered
+commit continues after the log's highest `seq`, so no event number repeats.
 There is no automatic recovery, runtime migration, or orphan cleanup.
 Existing GUID-named `.tmp`/`.bak` files and `state.json.pre-reboot-fix.bak` are
 never scanned, rotated, or deleted by this change.

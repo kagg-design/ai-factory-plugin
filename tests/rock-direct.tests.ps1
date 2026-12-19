@@ -18,6 +18,7 @@ $oldClaudeCommand = $env:CLAUDE_FACTORY_CLAUDE_COMMAND
 $oldSessionRegistry = $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE
 $oldAgentCwd = $env:CLAUDE_FACTORY_TEST_AGENT_CWD
 $oldStopFailId = $env:CLAUDE_FACTORY_TEST_STOP_FAIL_ID
+$oldEventActor = $env:CLAUDE_FACTORY_EVENT_ACTOR
 $env:CLAUDE_FACTORY_HOME = Join-Path $testRoot 'factory'
 $repository = Join-Path $testRoot 'repository'
 $configurationPath = Join-Path $testRoot 'rock-config.json'
@@ -156,7 +157,10 @@ try {
         param($state)
         $task = $state.tasks[0]; $task.status='running'; $task.attempts=1; $task.worktree=$worktree
     }
+    # Each entry point pins its own event actor, whatever the caller's environment says.
+    $env:CLAUDE_FACTORY_EVENT_ACTOR = 'operator'
     $null = & (Join-Path $PluginRoot 'scripts\asana-question.ps1') -Repository $repository -TaskId '123' -Question 'Which option?' -QuestionContext 'Existing requirements' -Options 'A or B'
+    Assert-Rock (@(Read-FactoryEvents -ProjectData $context.projectData -TaskId '123' | Where-Object type -eq 'question.asked')[-1].actor -eq 'worker') 'A ROCK question was not attributed to the worker.'
     $questionToken = (Read-FactoryJson $context.statePath).tasks[0].asanaQuestion.storyGid
     Assert-Rock ($questionToken -like 'rock:*') 'Question creation did not use the local transport without a token.'
     $config.rocks.enabled=$false; Write-FactoryJsonAtomic $context.configPath $config
@@ -195,6 +199,8 @@ try {
     $state = Read-FactoryJson $context.statePath
     Assert-Rock ($state.tasks[0].status -eq 'queued' -and $state.tasks[0].attempts -eq 2 -and $null -eq $state.tasks[0].asanaQuestion) 'Direct answer did not resume once.'
     Assert-Rock ($state.tasks[0].rockAnswer.actor -eq 'rock:100' -and -not $state.tasks[0].approval) 'ROCK impersonated the operator or granted approval.'
+    $answered = @(Read-FactoryEvents -ProjectData $context.projectData -TaskId '123' | Where-Object type -eq 'question.answered')
+    Assert-Rock ($answered.Count -eq 1 -and $answered[0].actor -eq 'orchestrator' -and $answered[0].data.questionId -ceq $questionToken) 'The ROCK answer was not one orchestrator event paired with its question.'
     Assert-Rock ((Get-Content (Join-Path $worktree 'FACTORY-DECISIONS.md') -Raw) -match 'documented option') 'Worker did not receive its answer.'
     Update-RockFixtureState { param($state) $state.tasks[0].status='running'; $state.tasks[0].workerResult=$null }
     $null = & (Join-Path $PluginRoot 'scripts\asana-question.ps1') -Repository $repository -TaskId '123' -Question 'Approve scope?' -QuestionContext 'Needs a human decision' -Options 'A or B' -RequiresHuman
@@ -202,6 +208,8 @@ try {
     $null = & (Join-Path $PluginRoot 'factory.ps1') answer '123' --text 'Keep scope A.' -Repository $repository -NoReconcile
     $operatorState = Read-FactoryJson $context.statePath
     Assert-Rock ($operatorState.tasks[0].rockAnswer.actor -eq 'operator' -and $operatorState.tasks[0].attempts -eq 3 -and -not $operatorState.tasks[0].approval) 'Operator answer was not attributed correctly or approved publication.'
+    $env:CLAUDE_FACTORY_EVENT_ACTOR = 'worker'
+    Assert-Rock (@(Read-FactoryEvents -ProjectData $context.projectData -TaskId '123' | Where-Object type -eq 'question.answered')[-1].actor -eq 'operator') 'The CLI answer was not attributed to the operator.'
     Sync-FactoryRockTaskEvents $context $config $operatorState
     $revision = (Read-FactoryRockMemory $rock '100').revision
     Sync-FactoryRockTaskEvents $context $config $operatorState
@@ -281,6 +289,8 @@ try {
     Invoke-FactoryRockAction $rock $owner $relayEvent $relayAnswer
     $relayState = (Read-FactoryJson $context.statePath).tasks[0]
     Assert-Rock ($relayState.status -eq 'queued' -and $relayState.attempts -eq 4 -and $relayState.rockAnswer.actor -eq 'operator') 'Escalation answer did not queue one operator-attributed attempt.'
+    $relayed = @(Read-FactoryEvents -ProjectData $context.projectData -TaskId '123' | Where-Object type -eq 'question.answered')[-1]
+    Assert-Rock ($relayed.actor -eq 'operator' -and $relayed.data.questionId -ceq [string]$relayTask.asanaQuestion.storyGid) 'The relayed operator decision was not attributed to the operator.'
     Assert-Rock (([IO.File]::ReadAllText((Join-Path $worktree 'FACTORY-DECISIONS.md'))) -ceq $operatorText) 'Planner paraphrase replaced the operator decision.'
     Assert-Rock (([IO.File]::ReadAllText($env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE)) -match 'stop\trockidle123' -and $null -eq $relayState.backgroundSession) 'Idle blocked worker was not closed before queuing its answer.'
     Assert-RockThrows { Invoke-FactoryRockAction $rock $owner $relayEvent $relayAnswer } 'correlate'
@@ -434,6 +444,7 @@ try {
     Write-Host 'Direct ROCK tests passed (memory, ownership, correlation, pause, native dispatch/answers, replay, escalation, bounded retries).' -ForegroundColor Green
 } finally {
     $env:CLAUDE_FACTORY_HOME = $oldFactoryHome
+    $env:CLAUDE_FACTORY_EVENT_ACTOR = $oldEventActor
     $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $oldClaudeCommand
     $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = $oldSessionRegistry
     $env:CLAUDE_FACTORY_TEST_AGENT_CWD = $oldAgentCwd

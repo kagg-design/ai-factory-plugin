@@ -267,6 +267,8 @@ public static class FakeClaude
         {
             string backgroundArgv = Env("CLAUDE_FACTORY_TEST_BACKGROUND_ARGV_FILE");
             if (!String.IsNullOrEmpty(backgroundArgv)) File.WriteAllLines(backgroundArgv, args, new UTF8Encoding(false));
+            string actorCapture = Env("CLAUDE_FACTORY_TEST_ORCHESTRATOR_ACTOR_FILE");
+            if (!String.IsNullOrEmpty(actorCapture)) File.WriteAllText(actorCapture, "actor=" + Env("CLAUDE_FACTORY_EVENT_ACTOR"), new UTF8Encoding(false));
             Increment(Env("CLAUDE_FACTORY_TEST_ORCHESTRATOR_LAUNCH_COUNT_FILE"));
             string mode = Env("CLAUDE_FACTORY_TEST_ORCHESTRATOR_LAUNCH_MODE");
             if (mode == "failure") { Console.Error.WriteLine("Synthetic launch failure"); return 1; }

@@ -124,7 +124,12 @@ function Invoke-FactoryWorkerLaunch {
                 'CLAUDE_FACTORY_REPOSITORY', 'CLAUDE_FACTORY_PLUGIN_ROOT', 'CLAUDE_FACTORY_PROMPT_PATH')) {
             $routing[$key] = $Environment[$key]
         }
+        $routing.CLAUDE_FACTORY_EVENT_ACTOR = 'worker'
         $baseArguments += @('--settings', (@{ env = $routing } | ConvertTo-Json -Compress))
+    } else {
+        # The daemon, not this client, supplies the session environment. Pin the
+        # event actor so ledger writes from the worker's tools and hooks are its own.
+        $baseArguments += @('--settings', (@{ env = @{ CLAUDE_FACTORY_EVENT_ACTOR = 'worker' } } | ConvertTo-Json -Compress))
     }
     $additionalArguments = @()
     $additionalPromptHash = $null

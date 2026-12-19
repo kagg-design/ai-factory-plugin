@@ -10,6 +10,20 @@
   home too, takes no lock and reports a broken project as an error entry. See
   `docs/status-json.md`.
 
+- Add an append-only NDJSON event log per factory under
+  `<projectData>/events`. Every committed ledger change emits versioned events
+  for task status transitions, questions asked and answered in pairs, manual
+  and automatic GO, and worker session start and end. Events carry a
+  per-project `seq` reserved in `state.json` (`eventSequence`), so a lost
+  event is a visible gap; a malformed or restored counter never fails the
+  write and continues after the log, so no number repeats; tasks that
+  predate the log get one `task.baseline`. Each entry point pins its actor;
+  orchestrators, the shared Codex app-server and the incident runner never
+  inherit their launcher's. Only changed tasks are diffed, size rotation
+  keeps order, lock-free readers return a consistent prefix or mark the
+  result incomplete, and a log failure never fails a transition. See
+  `docs/dev/FACTORY-EVENT-LOG.md`.
+
 - Add opt-in `factory init` profiles for generic, WordPress and Laravel
   projects, local handoff and team-owned PRs. Keep existing private
   configuration, legacy task modes and publication plan hashes unchanged.

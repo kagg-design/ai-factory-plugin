@@ -22,6 +22,8 @@ if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'factory-incidents.ps1')){. (
 if ($RuntimeHome) {
     $env:CLAUDE_FACTORY_HOME = [IO.Path]::GetFullPath($RuntimeHome)
 }
+# Ledger events from the scheduler loop and its children are factory actions.
+if ($Action -in @('run', 'tick')) { Set-FactoryEventActor -Actor factory }
 
 if ($null -ne $ProjectContext) {
     if ($Action -ne "status" -or -not (Test-FactorySamePath -Left ([string]$ProjectContext.repositoryRoot) -Right $Repository)) {

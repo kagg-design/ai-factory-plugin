@@ -9,6 +9,8 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "factory-common.ps1")
 . (Join-Path $PSScriptRoot "codex-runtime.ps1")
 . (Join-Path $PSScriptRoot "worker-event.ps1")
+# The operator resumes the worker here. The copied worker environment is for the Codex child only.
+Set-FactoryEventActor -Actor operator -ScriptOnly
 
 $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "project-context.ps1") -Repository $Repository -Initialize) | ConvertFrom-Json -DateKind String
 $config = Read-FactoryJson -Path $context.configPath

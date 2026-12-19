@@ -136,6 +136,11 @@ $sessionMutex = New-Object System.Threading.Mutex($false, "Local\ClaudeFactorySe
 $ownsMutex = $false
 $orchestratorEnvironmentWasSet = Test-Path Env:\CLAUDE_FACTORY_ORCHESTRATOR
 $previousOrchestratorEnvironment = [Environment]::GetEnvironmentVariable("CLAUDE_FACTORY_ORCHESTRATOR", "Process")
+# The launcher's own ledger writes keep its caller's actor. The orchestrators,
+# the shared Codex app-server and the scheduler it starts resolve their own.
+Set-FactoryEventActor -Actor (Get-FactoryEventActor) -ScriptOnly
+$previousEventActorEnvironment = [Environment]::GetEnvironmentVariable('CLAUDE_FACTORY_EVENT_ACTOR', 'Process')
+[Environment]::SetEnvironmentVariable('CLAUDE_FACTORY_EVENT_ACTOR', $null, 'Process')
 try {
     try {
         $ownsMutex = $sessionMutex.WaitOne(0)
@@ -396,6 +401,7 @@ try {
     } else {
         Remove-Item Env:\CLAUDE_FACTORY_ORCHESTRATOR -ErrorAction SilentlyContinue
     }
+    [Environment]::SetEnvironmentVariable('CLAUDE_FACTORY_EVENT_ACTOR', $previousEventActorEnvironment, 'Process')
     if ($ownsMutex) {
         try { $sessionMutex.ReleaseMutex() } catch {}
     }

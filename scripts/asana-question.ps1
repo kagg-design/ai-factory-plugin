@@ -13,6 +13,8 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'factory-common.ps1')
 . (Join-Path $PSScriptRoot 'asana-common.ps1')
+# Only a worker asks; its ROCK service and launcher children pin their own actor.
+Set-FactoryEventActor -Actor worker -ScriptOnly
 if ($TaskId -notmatch '^\d+$') { throw 'Asana question requires a numeric task GID.' }
 $context = & (Join-Path $PSScriptRoot 'project-context.ps1') -Repository $Repository | ConvertFrom-Json -DateKind String
 $config = Read-FactoryJson -Path $context.configPath

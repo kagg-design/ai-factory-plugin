@@ -8,6 +8,7 @@ if (-not (Get-Variable -Name FactoryStateMutexOwnership -Scope Global -ErrorActi
 }
 
 $script:FactoryUtf8NoBom = New-Object Text.UTF8Encoding($false)
+. (Join-Path $PSScriptRoot 'factory-events.ps1')
 
 function Get-FactoryFileVersion {
     param([Parameter(Mandatory = $true)][string]$Path)
@@ -389,6 +390,9 @@ function Write-FactoryJsonAtomic {
             Stop-FactoryStateWrite -Path $fullPath -Reason "The project mutex is not held by this thread."
         }
         Compact-FactoryLegacyDependencyErrors -State $Value -StatePath $fullPath
+        $previousLedger = if ([IO.File]::Exists($fullPath)) { Read-FactoryJson -Path $fullPath } else { $null }
+        # Events and their sequence numbers are reserved in the same replacement as the change.
+        $eventPlan = New-FactoryLedgerEventPlan -StatePath $fullPath -Previous $previousLedger -Current $Value -RemovedTaskIds $RemovedTaskIds
     }
     $temporaryPath = "$fullPath.$([Guid]::NewGuid().ToString('N')).tmp"
     $backupPath = if ($isState) { "$fullPath.previous.bak" } else { "$fullPath.$([Guid]::NewGuid().ToString('N')).bak" }
@@ -406,7 +410,7 @@ function Write-FactoryJsonAtomic {
                 Stop-FactoryStateWrite -Path $fullPath -Reason "The replacement is not a task ledger."
             }
             if ([IO.File]::Exists($fullPath)) {
-                $previous = Read-FactoryJson -Path $fullPath
+                $previous = if ($null -ne $previousLedger) { $previousLedger } else { Read-FactoryJson -Path $fullPath }
                 $newIds = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
                 foreach ($task in @($validated.tasks)) { [void]$newIds.Add([string]$task.id) }
                 $declaredIds = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
@@ -446,6 +450,8 @@ function Write-FactoryJsonAtomic {
             }
         }
         if (-not $replaced) { throw "Could not atomically replace '$fullPath'." }
+        # The ledger commit point: append the reserved events while the project mutex is still held.
+        if ($isState) { Write-FactoryLedgerTransitionEvents -Plan $eventPlan }
     } finally {
         if (Test-Path -LiteralPath $temporaryPath) {
             Remove-Item -LiteralPath $temporaryPath -Force
@@ -3377,6 +3383,7 @@ function New-FactoryWorkerEnvironment {
     $environment.CLAUDE_FACTORY_REPOSITORY = [string]$Context.repositoryRoot
     $environment.CLAUDE_FACTORY_PLUGIN_ROOT = [string]$Context.pluginRoot
     $environment.CLAUDE_FACTORY_HOME = [string]$Context.runtimeHome
+    $environment.CLAUDE_FACTORY_EVENT_ACTOR = 'worker'
     return $environment
 }
 

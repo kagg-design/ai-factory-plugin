@@ -1184,7 +1184,8 @@ function Start-FactoryIncidentService {
         if (Test-Path -LiteralPath $paths.service) { $saved=Read-FactoryJson $paths.service;if(Test-FactoryRecordedProcess $saved){return} }
         $arguments=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'incident-runner.ps1'),'-RuntimeHome',$RuntimeHome)
         $line=($arguments|ForEach-Object {ConvertTo-FactoryWindowsArgument ([string]$_)})-join ' '
-        $process=Start-Process -FilePath (Get-Command pwsh).Source -ArgumentList $line -WindowStyle Hidden -RedirectStandardOutput (Join-Path $paths.root 'service.stdout.log') -RedirectStandardError (Join-Path $paths.root 'service.stderr.log') -PassThru
+        # The runner outlives its caller, the scheduler or the CLI: it inherits no event actor.
+        $process=Invoke-FactoryWithoutEventActor {Start-Process -FilePath (Get-Command pwsh).Source -ArgumentList $line -WindowStyle Hidden -RedirectStandardOutput (Join-Path $paths.root 'service.stdout.log') -RedirectStandardError (Join-Path $paths.root 'service.stderr.log') -PassThru}
         Write-FactoryJsonAtomic $paths.service @{pid=$process.Id;processStartTimeUtc=$process.StartTime.ToUniversalTime().ToString('o')}
     } finally { Exit-FactoryMutex $mutex }
 }

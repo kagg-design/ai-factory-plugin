@@ -20,6 +20,8 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "factory-common.ps1")
 . (Join-Path $PSScriptRoot "codex-runtime.ps1")
+# A ROCK delivery is the ROCK orchestrator's decision unless it relays the operator's own text.
+if ($FromRock) { Set-FactoryEventActor -Actor $(if ($RockOperator) { 'operator' } else { 'orchestrator' }) -ScriptOnly }
 if (-not $ClaudeCommand) {
     $ClaudeCommand = if ($env:CLAUDE_FACTORY_CLAUDE_COMMAND) { $env:CLAUDE_FACTORY_CLAUDE_COMMAND } else { "claude" }
 }
@@ -139,6 +141,8 @@ try {
     if (-not $isSameQueuedAnswer) {
         Set-FactoryProperty -Target $task -Name "attempts" -Value (([int]$task.attempts) + 1)
         Set-FactoryProperty -Target $task -Name "attemptPrepared" -Value $true
+        # Marks a delivered answer for the event log; an idempotent repeat keeps it.
+        Set-FactoryProperty -Target $task -Name "answeredAt" -Value (Get-FactoryUtcTimestamp)
     }
     Set-FactoryProperty -Target $task -Name "answerHash" -Value $answerHash
     Set-FactoryProperty -Target $task -Name "backgroundSession" -Value $null
