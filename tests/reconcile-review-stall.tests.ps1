@@ -109,6 +109,46 @@ try {
         }
         $worker
     }
+    # Claude can rewrite a transcript without appending a message. The same
+    # old tool call may have finished, been interrupted, or still be running.
+    $callTime = [DateTime]::UtcNow.AddMinutes(-136).ToString('o')
+    $recent = [DateTime]::UtcNow.AddMinutes(-4).ToString('o')
+    $call = @{ type = 'assistant'; timestamp = $callTime; message = @{ content = @(@{ type = 'tool_use'; name = 'Bash'; id = 'tool-1' }) } }
+    $denied = @{ type = 'user'; timestamp = $callTime; message = @{ content = @(@{
+        type = 'tool_result'; tool_use_id = 'tool-1'; is_error = $true
+        content = "The user doesn't want to proceed with this tool use. The tool use was rejected. STOP what you are doing and wait for the user."
+    }) } }
+    $marker = @{ type = 'user'; timestamp = $callTime; rowSource = 'harness'; message = @{ content = @(
+        @{ type = 'text'; text = '[Request interrupted by user for tool use]' }
+    ) } }
+    $workers += foreach ($id in 'interrupted', 'rejected', 'marker', 'later', 'rewrite', 'inflight', 'saved-activity', 'silent-tool') {
+        $worker = New-StallTask $id 'running' 'working'
+        $session = $worker.backgroundSession
+        $session.sessionId = [guid]::NewGuid().ToString()
+        $path = Join-Path $project "$($session.sessionId).jsonl"
+        $rows = @($call)
+        if ($id -in @('interrupted', 'rejected', 'later')) { $rows += $denied }
+        if ($id -in @('interrupted', 'marker', 'later')) { $rows += $marker }
+        if ($id -eq 'later') { $rows += @{ type = 'assistant'; timestamp = $recent; message = @{ content = 'Continuing' } } }
+        if ($id -eq 'rewrite') {
+            $rows += @{ type = 'user'; timestamp = $callTime; message = @{ content = @(
+                @{ type = 'tool_result'; tool_use_id = 'tool-1'; content = 'Completed.' }
+            ) } }
+        }
+        $rows += @{ type = 'file-history-snapshot'; timestamp = Get-FactoryUtcTimestamp }
+        $rows | ForEach-Object { ConvertTo-Json $_ -Depth 8 -Compress } | Set-Content -LiteralPath $path
+        if ($id -notin @('inflight', 'silent-tool')) { $session.lastActivityAt = $recent }
+        if ($id -eq 'interrupted') {
+            Set-FactoryProperty $worker 'attempts' 2
+            $worker.reworkRequestedAt = $reworkTime
+            $worker.launchStartedAt = $session.startedAt = [DateTime]::UtcNow.AddMinutes(-145).ToString('o')
+            Write-FactoryJsonAtomic (Join-Path $context.eventsPath "$id/latest.json") ([pscustomobject]@{
+                sessionId = $session.sessionId; kind = 'plan'; capturedAt = $session.startedAt
+                transcriptPath = $path; lastAssistantMessage = 'Earlier plan'
+            })
+        } else { $worker.commit = $worker.workerResult = $worker.resultRecordedAt = $null }
+        $worker
+    }
     $previousId = [Guid]::NewGuid().ToString()
     $previousPath = Join-Path $project "$previousId.jsonl"
     [IO.File]::WriteAllText($previousPath, '{}')
@@ -124,7 +164,8 @@ try {
     try { Write-FactoryJsonAtomic -Path $context.statePath -Value $state }
     finally { Exit-FactoryMutex -Mutex $lock }
     $registryRows = (@($waiting, $reworkWorking, $reworkBlocked, $unvalidatedWait) + $workers) | ForEach-Object {
-        "launch`t$($_.backgroundSession.id)`t$repository`t$($_.backgroundSession.name)`t$($_.backgroundSession.state)`t$($_.backgroundSession.sessionId)"
+        $updated = if ($_.id -in @('inflight', 'rewrite')) { "`t0`t$recent" } else { '' }
+        "launch`t$($_.backgroundSession.id)`t$repository`t$($_.backgroundSession.name)`t$($_.backgroundSession.state)`t$($_.backgroundSession.sessionId)$updated"
     }
     [IO.File]::WriteAllLines($registry, [string[]]$registryRows)
 
@@ -132,6 +173,31 @@ try {
     Assert-ReviewStall ($LASTEXITCODE -eq 0) 'Review stall reconciliation failed.'
     $state = Read-FactoryJson -Path $context.statePath
     $tasks = $state.tasks
+    $inputEvents = @(Get-FactoryOperatorActionEvents $state (Read-FactoryJson $context.configPath) | Where-Object kind -eq 'awaiting-input')
+    foreach ($id in 'interrupted', 'rejected', 'marker') {
+        $worker = Get-FactoryTask $state $id
+        Assert-ReviewStall ($worker.status -eq 'awaiting-input' -and $worker.inSessionWaiting.kind -eq 'tool-interruption' -and
+            $worker.backgroundSession.lastActivityAt -eq $callTime) "Tool interruption left $id in $($worker.status): $($worker.error)"
+        Assert-ReviewStall (@($inputEvents | Where-Object { $_.taskId -eq $id -and $_.humanDecision -and -not $_.aiActionable -and
+            $_.reason -match "claude attach background-$id" -and $_.reason -match '/factory continue' }).Count -eq 1) "Missing human recovery notice for $id."
+    }
+    foreach ($id in 'rewrite', 'silent-tool') {
+        $worker = Get-FactoryTask $state $id
+        Assert-ReviewStall ($worker.status -eq 'failed' -and $worker.error -eq "stalled, no activity since $callTime") "A rewrite concealed the stall of $id."
+    }
+    foreach ($id in 'inflight', 'saved-activity', 'later') {
+        $worker = Get-FactoryTask $state $id
+        Assert-ReviewStall ($worker.status -eq 'running' -and $worker.backgroundSession.lastActivityAt -eq $recent) "Wrong activity for $id. $($worker.error)"
+    }
+    $status = & pwsh -NoProfile -File (Join-Path $PluginRoot 'factory.ps1') status awaiting-input -Repository $repository -ClaudeCommand $fakeClaude -NoReconcile | Out-String
+    Assert-ReviewStall ($LASTEXITCODE -eq 0 -and $status -match 'waiting for operator' -and $status -notmatch '/ working|factory answer' -and
+        $status -match 'claude attach background-interrupted' -and $status -match '/factory continue') 'Status omitted the interrupted session recovery commands.'
+    $chat = & pwsh -NoProfile -File (Join-Path $PluginRoot 'factory.ps1') chat interrupted -Repository $repository -ClaudeCommand $fakeClaude -NoReconcile | Out-String
+    Assert-ReviewStall ($LASTEXITCODE -eq 0 -and $chat -match 'claude attach background-interrupted' -and $chat -match '/factory continue') 'Chat lost the exact recovery commands.'
+    $markerSession = (Get-FactoryTask $state 'marker').backgroundSession.sessionId
+    Add-Content $registry "launch`tbackground-marker`t$repository`tworker-marker`tworking`tother-session"
+    $interrupted = Get-FactoryTask $state 'interrupted'
+    $null = Publish-FactoryWorkerReply $context $interrupted $interrupted.backgroundSession.sessionId -Prompt '/factory continue'
     foreach ($id in @('active', 'working', 'committing')) {
         $worker = Get-FactoryTask $state $id
         Assert-ReviewStall ($worker.status -eq 'running') "Recent activity did not protect $id from timeout: $($worker.error)"
@@ -195,6 +261,10 @@ try {
     $reconcile = Join-Path $PluginRoot 'scripts/reconcile-worker-sessions.ps1'
     $null = & $reconcile -Repository $repository -ProjectContext $context -ClaudeCommand $fakeClaude
     $state = Read-FactoryJson $context.statePath
+    $interrupted = Get-FactoryTask $state 'interrupted'
+    Assert-ReviewStall ($interrupted.status -eq 'awaiting-input' -and $interrupted.inSessionWaiting.kind -eq 'tool-interruption') 'A working row, old plan or unverified prompt displaced the interruption.'
+    Assert-ReviewStall ((Get-FactoryTask $state 'marker').backgroundSession.sessionId -eq $markerSession) 'A reused background ID rebound an interrupted session.'
+    $continued = Publish-FactoryWorkerReply $context $interrupted $interrupted.backgroundSession.sessionId -Source UserPromptExpansion -CommandName factory -Prompt '/factory continue'
     foreach ($id in $cases) {
         $task = Get-FactoryTask $state $id
         Assert-ReviewStall ($task.status -eq 'blocked') "Detector did not block $id."
@@ -249,6 +319,10 @@ try {
     foreach ($pass in 1, 2) {
         $run = & $reconcile -Repository $repository -ProjectContext $context -ClaudeCommand $fakeClaude | ConvertFrom-Json
         $saved = Read-FactoryJson $context.statePath
+        $resumed = Get-FactoryTask $saved 'interrupted'
+        Assert-ReviewStall ($resumed.status -eq 'running' -and $resumed.inSessionReply.messageId -eq $continued.messageId -and
+            $resumed.backgroundSession.lastActivityAt -eq $continued.capturedAt -and -not $resumed.inSessionWaiting -and
+            $resumed.attempts -eq 2 -and $resumed.commit -eq $commit -and $resumed.backgroundSession.sessionId -eq $continued.sessionId) "Interruption replayed or lost the rework on pass $pass."
         foreach ($id in $cases) {
             $task = Get-FactoryTask $saved $id
             $original = Get-FactoryTask $state $id

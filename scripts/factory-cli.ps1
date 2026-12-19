@@ -308,14 +308,20 @@ function Get-CliSessionInfo {
     if (-not $id) {
         $id = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $session -Name "sessionId")
     }
+    $sessionState = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $session -Name "state") -Fallback "unknown"
+    $attach = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $session -Name "attachCommand")
+    if ($sessionState -in @('working', 'blocked') -and (Test-FactoryToolInterruptionWait $Task)) {
+        $sessionState = 'waiting for operator'
+        if (-not $attach) { $attach = "claude attach $id" }
+    }
     return [pscustomobject]@{
         Exists = [bool]$id
         Runtime = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $session -Name "runtime") -Fallback "claude"
         Id = $id
         ShortId = Get-CliShortId -Value $id
         Name = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $session -Name "name")
-        State = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $session -Name "state") -Fallback "unknown"
-        AttachCommand = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $session -Name "attachCommand")
+        State = $sessionState
+        AttachCommand = $attach
     }
 }
 
@@ -511,7 +517,7 @@ function Get-CliNextAction {
     $alternative = ""
     if (Test-FactoryTaskMergeGatePending -Task $Task) { return [pscustomobject]@{ Primary = "factory merge $id --yes"; Alternative = ''; Prompt = $prompt; ReviewBase = $reviewBase } }
     if ($null -ne $asanaQuestion -and $status -in @("blocked", "held", "awaiting-input")) { $alternative = "" }
-    elseif ($status -eq "awaiting-input") { $alternative = "$prompt answer $id --text `"...`"" }
+    elseif ($status -eq "awaiting-input" -and -not (Test-FactoryToolInterruptionWait $Task)) { $alternative = "$prompt answer $id --text `"...`"" }
     elseif ($status -eq "awaiting-review" -and -not $reviewSessionActive) {
         $review = Get-CliProperty -InputObject $Task -Name "review"
         $reviewVerdict = [string](Get-CliProperty -InputObject $review -Name "verdict")
@@ -1199,6 +1205,7 @@ function Write-CliChat {
         $attachCommand = $session.AttachCommand
         if (-not $attachCommand) { $attachCommand = if ($session.Runtime -eq 'google') { "factory inspect $TaskId" } elseif ($session.Runtime -eq "codex") { "codex resume --include-non-interactive --all" } else { "claude attach $($session.ShortId)" } }
         Add-CliInspectLine -Lines $lines -Text "PowerShell: $attachCommand"
+        if (Test-FactoryToolInterruptionWait $task) { Add-CliInspectLine -Lines $lines -Text "In the worker chat: /factory continue <answer>" }
         Add-CliInspectLine -Lines $lines -Text "Orchestrator: /factory chat $TaskId"
     } else {
         Add-CliInspectLine -Lines $lines -Text "Session: none; there is nothing to attach."

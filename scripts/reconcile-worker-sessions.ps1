@@ -234,6 +234,7 @@ try {
         $expectedBackgroundId = [string](Get-FactoryNestedValue -Target $task.backgroundSession -Name "id" -Default "")
         $expectedSessionId = [string](Get-FactoryNestedValue -Target $task.backgroundSession -Name "sessionId" -Default "")
         $expectedName = [string](Get-FactoryNestedValue -Target $task.backgroundSession -Name "name" -Default "")
+        $waitingForTool = Test-FactoryToolInterruptionWait $task
         if ($sessionRuntime -eq 'google') {
             $sessionRow = Get-FactoryGoogleSessionSnapshot $task.backgroundSession
             $googleSessionsSeen++
@@ -347,8 +348,8 @@ try {
             if (
                 $null -ne $sessionRow.PSObject.Properties["sessionId"] -and [string]$sessionRow.sessionId -and
                 $rowMatchesBackgroundId -and
-                # A reused background ID cannot rebind a blocked conversation.
-                ($before -ne 'blocked' -or -not $storedSessionId -or $rowMatchesStoredSessionId)
+                # A reused background ID cannot rebind a waiting conversation.
+                (($before -ne 'blocked' -and -not $waitingForTool) -or -not $storedSessionId -or $rowMatchesStoredSessionId)
             ) {
                 Set-FactoryProperty -Target $task.backgroundSession -Name "sessionId" -Value ([string]$sessionRow.sessionId)
             }
@@ -404,6 +405,12 @@ try {
             $null -ne $latestEvent.PSObject.Properties["sessionId"] -and
             [string]$latestEvent.sessionId -eq $expectedEventSessionId
         )
+        # A previous Stop must not replace the more recent interruption on
+        # the next poll. New plan/result events still follow normal handling.
+        if ($latestEventIsCurrent -and $waitingForTool -and $latestEvent.kind -in @('plan', 'invalid-marker') -and
+            -not (Test-FactoryEventTimeAfter $latestEvent.capturedAt $task.inSessionWaiting.capturedAt)) {
+            $latestEventIsCurrent = $false
+        }
         $invalidMarkerIsCurrent = (
             $latestEventIsCurrent -and
             [string](Get-FactoryNestedValue -Target $latestEvent -Name "kind" -Default "") -eq "invalid-marker"
@@ -412,12 +419,15 @@ try {
             Set-FactoryProperty -Target $task.backgroundSession -Name "transcriptPath" -Value ([string]$latestEvent.transcriptPath)
             Set-FactoryProperty -Target $task.backgroundSession -Name "lastAssistantMessage" -Value ([string]$latestEvent.lastAssistantMessage)
         }
+        $toolInterruptionAt = $null
         if (-not $WorkerStopTaskId -and ($before -in @('starting', 'planning', 'running') -or
             ($before -eq 'awaiting-review' -and -not $hasCompletedResult)) -and
             [string](Get-FactoryNestedValue $task.backgroundSession 'state') -in @('working', 'blocked')) {
             $activityRow = if ($sessionRuntime -ne 'claude' -or ($null -ne $sessionRow -and $rowIsAuthoritative)) { $sessionRow }
             $activity = Get-FactoryWorkerActivity -Task $task -SessionRow $activityRow -RepositoryRoot $context.repositoryRoot `
-                -Event $(if ($latestEventIsCurrent) { $latestEvent } else { $null })
+                -Event $(if ($latestEventIsCurrent) { $latestEvent } else { $null }) -ToolInterruptionAt ([ref]$toolInterruptionAt)
+            if ($toolInterruptionAt -and ($before -eq 'awaiting-review' -or -not $expectedEventSessionId -or
+                (Test-FactoryTaskHasCurrentWorkerResult $task))) { $toolInterruptionAt = $null }
             if ($trackBlockedActivity) {
                 # Agent View can stay blocked across tool calls. Advance the wait
                 # to real activity, never to the time of this poll.
@@ -433,7 +443,7 @@ try {
                     $metadataChanged = $true
                 }
                 $hours = [Math]::Max(0.01, [double](Get-FactoryNestedValue $config 'stallHours' 2))
-                if (([DateTime]::UtcNow - $activity.ToUniversalTime()).TotalHours -ge $hours) {
+                if (-not $toolInterruptionAt -and ([DateTime]::UtcNow - $activity.ToUniversalTime()).TotalHours -ge $hours) {
                     $reason = "stalled, no activity since $($activity.ToUniversalTime().ToString('o'))"
                     Set-FactoryProperty -Target $task -Name 'status' -Value 'failed'
                     Set-FactoryProperty -Target $task -Name 'error' -Value $reason
@@ -812,6 +822,15 @@ try {
                 Set-FactoryProperty -Target $task -Name "workerEventWarning" -Value $eventWarning
                 $metadataChanged = $true
             }
+        } elseif ($toolInterruptionAt) {
+            # A rejected tool can end the turn without a Stop hook while
+            # Agent View still reports working. Keep this attempt attachable.
+            Set-FactoryProperty $task 'status' 'awaiting-input'
+            Set-FactoryProperty $task 'error' "Tool use interrupted. Run claude attach $expectedBackgroundId then /factory continue <answer>."
+            Set-FactoryProperty $task 'inSessionWaiting' ([pscustomobject]@{
+                kind = 'tool-interruption'; capturedAt = ConvertTo-FactoryRoundtripTimestamp $toolInterruptionAt
+                sessionId = $expectedEventSessionId; backgroundId = $expectedBackgroundId; attempt = Get-FactoryNestedValue $task 'attempts' 1
+            })
         } elseif ($resultWasRejected -and $latestKind -eq 'result') {
             # The current event requires a correction, even if the runtime
             # briefly reports a finished turn before delivery.
@@ -931,7 +950,7 @@ try {
                 Set-FactoryProperty $task 'error' "$($correction.message) The Codex continuation ended without a new result. Open factory chat $taskId to continue the same session. $($sessionRow.error)"
             }
         }
-        if ([string]$task.status -in @("awaiting-input", "blocked") -and $latestEventIsCurrent) {
+        if ([string]$task.status -in @("awaiting-input", "blocked") -and $latestEventIsCurrent -and -not $toolInterruptionAt) {
             $waitingKind = [string]$latestEvent.kind
             # An earlier plan must not replace a later runtime timeout.
             if (($task.status -eq 'awaiting-input' -and $waitingKind -in @("plan", "invalid-marker")) -or

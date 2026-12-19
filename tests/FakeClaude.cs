@@ -56,6 +56,7 @@ public static class FakeClaude
         public bool HasPid;
         public string TranscriptPath;
         public long StartedAt;
+        public string UpdatedAt;
     }
 
     private static void AppendEvent(string operation, params string[] values)
@@ -105,6 +106,7 @@ public static class FakeClaude
                         : (id == "test1234" ? "live-transcript" : id + "-transcript")
                 };
                 if (fields.Length > 6) Int64.TryParse(fields[6], out rows[id].StartedAt);
+                if (fields.Length > 7) rows[id].UpdatedAt = fields[7];
             }
             else if (operation == "stop" && rows.ContainsKey(id))
             {
@@ -133,6 +135,7 @@ public static class FakeClaude
             row.TranscriptPath = Path.Combine(transcripts, row.SessionId + ".jsonl");
         string status = String.IsNullOrEmpty(row.Status) ? row.State : row.Status;
         string pid = row.HasPid ? "\"pid\":4242," : "";
+        string updated = String.IsNullOrEmpty(row.UpdatedAt) ? "" : ",\"updatedAt\":\"" + Json(row.UpdatedAt) + "\"";
         string transcript = String.IsNullOrEmpty(row.TranscriptPath) ? "" :
             ",\"transcriptPath\":\"" + Json(row.TranscriptPath) + "\",\"lastAssistantMessage\":\"live\"";
         string permission = row.Id == Env("CLAUDE_FACTORY_TEST_PERMISSION_PROMPT_ID") && row.State == "blocked"
@@ -142,7 +145,7 @@ public static class FakeClaude
         return "{" + pid + "\"id\":\"" + Json(row.Id) + "\",\"sessionId\":\"" +
             Json(row.SessionId) + "\",\"state\":\"" + Json(row.State) +
             "\",\"status\":\"" + Json(status) + "\",\"kind\":\"background\",\"name\":\"" +
-            Json(row.Name) + "\",\"cwd\":\"" + Json(row.Cwd) + "\",\"startedAt\":" + row.StartedAt + transcript + permission + "}";
+            Json(row.Name) + "\",\"cwd\":\"" + Json(row.Cwd) + "\",\"startedAt\":" + row.StartedAt + updated + transcript + permission + "}";
     }
 
     public static int Main(string[] args)

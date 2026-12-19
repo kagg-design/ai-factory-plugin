@@ -649,6 +649,17 @@ function Get-FactoryReplyAfterWait {
     return $reply
 }
 
+function Test-FactoryToolInterruptionWait {
+    param($Task)
+
+    if ((Get-FactoryNestedValue $Task 'status') -ne 'awaiting-input') { return $false }
+    $wait = Get-FactoryNestedValue $Task 'inSessionWaiting'
+    $session = Get-FactoryNestedValue $Task 'backgroundSession'
+    return (Get-FactoryNestedValue $wait 'kind') -eq 'tool-interruption' -and (Get-FactoryNestedValue $wait 'sessionId') -and
+        (Get-FactoryNestedValue $session 'runtime' 'claude') -eq 'claude' -and
+        $wait.sessionId -ceq (Get-FactoryNestedValue $session 'sessionId')
+}
+
 function Resume-FactoryTaskFromInSessionReply {
     # Caller owns the project state mutex. Only a detector-created wait can
     # end on runtime evidence alone. A working row is never operator input.
@@ -701,7 +712,8 @@ function Resume-FactoryTaskFromInSessionReply {
     if (-not $waitingTime.success) { return $false }
     $runtimeWait = $fromStatus -eq 'blocked' -and (Get-FactoryNestedValue $session 'runtime' 'claude') -eq 'claude' -and
         (($waitingKind -eq 'blocked-timeout' -and $timeout) -or ($waitingKind -eq 'permission-prompt' -and $exhausted))
-    if ($runtimeWait) {
+    $toolWait = Test-FactoryToolInterruptionWait $Task
+    if ($runtimeWait -or $toolWait) {
         # Older detector records have the conversation UUID and timestamp,
         # but no attempt number. The wait must belong to this launch.
         $attempt = Get-FactoryNestedValue $Task 'attempts' 1
@@ -723,6 +735,8 @@ function Resume-FactoryTaskFromInSessionReply {
         ($fromStatus -eq "blocked" -and $waitingKind -notin @("result", "blocked-timeout"))) { return $false }
 
     $reply = Get-FactoryReplyAfterWait $Task $directory $waitingTime.value
+    # Agent View can still say working after rejection. Only a verified
+    # reply can end a tool interruption, including on a delivered rework.
     if (-not $reply -and -not $runtimeWait) { return $false }
     $cutoff = if ($reply) { ConvertTo-FactoryUtcDateTime $reply.capturedAt } else { $waitingTime.value }
     # A later Stop supersedes the wait or reply.
@@ -757,16 +771,16 @@ function Resume-FactoryTaskFromInSessionReply {
     $rowSessionId = [string](Get-FactoryNestedValue -Target $SessionRow -Name "sessionId")
     if (($rowId -ne [string]$session.id -and $rowSessionId -ne $sessionId) -or
         ($rowSessionId -and $rowSessionId -ne $sessionId)) { return $false }
-    if ($runtimeWait) {
+    if ($runtimeWait -or $toolWait) {
         $rowState = Get-FactoryNestedValue $SessionRow 'state' (Get-FactoryNestedValue $SessionRow 'status')
         $cwd = Get-FactoryNestedValue $SessionRow 'cwd'
         $worktree = Get-FactoryNestedValue $Task 'worktree'
         # A verified answer can precede Agent View catching up on a timeout.
         # A permission prompt must actually clear before retiring its recovery.
-        $answeredTimeout = $reply -and $waitingKind -eq 'blocked-timeout' -and $rowState -eq 'blocked'
+        $answeredWait = $reply -and ($waitingKind -eq 'blocked-timeout' -or $toolWait) -and $rowState -eq 'blocked'
         if (-not $rowId -or $rowId -cne $session.id -or $rowSessionId -cne $sessionId -or
             ($cwd -and (-not $worktree -or -not (Test-FactorySamePath $cwd $worktree))) -or
-            ($rowState -ne 'working' -and -not $answeredTimeout) -or
+            ($rowState -ne 'working' -and -not $answeredWait) -or
             (Get-FactoryNestedValue $SessionRow 'status') -in @('stopped','failed','done')) { return $false }
         Set-FactoryProperty $session 'state' $rowState
         if ($rowState -eq 'working') {
@@ -1064,7 +1078,8 @@ function Get-FactoryOperatorActionEvents {
             $events.Add([pscustomobject][ordered]@{
                 kind = "awaiting-input"; taskId = $taskId; title = $title; status = $status
                 audience = "human"; aiActionable = $false; humanDecision = $true; includeInDefaultWait = $true
-                reason = "Worker needs operator input."; occurredAt = $occurredAt; command = "factory chat $taskId"
+                reason = if (Test-FactoryToolInterruptionWait $task) { $task.error } else { "Worker needs operator input." }
+                occurredAt = $occurredAt; command = "factory chat $taskId"
             })
         } elseif ($status -eq "awaiting-review" -and -not (Test-FactoryTaskHasActiveSession -Task $task)) {
             if (Test-FactoryPendingReview $task) { continue }

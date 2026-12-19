@@ -133,17 +133,65 @@ function Save-FactoryGateProperty {
     Set-FactoryProperty -Target $Task -Name $Name -Value $Value
 }
 
+function Get-FactoryClaudeTranscriptActivity {
+    param([string]$Path, [string]$SessionId)
+
+    # Reconciliation holds the state lock. Read only the tail, sharing the
+    # file with Claude, and ignore a partial row at either end of the read.
+    try {
+        $stream = [IO.File]::Open($Path, 'Open', 'Read', [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try {
+            $length = $stream.Length
+            $buffer = [byte[]]::new([Math]::Min($length, 512KB))
+            $stream.Position = $length - $buffer.Length
+            $stream.ReadExactly($buffer, 0, $buffer.Length)
+        } finally { $stream.Dispose() }
+    } catch { return }
+    $lines = [Text.Encoding]::UTF8.GetString($buffer).Split("`n")
+    $first = if ($length -gt $buffer.Length) { 1 } else { 0 }
+    for ($i = $lines.Length - 1; $i -ge $first; $i--) {
+        if (-not $lines[$i].Trim()) { continue }
+        try { $row = ConvertFrom-Json -InputObject $lines[$i] -AsHashtable -DateKind String -NoEnumerate -ErrorAction Stop }
+        catch { continue }
+        if ($row -isnot [Collections.IDictionary] -or $row['type'] -notin @('assistant', 'user') -or
+            $row['message'] -isnot [Collections.IDictionary] -or $row['isSidechain'] -or
+            ($row['sessionId'] -and $SessionId -and $row['sessionId'] -ne $SessionId)) { continue }
+
+        $interrupted = $inFlight = $false
+        foreach ($block in @($row['message']['content'])) {
+            $kind = if ($block -is [Collections.IDictionary]) { $block['type'] }
+            if ($row['type'] -eq 'assistant') {
+                if ($kind -eq 'tool_use') { $inFlight = $true }
+            } elseif ($kind -eq 'tool_result' -and $block['is_error'] -ne $false) {
+                foreach ($part in @($block['content'])) {
+                    $text = if ($part -is [string]) { $part } elseif ($part -is [Collections.IDictionary]) { $part['text'] }
+                    if ($text -match "^The user doesn't want to proceed with this tool use\b") { $interrupted = $true }
+                }
+            } else {
+                $text = if ($block -is [string]) { $block } elseif ($kind -eq 'text') { $block['text'] }
+                if ($text -is [string] -and $text.Trim() -ceq '[Request interrupted by user for tool use]') { $interrupted = $true }
+            }
+        }
+        if ($row['isMeta'] -and -not $interrupted) { continue }
+        # A later turn supersedes any earlier rejection or outstanding call.
+        $time = ConvertFrom-FactoryRoundtripTimestamp $row['timestamp']
+        if (-not $time.success) { return }
+        return [pscustomobject]@{ time = $time.value; interrupted = $interrupted; inFlight = $inFlight }
+    }
+}
+
 function Get-FactoryWorkerActivity {
-    param($Task, $SessionRow = $null, $Event = $null, [string]$RepositoryRoot = '')
+    param($Task, $SessionRow = $null, $Event = $null, [string]$RepositoryRoot = '', [ref]$ToolInterruptionAt)
+    if ($null -ne $ToolInterruptionAt) { $ToolInterruptionAt.Value = $null }
     $times = New-Object Collections.Generic.List[DateTime]
     $session = Get-FactoryNestedValue -Target $Task -Name 'backgroundSession'
     foreach ($value in @((Get-FactoryNestedValue $Task 'launchStartedAt'), (Get-FactoryNestedValue $session 'startedAt'),
-        (Get-FactoryNestedValue $session 'lastActivityAt'), (Get-FactoryNestedValue $SessionRow 'updatedAt'),
-        (Get-FactoryNestedValue $SessionRow 'lastActivityAt'), (Get-FactoryNestedValue $Event 'capturedAt'))) {
+        (Get-FactoryNestedValue $Event 'capturedAt'))) {
         $parsed = ConvertFrom-FactoryRoundtripTimestamp -Value $value
         if ($parsed.success) { $times.Add($parsed.value) }
     }
     $paths = @((Get-FactoryNestedValue $session 'transcriptPath'), (Get-FactoryNestedValue $SessionRow 'transcriptPath'))
+    $message = $null
     if ((Get-FactoryNestedValue $session 'runtime' 'claude') -eq 'claude') {
         # Before the first Stop, Agent View may omit the transcript. Probe only
         # this UUID in the worker's Claude project, never a sibling attempt.
@@ -154,6 +202,22 @@ function Get-FactoryWorkerActivity {
             $project = $worktree.TrimEnd('\', '/') -replace '[^a-zA-Z0-9]', '-'
             $paths += [IO.Path]::Combine($root, 'projects', $project, "$sessionId.jsonl")
         }
+        foreach ($path in ($paths | Select-Object -Unique)) {
+            if (-not [IO.File]::Exists($path)) { continue }
+            $candidate = Get-FactoryClaudeTranscriptActivity $path $sessionId
+            if ($candidate -and (-not $message -or $candidate.time -gt $message.time)) { $message = $candidate }
+        }
+        if ($message) {
+            $times.Add($message.time)
+            $paths = @()
+            # A verified continuation can precede the next transcript write.
+            $reply = Get-FactoryNestedValue $Task 'inSessionReply'
+            if ($sessionId -and (Get-FactoryNestedValue $reply 'sessionId') -ceq $sessionId -and
+                (Get-FactoryNestedValue $reply 'attempt') -eq (Get-FactoryNestedValue $Task 'attempts' 1)) {
+                $answered = ConvertFrom-FactoryRoundtripTimestamp (Get-FactoryNestedValue $reply 'capturedAt')
+                if ($answered.success) { $times.Add($answered.value) }
+            }
+        }
         # A commit advances the worker's own branch log even when transcript
         # writes lag. Avoid spawning Git under the reconciliation mutex.
         $branch = [string](Get-FactoryNestedValue $Task 'branch')
@@ -162,9 +226,22 @@ function Get-FactoryWorkerActivity {
             $paths += [IO.Path]::Combine($RepositoryRoot, '.git', 'logs/refs/heads', $branch)
         }
     }
+    # Agent View and saved activity can mirror a rewrite. During a long tool
+    # call they are still needed: Claude writes no result until it returns.
+    if (-not $message -or $message.inFlight) {
+        foreach ($value in @((Get-FactoryNestedValue $session 'lastActivityAt'), (Get-FactoryNestedValue $SessionRow 'updatedAt'),
+            (Get-FactoryNestedValue $SessionRow 'lastActivityAt'))) {
+            $parsed = ConvertFrom-FactoryRoundtripTimestamp -Value $value
+            if ($parsed.success) { $times.Add($parsed.value) }
+        }
+    }
     foreach ($path in $paths) {
         if ([IO.File]::Exists($path)) { $times.Add([IO.File]::GetLastWriteTimeUtc($path)) }
     }
     if (-not $times.Count) { return $null }
-    return ($times | Sort-Object -Descending | Select-Object -First 1)
+    $activity = $times | Sort-Object -Descending | Select-Object -First 1
+    if ($null -ne $ToolInterruptionAt -and $message -and $message.interrupted -and $message.time -eq $activity) {
+        $ToolInterruptionAt.Value = $message.time
+    }
+    return $activity
 }
