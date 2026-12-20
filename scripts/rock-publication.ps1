@@ -6,6 +6,11 @@ function Test-FactoryRockCoordinatorPublication {
     return [bool](Get-FactoryNestedValue (Get-FactoryNestedValue $Configuration.direct 'publication') 'enabled' $false)
 }
 
+function Get-FactoryRockPublicationFactsHash {
+    param([bool]$Paused, [object[]]$Facts)
+    return Get-FactoryTextSha256 ([ordered]@{paused=$Paused;facts=$Facts} | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 15 -Compress)
+}
+
 function Get-FactoryRockPublicationFacts {
     param($Configuration, [string]$EpicGid, [string]$TaskId = '')
     $goal = Get-FactoryRockOrchestrator $Configuration $EpicGid
@@ -36,10 +41,34 @@ function Get-FactoryRockPublicationFacts {
                 error = [string](Get-FactoryNestedValue $view 'error')
             }
         }
-        $hash = Get-FactoryTextSha256 ([ordered]@{paused=$factoryPaused;facts=$facts} | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 15 -Compress)
+        $hash = Get-FactoryRockPublicationFactsHash $factoryPaused $facts
         $groups += [pscustomobject]@{ repository = $repository; paused=$factoryPaused; factsHash = $hash; facts = $facts }
     }
     return $groups
+}
+
+function Test-FactoryRockCommentFactsCurrent {
+    param($Proposed, $Current)
+    # Facts are sorted by task ID. Replay only active worker transitions
+    # against the original hash so every other field (including pause, run,
+    # commit and publication evidence) must still match the reviewed snapshot.
+    $active = @('queued', 'starting', 'planning', 'running', 'awaiting-input', 'syncing', 'awaiting-review', 'approved', 'integrating', 'production', 'pr-checks')
+    $facts = @($Current.facts)
+    if ($facts.Count -ne @($Proposed.facts).Count) { return $false }
+    for ($i = 0; $i -lt $facts.Count; $i++) {
+        $before = $Proposed.facts[$i]
+        $after = $facts[$i]
+        if ($before.status -ceq $after.status) { continue }
+        if ($before.status -cnotin $active -or $after.status -cnotin $active) { return $false }
+        $facts[$i] = $after.PSObject.Copy()
+        $facts[$i].status = $before.status
+        # Enqueue assigns the run ID. Starting its first worker consumes
+        # attempt one, while a retry or replacement run needs fresh review.
+        if ($before.status -ceq 'queued' -and $before.attempts -eq 0 -and $after.attempts -eq 1) {
+            $facts[$i].attempts = 0
+        }
+    }
+    return (Get-FactoryRockPublicationFactsHash $Current.paused $facts) -ceq $Proposed.factsHash
 }
 
 function Set-FactoryRockPublicationProposal {
@@ -70,6 +99,10 @@ function Test-FactoryRockPublicationCurrent {
         $match = @($current | Where-Object { Test-FactorySamePath ([string]$_.repository) ([string]$factory.repository) })
         if ($match.Count -ne 1) { return $false }
         if ([string]$match[0].factsHash -cne [string]$factory.factsHash) {
+            if ($Item.kind -eq 'comment') {
+                if (-not (Test-FactoryRockCommentFactsCurrent $factory $match[0])) { return $false }
+                continue
+            }
             # Native Taken is the same board projection throughout one forward
             # worker lifecycle. Preserve the attestation only when the raw
             # status is the sole changed fact; pause, run and all other evidence

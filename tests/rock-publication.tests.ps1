@@ -112,6 +112,46 @@ try{
     Assert-Publication ($racing.published -eq 1 -and -not @($racing.errors).Count -and $racingItem.status -eq 'published' -and -not $racingItem.needsVerification) 'Coordinator blocked a posted comment after facts moved before readback.'
     $a.commit=$head;Set-PublicationTasks $one @($a)
 
+    # A peer can progress while a review is open, and a queued worker can
+    # launch before the coordinator consumes the approved comment.
+    $queued=[pscustomobject]@{id='501';title='UI work';status='queued';attempts=0;runId='ui-dispatch';commit=''}
+    $peer=[pscustomobject]@{id='601';title='Profile work';status='running';attempts=1;runId='profile-dispatch';commit=''}
+    Set-PublicationTasks $one @($queued);Set-PublicationTasks $two @($peer)
+    $dispatchId=Add-FactoryRockBrowserItem $rock '100' 'dispatch' -Text 'Two tasks dispatched.'
+    foreach($ctx in $contexts){
+        $request=@(Get-FactoryRockPublicationReviews $rock $ctx.repositoryRoot|Where-Object id -eq $dispatchId)[0]
+        Write-FactoryJsonAtomic $reviewFile @{id=$dispatchId;revision=$request.revision;factsHash=$request.factsHash;decision='approve'}
+        if($ctx -eq $two){$peer.status='awaiting-review';Set-PublicationTasks $two @($peer)}
+        $approval=Submit-FactoryRockPublicationReview $rock $ctx $reviewFile
+    }
+    Assert-Publication ($approval.approved -and $approval.revision -eq 1) 'Progress during review invalidated the original comment revision.'
+    $pendingDispatch=@(Get-FactoryRockBrowserItems $rock|Where-Object id -eq $dispatchId)[0]
+    $queued.status='running';$queued.attempts=1;Set-PublicationTasks $one @($queued)
+    foreach($ctx in $contexts){
+        $edges=@(Get-FactoryRockAttentionEvents $ctx (Read-FactoryJson $ctx.configPath)|Where-Object kind -eq 'rock-publication-review')
+        Assert-Publication ($edges.Count -eq 0) 'A worker launch requested another comment review.'
+    }
+    $posts=[Collections.Generic.List[string]]::new()
+    $publish={param($configuration,$item) $posts.Add($item.text);[pscustomobject]@{url=$item.url;observedText=$item.text}}
+    $first=Invoke-FactoryRockPublication $rock '100' -PublisherInvoker $publish
+    $second=Invoke-FactoryRockPublication $rock '100' -PublisherInvoker $publish
+    $dispatch=@(Get-FactoryRockBrowserItems $rock|Where-Object id -eq $dispatchId)[0]
+    Assert-Publication ($first.published -eq 1 -and $second.published -eq 0 -and $posts.Count -eq 1 -and $posts[0] -ceq $request.text -and
+        $dispatch.status -eq 'published' -and $dispatch.publication.revision -eq 1) 'The approved dispatch comment was not published exactly once on its original revision.'
+
+    # Check the same pending approval against material changes at either factory.
+    foreach($status in 'done','failed','rejected','held','blocked'){
+        $peer.status=$status;Set-PublicationTasks $two @($peer)
+        Assert-Publication (-not (Test-FactoryRockPublicationCurrent $rock $pendingDispatch)) "A $status task retained the dispatch review."
+    }
+    $peer.status='integrating';Set-FactoryProperty $peer 'integration' ([pscustomobject]@{status='published'})
+    Set-PublicationTasks $two @($peer)
+    Assert-Publication (-not (Test-FactoryRockPublicationCurrent $rock $pendingDispatch)) 'A new publication inherited the dispatch review.'
+    $peer.status='running';$peer.integration=$null;Set-PublicationTasks $two @($peer)
+    $queued.attempts=2;Set-PublicationTasks $one @($queued)
+    Assert-Publication (-not (Test-FactoryRockPublicationCurrent $rock $pendingDispatch)) 'A later attempt inherited the dispatch review.'
+    Set-PublicationTasks $one @($a);Set-PublicationTasks $two @($b)
+
     # The existing ROCK Asana adapter is guarded independently of model prose.
     $guardId=Add-FactoryRockBrowserItem $rock '100' 'guarded-publication' -Text 'Verified code milestone; no deployment assertion.'
     foreach($ctx in $contexts){$request=@(Get-FactoryRockPublicationReviews $rock $ctx.repositoryRoot|Where-Object id -eq $guardId)[0];Write-FactoryJsonAtomic $reviewFile @{id=$guardId;revision=$request.revision;factsHash=$request.factsHash;decision='approve'};$null=Submit-FactoryRockPublicationReview $rock $ctx $reviewFile}
