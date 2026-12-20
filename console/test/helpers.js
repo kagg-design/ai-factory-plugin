@@ -10,9 +10,9 @@ import { fixture } from './fixtures.js';
 export { event, fixture } from './fixtures.js';
 
 // Sources over fixture data. Every call is recorded so a test can check what was read.
-export function fakeSources({ status = fixture('status-v1.json'), events = {}, conversation = fixture('sessions-problems.json'), probe } = {}) {
+export function fakeSources({ status = fixture('status-v1.json'), events = {}, conversation = fixture('sessions-problems.json'), probe, metrics = null } = {}) {
     const calls = [];
-    const state = { status, events, conversation, probe: probe ?? { projects: {}, homes: {} } };
+    const state = { status, events, conversation, probe: probe ?? { projects: {}, homes: {} }, metrics };
     return {
         calls, state,
         async readStatus() { calls.push(['status']); if (state.status instanceof Error) throw state.status; return structuredClone(state.status); },
@@ -28,6 +28,12 @@ export function fakeSources({ status = fixture('status-v1.json'), events = {}, c
         async reconcile({ repositoryPath }) { calls.push(['reconcile', repositoryPath]); },
         async readConversation(args) { calls.push(['sessions', args]); return structuredClone(state.conversation); },
         async probe(args) { calls.push(['probe', args]); return structuredClone(state.probe); },
+        // The report itself is computed in PowerShell (tests/factory-event-metrics.tests.ps1).
+        async readMetrics(args) {
+            calls.push(['metrics', structuredClone(args)]);
+            if (state.metrics instanceof Error) throw state.metrics;
+            return structuredClone(state.metrics ?? { schemaVersion: 1, weeks: args.weeks, factories: args.projects.map((project) => ({ projectId: project.projectId, error: project.error ?? null })) });
+        },
         close() {},
     };
 }

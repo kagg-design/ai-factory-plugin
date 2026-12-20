@@ -53,7 +53,8 @@ function TaskRow({ projectId, task, group, now, open, onToggle, refreshKey }) {
 }
 
 // The factory screen: status, the event log read state and its tasks by state.
-export default function FactoryDetail({ projectId, status, readState, eventsVersion, onBack }) {
+// Its metrics are at #/metrics/<id>.
+export default function FactoryDetail({ projectId, status, readState, eventsVersion, onBack, onMetrics }) {
     const { value: detail, error } = useRefetched(`/api/factories/${encodeURIComponent(projectId)}`, eventsVersion);
     const [openTask, setOpenTask] = useState(null);
     const now = useNow();
@@ -65,7 +66,10 @@ export default function FactoryDetail({ projectId, status, readState, eventsVers
     const events = readState ?? detail?.events ?? null;
     return (
         <div className="space-y-4">
-            <SecondaryButton onClick={onBack}>Back</SecondaryButton>
+            <div className="flex gap-2">
+                <SecondaryButton onClick={onBack}>Back</SecondaryButton>
+                <SecondaryButton onClick={onMetrics}>Metrics</SecondaryButton>
+            </div>
             <StatusBanner status={status} />
             {error && <GapBanner tone="danger" title="The factory could not be read">{error}</GapBanner>}
             {project && !project.ok && <GapBanner tone="danger" title="The factory state is unreadable">{project.error?.message}</GapBanner>}

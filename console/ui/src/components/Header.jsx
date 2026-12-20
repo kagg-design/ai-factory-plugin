@@ -32,7 +32,7 @@ const CONNECTION = {
     offline: { label: 'Reconnecting', dot: 'bg-danger', text: 'text-danger' },
 };
 
-export default function Header({ connection, onHome }) {
+export default function Header({ connection, onHome, onMetrics, metricsActive = false }) {
     const state = CONNECTION[connection] ?? CONNECTION.connecting;
     return (
         <nav className="sticky top-0 z-30 border-b border-border bg-background pt-[env(safe-area-inset-top)]">
@@ -42,6 +42,10 @@ export default function Header({ connection, onHome }) {
                     <span className="truncate">Factory console</span>
                 </button>
                 <span className="flex-1" />
+                <button type="button" onClick={onMetrics} aria-current={metricsActive ? 'page' : undefined}
+                    className={`rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors hover:bg-muted focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${metricsActive ? 'text-primary' : 'text-muted-foreground hover:text-foreground'}`}>
+                    Metrics
+                </button>
                 <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${state.text}`} role="status" aria-live="polite">
                     <span className={`h-2 w-2 rounded-full ${state.dot}`} aria-hidden="true" />
                     {state.label}

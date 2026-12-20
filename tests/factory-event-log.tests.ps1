@@ -156,9 +156,23 @@ try {
     $active = [string](Get-FactoryEventLogPaths -ProjectData $truncated).active
     [IO.File]::AppendAllText($active, '{"schemaVersion":1,"eventId":"partial","taskId":"cut","ty', $script:FactoryUtf8NoBom)
     Assert-EventLog (@(Read-FactoryEvents -ProjectData $truncated).Count -eq 2) 'A truncated last line was not ignored.'
+    $cut = Read-FactoryEvents -ProjectData $truncated -Detailed
+    Assert-EventLog ($cut.complete -and $cut.skipped.partial -eq 1 -and $cut.skipped.invalid -eq 0) "A partial last line was not counted: $($cut.skipped | ConvertTo-Json -Compress)"
     $null = Write-FactoryEvents -ProjectData $truncated -Events @(New-EventLogFixtureEvent 'cut' 3)
     $afterCut = @(Read-FactoryEvents -ProjectData $truncated)
     Assert-EventLog ((@($afterCut | ForEach-Object { [int]$_.data.seq }) -join ',') -eq '1,2,3') 'An append after a partial line was merged into it.'
+    # The terminated partial line, a line that is not JSON and one without an eventId are unreadable.
+    [IO.File]::AppendAllText($active, "not json`n{`"schemaVersion`":1,`"taskId`":`"cut`"}`n", $script:FactoryUtf8NoBom)
+    $unreadable = Read-FactoryEvents -ProjectData $truncated -Detailed
+    Assert-EventLog ($unreadable.events.Count -eq 3 -and $unreadable.skipped.invalid -eq 3 -and $unreadable.skipped.partial -eq 0) "Unreadable lines were not counted: $($unreadable.skipped | ConvertTo-Json -Compress)"
+    $quiet = Read-FactoryEvents -ProjectData $rotation -Detailed
+    Assert-EventLog ($quiet.skipped.invalid -eq 0 -and $quiet.skipped.partial -eq 0) 'A clean log reported skipped lines.'
+    # A segment rotated with an unterminated last line is never written again: that line is unreadable, not in progress.
+    $cutPaths = Get-FactoryEventLogPaths -ProjectData $truncated
+    [IO.File]::AppendAllText($active, '{"schemaVersion":1,"eventId":"torn","ty', $script:FactoryUtf8NoBom)
+    [IO.File]::Move($active, (Join-Path ([string]$cutPaths.directory) 'factory-events.000001.ndjson'))
+    $torn = Read-FactoryEvents -ProjectData $truncated -Detailed
+    Assert-EventLog ($torn.complete -and $torn.events.Count -eq 3 -and $torn.skipped.invalid -eq 4 -and $torn.skipped.partial -eq 0) "A torn rotated segment was counted as a write in progress: $($torn.skipped | ConvertTo-Json -Compress)"
 
     # Write failures and lock timeouts warn and return instead of throwing.
     $broken = Join-Path $fixtureRoot 'broken'

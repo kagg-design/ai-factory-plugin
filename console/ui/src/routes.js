@@ -57,5 +57,5 @@ export const paths = {
     factory: (projectId) => `#/factory/${id(projectId)}`,
     conversation: (projectId, taskId) => `#/factory/${id(projectId)}/task/${id(taskId)}/conversation`,
     inbox: (projectId, taskId) => (projectId && taskId ? `#/inbox?task=${id(projectId)}/${id(taskId)}` : '#/inbox'),
-    metrics: () => '#/metrics',
+    metrics: (projectId) => (projectId ? `#/metrics/${id(projectId)}` : '#/metrics'),
 };

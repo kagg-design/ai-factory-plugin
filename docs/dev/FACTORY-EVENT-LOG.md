@@ -213,8 +213,13 @@ segments read so far are returned: a consistent prefix, marked incomplete.
 Segments are numbered from 1 without gaps, so a skipped or vanished number,
 including a missing first segment, also makes the result incomplete; it is
 then not a prefix, because the events after the gap are still returned.
-`-Detailed` returns `{ events, complete, passes }`; the plain call returns the
-events and writes a warning when incomplete.
+`-Detailed` returns `{ events, complete, passes, skipped }`; the plain call
+returns the events and writes a warning when incomplete. `skipped` counts the
+lines left out of the result: `invalid`, a complete line that is not JSON or
+has no `eventId`, or the unterminated last line of a rotated segment, which is
+never written again; and `partial`, an unterminated last line of the active
+file, which is usually a write still in progress. Duplicates of an `eventId`
+are not counted.
 
 `Get-FactoryReplayedTaskStatuses -Events <events>` folds events, baselines
 included, into the last status per task. Replaying a whole log yields the
@@ -225,8 +230,8 @@ task statuses of the ledger.
 - `tests/factory-event-log.tests.ps1`: concurrent writers in separate
   processes; readers racing writers and rotations, where every read must be
   a gap-free prefix per writer; rotation order and size; a missing segment;
-  an open reader during appends and rotation; truncated lines; write failure
-  and lock timeout.
+  an open reader during appends and rotation; truncated and unreadable lines
+  and their counts; write failure and lock timeout.
 - `tests/factory-event-ledger.tests.ps1`: no diff for unchanged tasks; a held
   log lock costs the ledger commit at most the short wait; plans and invalid
   markers ask nothing; message, blocked-result and ROCK questions are asked

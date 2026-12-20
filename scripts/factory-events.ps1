@@ -108,7 +108,12 @@ function Write-FactoryEvents {
 }
 
 function Read-FactoryEventLogFile {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    <#
+    The complete lines of one log file. A partial last line is dropped and
+    counted in -Statistics.partial, or in .invalid with -Rotated: a rotated
+    segment is never written again, so its unterminated line stays broken.
+    #>
+    param([Parameter(Mandatory = $true)][string]$Path, [hashtable]$Statistics = $null, [switch]$Rotated)
 
     $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
     $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
@@ -119,18 +124,21 @@ function Read-FactoryEventLogFile {
     } finally { $stream.Dispose() }
     $lines = $text.Split("`n")
     # The final element is empty after a complete line, or a partial write otherwise.
+    if ($null -ne $Statistics -and $lines[-1].Trim()) { if ($Rotated) { $Statistics.invalid++ } else { $Statistics.partial++ } }
     return @($lines | Select-Object -First ([Math]::Max(0, $lines.Count - 1)))
 }
 
 function Add-FactoryEventLogLines {
-    param([Collections.Generic.List[object]]$Events, [Collections.Generic.HashSet[string]]$Seen, [string[]]$Lines, [string]$TaskId)
+    param([Collections.Generic.List[object]]$Events, [Collections.Generic.HashSet[string]]$Seen, [string[]]$Lines, [string]$TaskId, [hashtable]$Statistics = $null)
 
     foreach ($line in $Lines) {
         $json = $line.TrimEnd("`r")
         if (-not $json.Trim()) { continue }
-        try { $event = $json | ConvertFrom-Json -DateKind String } catch { continue }
+        # A line that is not a JSON object with an eventId is unreadable; it is counted, never returned.
+        try { $event = $json | ConvertFrom-Json -DateKind String } catch { if ($null -ne $Statistics) { $Statistics.invalid++ }; continue }
         $eventId = [string](Get-FactoryNestedValue -Target $event -Name 'eventId' -Default '')
-        if (-not $eventId -or -not $Seen.Add($eventId)) { continue }
+        if (-not $eventId) { if ($null -ne $Statistics) { $Statistics.invalid++ }; continue }
+        if (-not $Seen.Add($eventId)) { continue }
         if ($TaskId -and [string](Get-FactoryNestedValue -Target $event -Name 'taskId' -Default '') -cne $TaskId) { continue }
         $Events.Add($event)
     }
@@ -145,7 +153,10 @@ function Read-FactoryEvents {
     returned and the result is marked incomplete. Segments are numbered from 1
     without gaps: a missing number, the first included, also marks it
     incomplete, and the events after the gap are still returned.
-    -Detailed returns { events, complete, passes }, otherwise a warning is written.
+    -Detailed returns { events, complete, passes, skipped }, otherwise a warning
+    is written. skipped counts the lines left out: invalid (not JSON, or no
+    eventId, or an unterminated last line of a rotated segment) and partial
+    (an unterminated last line of the active file, usually a write in progress).
     #>
     param([Parameter(Mandatory = $true)][string]$ProjectData, [string]$TaskId = '', [switch]$Detailed, [int]$MaxPasses = 50)
 
@@ -156,22 +167,26 @@ function Read-FactoryEvents {
     $complete = $false
     $missingSegment = $false
     $pass = 0
+    $skipped = @{ invalid = 0; partial = 0 }
     while (-not $complete -and $pass -lt $MaxPasses) {
         $pass++
         foreach ($segment in @(Get-FactoryEventLogSegments -Paths $paths)) {
             if ([long]$segment.number -le $lastSegment) { continue }
             # The factory never deletes segments; a vanished or skipped number, 1 included, is a gap.
             if ([long]$segment.number -ne $lastSegment + 1) { $missingSegment = $true }
-            try { Add-FactoryEventLogLines $events $seen (Read-FactoryEventLogFile -Path ([string]$segment.path)) $TaskId }
+            try { Add-FactoryEventLogLines $events $seen (Read-FactoryEventLogFile -Path ([string]$segment.path) -Statistics $skipped -Rotated) $TaskId $skipped }
             catch [IO.FileNotFoundException] { $missingSegment = $true }
             $lastSegment = [long]$segment.number
         }
         $active = @()
-        try { $active = Read-FactoryEventLogFile -Path ([string]$paths.active) }
+        # The active file counts only on the pass that keeps it, and so do its skipped lines.
+        $activeSkipped = @{ invalid = 0; partial = 0 }
+        try { $active = Read-FactoryEventLogFile -Path ([string]$paths.active) -Statistics $activeSkipped }
         catch [IO.FileNotFoundException] {} catch [IO.DirectoryNotFoundException] {}
         $newest = @(Get-FactoryEventLogSegments -Paths $paths | Select-Object -Last 1)
         if ($newest.Count -eq 0 -or [long]$newest[0].number -le $lastSegment) {
-            Add-FactoryEventLogLines $events $seen $active $TaskId
+            Add-FactoryEventLogLines $events $seen $active $TaskId $activeSkipped
+            $skipped.invalid += $activeSkipped.invalid; $skipped.partial += $activeSkipped.partial
             $complete = $true
         }
     }
@@ -179,7 +194,10 @@ function Read-FactoryEvents {
     if (-not $complete -and -not $Detailed) {
         Write-Warning "Factory event log read is incomplete after $pass pass(es); returning the consistent prefix."
     }
-    if ($Detailed) { return [pscustomobject]@{ events = $events.ToArray(); complete = $complete; passes = $pass } }
+    if ($Detailed) {
+        return [pscustomobject]@{ events = $events.ToArray(); complete = $complete; passes = $pass
+            skipped = [pscustomobject]@{ invalid = [int]$skipped.invalid; partial = [int]$skipped.partial } }
+    }
     return $events.ToArray()
 }
 

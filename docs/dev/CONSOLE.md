@@ -6,9 +6,9 @@ factory commands report, holds no factory lock, writes no factory state and is
 not needed by any factory or scheduler. Stopping it, or a crash, changes
 nothing for them.
 
-It has the service, its read API and live stream, the factories overview and
-the factory screen with its tasks by state, and the gap, error and
-disconnection banners. The conversation and metrics screens, answers, GO and
+It has the service, its read API and live stream, the factories overview,
+the factory screen with its tasks by state, the metrics page, and the gap,
+error and disconnection banners. The conversation screens, answers, GO and
 the inbox are separate work. Access from a phone is not part
 of it either: the service accepts direct requests from this machine only.
 
@@ -79,17 +79,19 @@ browser ──HTTP/SSE──▶ console/server (Node, 127.0.0.1 only)
                          ├─ factory status --json --all           (pwsh child)
                          ├─ factory status -Repository <repo>     (pwsh child, reconcile)
                          ├─ factory sessions <task> --limit/--offset
-                         └─ scripts/console-bridge.ps1            (one long-lived pwsh)
-                               ├─ Read-FactoryEvents -Detailed [-TaskId]
-                               ├─ Get-FactoryReplayedTaskStatuses
-                               └─ probe: file metadata of state.json and the event log
+                         ├─ scripts/console-bridge.ps1            (long-lived pwsh: live reads)
+                         │     ├─ Read-FactoryEvents -Detailed [-TaskId]
+                         │     ├─ Get-FactoryReplayedTaskStatuses
+                         │     └─ probe: file metadata of state.json and the event log
+                         └─ scripts/console-bridge.ps1            (second long-lived pwsh: metrics)
+                               └─ Get-FactoryEventMetricsReport over each factory's kept read
 ```
 
 | Path | Role |
 | --- | --- |
 | `scripts/console-control.ps1` | `start`, `stop`, `status` and the command parser. |
 | `scripts/console-autostart.ps1`, `scripts/console-logon.vbs` | The logon task. |
-| `scripts/console-bridge.ps1` | The read bridge: one JSON request per line on stdin, one answer per line on stdout. |
+| `scripts/console-bridge.ps1` | The read bridge: one JSON request per line on stdin, one answer per line on stdout. The console runs two, one for metrics. |
 | `console/server/main.js` | Entry point. |
 | `console/server/app.js` | HTTP routes, static files, security headers. |
 | `console/server/identity.js` | The request identity hook. |
@@ -164,6 +166,14 @@ The service reads factory data only through these, and nothing else:
      before are each a gap entry. Events without `seq` are not counted.
    - A task's page shows the gaps of the whole log that fall inside the task's
      own `seq` range: a lost event can belong to any task.
+   - Metrics: a second bridge, so a slow metrics read never holds up the
+     probe and the event reads, reads each factory's whole log and computes
+     the weekly report with `Get-FactoryEventMetricsReport`
+     ([FACTORY-METRICS.md](FACTORY-METRICS.md)). It keeps each factory's read
+     and reads the log again only when its fingerprint (the one the probe
+     takes) has changed. It always computes 26 weeks, and a request gets the
+     last `weeks` of them. The status document only names the factories and
+     gives the ledger statuses of unfinished tasks for the replay check.
 3. **Sessions**: `factory status -Repository <repo>` first, because
    `factory sessions` does not reconcile, then
    `factory sessions -Target:<task-id> --limit N --offset N -Repository:<repo>`
@@ -192,11 +202,20 @@ All routes answer JSON with `Cache-Control: no-store`. Errors have the form
 | `GET /api/factories/<projectId>` | `{ status, project, events, history }`. `events` has `complete`, `passes`, `gaps`, `error`, `count`, `lastSeq`, `readAt`, `replayedStatuses` and the 50 most recent events. `history` has one entry per task of the event log, newest activity first, at most 100: `taskId`, `status` (replayed from its `task.*` events, `removed` after `task.removed`), `lastType`, `firstAt`, `lastAt`, `lastSeq`, `count`. 404 when the factory is not in the status document. |
 | `GET /api/factories/<projectId>/tasks/<taskId>/events` | `events`, `complete`, `passes`, `error`, `replayedStatus`, `projectComplete`, `projectGaps`, `gapsInTaskRange`. |
 | `GET /api/factories/<projectId>/tasks/<taskId>/conversation?offset=0&limit=100` | `{ conversation, problems, reconcile, error }`. `conversation` is the `factory sessions` document; `limit` is 1-1000 and `offset` 0-2147483647. 404 when the task is not in the status document. |
+| `GET /api/metrics?weeks=8` | `{ status, scope: "all", projectId: null, report, error }`: the weekly report of every factory in the status document and their total ([FACTORY-METRICS.md](FACTORY-METRICS.md)). `weeks` is 1-26. `report` is `null` with `error.kind = "metrics-read"` when the bridge failed, and `null` without an error when the status document itself is unusable (see `status.error`). |
+| `GET /api/factories/<projectId>/metrics?weeks=8` | The same for one factory (`scope: "factory"`). 404 when the factory is not in the status document. |
 | `GET /api/stream` | The event stream, below. |
 | `POST /api/console/shutdown` | Used by `factory console stop`; needs the `X-Console-Token` header from `console.json`. |
 
 A task ID outside the pattern in [Child processes](#child-processes) is
-refused with 400 (`error.kind = "task-id"`) on both task routes.
+refused with 400 (`error.kind = "task-id"`) on both task routes. On the
+metrics routes, a factory ID that does not match
+`^[A-Za-z0-9][A-Za-z0-9._-]*$` (at most 200 characters) is refused with 400
+(`project-id`), and a `weeks` value that is not a whole number from 1 to 26
+with 400 (`weeks`), before anything is read. Concurrent metrics requests share
+one bridge read, whatever their `weeks`; a result is reused until a factory's
+event log or the status document changes or 60 seconds pass, and a failed
+read is not reused.
 
 The API is read-only: any other method is refused with 405. Future actions
 must call existing factory CLI commands and nothing else; answers, GO and inbox
@@ -291,7 +310,15 @@ the header, and is set before the first paint.
   shows its age and the time since its last change, and links to its
   questions (`#/inbox?task=<projectId>/<taskId>`) and its conversation
   (`#/factory/<projectId>/task/<taskId>/conversation`). Expanded, it shows its
-  event history with the gaps of the log inside its range.
+  event history with the gaps of the log inside its range. Its Metrics button
+  opens the factory's weeks.
+- **Metrics** (`#/metrics`, `Metrics.jsx`): the fixed board baseline with its
+  source and period, then the current UTC week in total and per factory:
+  tasks done, creation and pickup to done, the operator wait by kind, the share
+  done without operator input, failures and escaped defects (`not recorded`).
+  Each factory opens its weeks (`#/metrics/<projectId>`). The gaps that can
+  affect a week are listed right below its measures. The page does not update
+  live; Refresh reads again. The header links to it.
 - **Live**: every `events` message for the open factory refetches its screen
   and its open task, each one request at a time, so an older answer never
   overwrites a newer one. When the browser gives up on the stream, the page
@@ -306,8 +333,9 @@ the header, and is set before the first paint.
   (`/factory/:a` and `/factory/:b`), make `buildTable` throw when the page
   loads, so the console shows nothing until one is renamed; the build does
   not check it. A hash no screen has shows a short notice. `paths` in
-  `console/ui/src/routes.js` builds the links, also to the inbox,
-  conversation and metrics screens before they exist.
+  `console/ui/src/routes.js` builds the links, also to the inbox and
+  conversation screens before they exist; `paths.metrics(projectId)` opens
+  one factory's metrics (`screens/factory-metrics.jsx`).
 - **Gap banner** (`GapBanner.jsx`): every unknown schema, stale status,
   incomplete event read, `seq` gap and session problem is listed, never
   collapsed into a number.
@@ -371,7 +399,13 @@ The build fails while the lock file holds any host but the npm registry.
   over fixture status JSON, including an unknown schema and a failed read;
   event logs with gaps, reordering and incomplete reads; session pages with
   missing, rejected, unreadable, unscoped, partial-line and unindexed cases;
-  the read bridge against a real log with a missing segment and a partial line;
+  the read bridge against a real log with a missing segment and a partial line,
+  also through the metrics operation, which keeps an unchanged log's read and
+  reads a changed one again; probes and event reads answered while a slow
+  metrics read runs in its own bridge; the metrics routes (`metrics.test.js`):
+  `weeks` and factory ID validation, unknown factories, GET-only and the
+  identity refusals, the shared and refreshed read, weeks sliced from one
+  26-week read, a failed read;
   server-sent delivery, change-driven polling, reconnect replay and resync;
   a new task event reaching a subscriber within 5 seconds at the shipped
   intervals while the status read is held back; event reads that do not wait

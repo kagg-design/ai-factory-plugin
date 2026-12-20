@@ -8,6 +8,7 @@ const table = buildTable([
     { name: 'conversation', pattern: '/factory/:projectId/task/:taskId/conversation' },
     { name: 'inbox', pattern: '/inbox' },
     { name: 'metrics', pattern: '/metrics' },
+    { name: 'metrics-factory', pattern: '/metrics/:projectId' },
 ]);
 const match = (hash) => {
     const found = matchRoute(table, hash);
@@ -27,6 +28,7 @@ test('screens of other tasks register without taking each other\'s hashes', () =
     assert.equal(paths.inbox('example-0a1b2c3d', 'T-42'), '#/inbox?task=example-0a1b2c3d/T-42');
     assert.deepEqual(match(paths.inbox('example-0a1b2c3d', 'T-42')), { name: 'inbox', params: {}, query: { task: 'example-0a1b2c3d/T-42' } });
     assert.deepEqual(match(paths.metrics()), { name: 'metrics', params: {}, query: {} });
+    assert.deepEqual(match(paths.metrics('a b')), { name: 'metrics-factory', params: { projectId: 'a b' }, query: {} });
     assert.equal(match('#/factory/example/task/T-42'), null, 'a partial path is no screen');
     assert.equal(match('#/factory/%E0%A4%A'), null, 'a malformed escape is no screen');
     assert.equal(match('#/nowhere'), null);

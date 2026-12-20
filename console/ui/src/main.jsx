@@ -48,7 +48,7 @@ function App() {
     const Screen = match?.route.component ?? Unknown;
     return (
         <div className="flex min-h-screen flex-col bg-app-background">
-            <Header connection={live.connection} onHome={() => navigate(paths.overview())} />
+            <Header connection={live.connection} onHome={() => navigate(paths.overview())} onMetrics={() => navigate(paths.metrics())} metricsActive={match?.route.name.startsWith('metrics') ?? false} />
             <main className="mx-auto w-full max-w-3xl flex-1 space-y-4 px-4 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-6">
                 <StaleNotice connection={live.connection} lastMessageAt={live.lastMessageAt} />
                 <Screen key={match?.route.name ?? 'unknown'} live={live} params={match?.params ?? {}} query={match?.query ?? {}} navigate={navigate} />

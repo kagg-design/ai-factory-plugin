@@ -180,7 +180,7 @@ Copied `.env*` files blank `blankEnvKeys`: `ASANA_ACCESS_TOKEN`, `ACCESS_*`,
 `*_API_KEY` by default. `APP_KEY` and `DB_*` remain intact. Logs contain blanked
 key names only. This applies to worker, hook-created and pipeline worktrees.
 
-## Escaped-defect metrics
+## Metrics
 
 ```powershell
 .\factory-metrics.ps1 -Repository C:\path\to\your-app -DryRun
@@ -188,47 +188,23 @@ key names only. This applies to worker, hook-created and pipeline worktrees.
 .\install-factory-metrics-task.ps1 -Repository C:\path\to\your-app
 ```
 
+`factory-metrics.ps1` no longer reads Asana. Since the Factory field was
+retired it reads the factory event log only: no Factory field, Asana search,
+stories or TAKEN/DONE/QUESTION/FAILED comments, and `metricsSeeds` and
+`metricsReporterNames` are not read. The measures, the fixed baseline and
+the gaps are described in [FACTORY-METRICS.md](dev/FACTORY-METRICS.md); the
+console shows the same report at `#/metrics`. The event log has no
+escaped-defect signal, so escaped defects are reported as not recorded.
+
 The installer registers Monday 09:00 local with `-Post`, using the current
-PowerShell 7.6+ executable and the logged-in user's environment PAT. Run the installer once
-for the shared board, using the factory config whose `metricsTaskGid` should
-receive the report. The shipped `metricsTaskGid` is empty. It does not run the report
-while installing. Both scripts are deterministic PowerShell with no AI calls.
-
-Metrics search every Factory-valued task, including completed tasks, discover
-the Type=Bug option at startup, and read comments for timing/count metrics.
-Asana search uses a created-at cursor, with project-list pagination for full
-timestamp buckets ([API contract](https://developers.asana.com/reference/searchtasksforworkspace)).
-Bug descriptions use `Escaped-from: <Done gids>`,
-`Found-in: verification|ci|stage|prod|external`, and optional `Regression: yes`.
-Lines override optional `metricsSeeds` in the repository's private factory
-config. Each seed maps a bug GID to `[originDoneGid, foundIn]`; the shipped
-mapping is empty. Existing installations that relied on historical seeds must
-copy those mappings into private config before updating. Reporter-tagged bugs
-whose reporter is in `metricsReporterNames` and that lack origins
-are counted as unknown and listed for repair. Invalid origins and malformed
-lines are diagnosed without stopping the report.
-
-Reports live under the selected factory's private state directory:
-`metrics/<repo>/escaped-defects.csv`, `weekly.csv`, `latest.md`, plus `_all`.
-Each defect counts once in every origin project and once in totals. Fallback
-defects use the bug's repo because their origins are unknown. New repos appear
-on the first report that sees one of their tasks.
-
-Window boundaries are inclusive UTC. Done uses `completed_at`; defects use the
-bug's `created_at`. Escape rate is the share of the period's Done cohort with a
-defect found by Until; defects/Done divides defects found in the period by that
-cohort. Cycle time uses the latest TAKEN/DONE pair per completed task;
-transitional tasks without both are excluded and counted. Medians and p90 use
-linear interpolation. Failed-now and FAILED-comment counts are displayed
-separately because they can overlap; weekly `failed` is their sum. Time to find
-uses each valid bug/origin pair. Reports use current board fields with timestamp
-cutoffs; the API does not reconstruct historical Factory field values.
-
-`-Post` appends one weekly row per project and posts exactly one
-`[factory-metrics]` comment, containing all projects and totals. An empty
-`metricsTaskGid` skips posting. Without `-Post`, files are refreshed without a
-weekly row or comment. `-DryRun` only prints, including when combined with
-`-Post`: no files, initialization, state or Asana writes.
+PowerShell 7.6+ executable and the logged-in user's environment. `-Post`
+appends one row to `metrics/event-log/weekly.csv` under the factory's private
+state directory and, when the factory config sets `metricsTaskGid`, posts the
+summary as one `[factory-metrics]` comment there; the shipped
+`metricsTaskGid` is empty. Without `-Post`, `latest.md` and `latest.json` are
+refreshed without a weekly row or comment. `-DryRun` only prints, including
+when combined with `-Post`: no files, initialization, state or Asana writes.
+Both scripts are deterministic PowerShell with no AI calls.
 
 The factory starts one rock launcher after Question, Done, or Failed. The
 launcher chooses orchestrators from the task's Asana dependents. Factory

@@ -42,6 +42,9 @@ export function statusFingerprint(document) {
 }
 
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export function isProjectId(value) {
+    return typeof value === 'string' && value.length <= 200 && PROJECT_ID.test(value);
+}
 
 // The project data directory named by a status entry: <runtimeHome>/projects/<projectId>.
 export function projectDataPath(project) {

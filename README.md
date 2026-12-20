@@ -24,8 +24,8 @@ without Asana, AI normalization, or an intermediate JSON file.
 Optional [Asana quality gates and metrics](docs/ASANA-INTEGRATION.md) add
 repository routing, security checks before publication, exact-SHA merge
 confirmation, redacted worktree environment copies, stall handling,
-and per-project escaped-defect reports. Native `factory add <asana-link>` uses
-the environment PAT; `factory-metrics.ps1 -DryRun` previews metrics safely.
+and weekly metrics from the factory event log. Native `factory add <asana-link>`
+uses the environment PAT; `factory-metrics.ps1 -DryRun` previews metrics safely.
 
 The plugin is loaded only for a dedicated factory session. It is never copied
 into the target repository and does not change the repository's `.claude`
@@ -85,8 +85,8 @@ tracked `rock-cycle.json` and restore it as a private file after the update.
 Existing files using the former `igorGid` key still load.
 The command `factory`, task IDs, runtime directory name `ClaudeFactory`, and
 existing session names retain their previous values for compatibility.
-Historical escaped-defect mappings must be copied to private `metricsSeeds`
-and `metricsReporterNames` before upgrading an installation that uses them.
+`metricsSeeds` and `metricsReporterNames` still load but are no longer read:
+`factory-metrics.ps1` reads the event log, which records no escaped defects.
 For existing Asana integrations, configure `asana.operatorGid` before
 resuming comment-based approvals and answers. Without that ID, comments are
 not treated as operator decisions; terminal approval remains available.

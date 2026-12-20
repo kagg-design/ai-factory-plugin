@@ -4,7 +4,6 @@ param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PluginRoot 'scripts\factory-common.ps1')
 . (Join-Path $PluginRoot 'scripts\quality-gates.ps1')
-. (Join-Path $PluginRoot 'scripts\metrics-common.ps1')
 function Assert-Quality { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('factory-quality-' + [Guid]::NewGuid().ToString('N'))
 $repository = Join-Path $root 'exampleapp'
@@ -223,38 +222,9 @@ try {
         Assert-Quality (-not [bool](Get-FactoryTask (Read-FactoryJson $context.statePath) $id).asanaMode) "Manual launch entered the legacy Factory-field transport for $field task $id."
     }
     $config.repo = 'exampleapp'; Write-FactoryJsonAtomic $context.configPath $config
-    $seeds = Get-FactoryMetricsSeeds -Config $config
-    $fixture = @(); $ordinal = 0
-    foreach ($id in $seeds.Keys) {
-        $ordinal++; $notes = if ($ordinal -eq 1) { "Repo: org/example-profiles`nOrigin" } else { 'Origin' }
-        $fixture += New-MetricTask $seeds[$id][0] $notes
-        $fixture += New-MetricTask $id -Factory $config.asana.fields.taken -Bug $true
-    }
-    1..24 | ForEach-Object { $fixture += New-MetricTask ([string](9000 + $_)) }
-    $report = @(Get-FactoryMetrics $config $fixture @{} 'bug-option' ([DateTime]'2026-10-12Z') ([DateTime]'2026-10-19T10:05:00Z'))
-    $total = @($report | Where-Object { $_.repo -eq '_all' })[0]
-    Assert-Quality ($total.all.done -eq 29 -and $total.all.escaped -eq 5 -and $total.all.byFound.verification -eq 4 -and $total.all.byFound.external -eq 1) 'Historical seeded metrics acceptance failed.'
-    Assert-Quality ($report.Count -eq 3 -and $total.all.missingCycle -eq 29) 'Per-project totals or transitional cycle exclusions failed.'
-    $originA = [string]$fixture[0].gid; $originB = [string]$fixture[2].gid
-    $fixture[1].notes = "Escaped-from: $originB`nFound-in: ci`nRegression: yes"
-    $fixture += New-MetricTask '8001' -Factory $config.asana.fields.failed -Bug $true -Reporter 'alpha-orchestrator'
-    $fixture += New-MetricTask '8002' -Notes 'Escaped-from: bad data' -Factory $config.asana.fields.taken -Bug $true
-    $fixture += New-MetricTask '8003' -Notes "Escaped-from: $originA, $originB`nFound-in: prod" -Factory $config.asana.fields.taken -Bug $true
-    $fixture += New-MetricTask '8004' -Notes "Escaped-from: 999999`nFound-in: stage" -Factory $config.asana.fields.taken -Bug $true
-    $timings = @{}; $timings[$originA] = @(
-        [pscustomobject]@{ gid = '1'; created_at = '2026-10-18T08:00:00Z'; text = 'TAKEN (factory): start'; resource_subtype = 'comment_added' }
-        [pscustomobject]@{ gid = '2'; created_at = '2026-10-18T10:00:00Z'; text = 'DONE (factory): complete'; resource_subtype = 'comment_added' }
-        [pscustomobject]@{ gid = '3'; created_at = '2026-10-18T09:00:00Z'; text = 'QUESTION (factory): ask'; resource_subtype = 'comment_added' }
-        [pscustomobject]@{ gid = '4'; created_at = '2026-10-18T09:30:00Z'; text = 'FAILED (factory): attempt'; resource_subtype = 'comment_added' }
-    )
-    $report = @(Get-FactoryMetrics $config $fixture $timings 'bug-option' ([DateTime]'2026-10-12Z') ([DateTime]'2026-10-19T10:05:00Z'))
-    $total = @($report | Where-Object { $_.repo -eq '_all' })[0]
-    Assert-Quality ($total.all.escaped -eq 7 -and $total.all.byFound.ci -eq 1 -and $total.all.regressions -eq 1 -and $total.unparsed.Count -eq 2) 'Line override, fallback, multi-origin or malformed-line metrics failed.'
-    Assert-Quality ($total.all.questions -eq 1 -and $total.all.failedComments -eq 1 -and $total.all.failedNow -eq 1 -and $total.all.medianCycleHours -eq 2) 'Comment timing metrics failed.'
-    $sum = ($report | Where-Object { $_.repo -ne '_all' } | ForEach-Object { $_.all.escaped } | Measure-Object -Sum).Sum
-    Assert-Quality ($sum -eq 8 -and $total.all.escaped -eq 7) 'Cross-project defects were counted incorrectly.'
-    Assert-Quality ((Get-FactoryMetricPercentile @(1, 2, 3, 4) 0.5) -eq 2.5 -and (Get-FactoryMetricPercentile @(1, 2, 3, 4) 0.9) -eq 3.7) 'Metric percentiles are incorrect.'
-    $global:QualityfixtureTasks = $fixture; $global:QualityfixtureStories = $timings
+    # Asana tasks and TAKEN/DONE stories the fake API would serve; factory-metrics.ps1 must read none of them.
+    $global:QualityfixtureTasks = @(1..3 | ForEach-Object { New-MetricTask ([string](9000 + $_)) -Factory $config.asana.fields.done })
+    $global:QualityfixtureStories = @{ '9001' = @([pscustomobject]@{ gid = '1'; created_at = '2026-10-18T08:00:00Z'; text = 'TAKEN (factory): start'; resource_subtype = 'comment_added' }) }
     $legacyConfig = Read-FactoryJson $context.configPath
     $legacyConfig.asana.fields.PSObject.Properties.Remove('type')
     $legacyConfig.asana.fields.PSObject.Properties.Remove('reporter')
@@ -266,10 +236,10 @@ try {
     Assert-Quality ($beforeFiles -eq $afterFiles -and $global:Qualityposts.Count -eq $postCount -and ($output -join '') -like '[[]factory-metrics[]]*') 'DryRun wrote or posted.'
     $null = & (Join-Path $PluginRoot 'factory-metrics.ps1') -Repository $repository -Since '2026-10-12Z' -Until '2026-10-19T10:05:00Z' -Post
     Assert-Quality ($global:Qualityposts.Count -eq $postCount + 1 -and $global:Qualityposts[-1] -match '^\[factory-metrics\]') 'Metrics did not post exactly once.'
-    foreach ($repo in @('exampleapp', 'example-profiles', '_all')) {
-        $folder = Join-Path $context.projectData "metrics\$repo"
-        Assert-Quality ((Test-Path "$folder\latest.md") -and (Test-Path "$folder\escaped-defects.csv") -and @(Import-Csv "$folder\weekly.csv").Count -eq 1) "Metrics files missing for $repo."
-    }
+    # factory-metrics.ps1 reads the event log, not these Asana fixtures (tests/factory-event-metrics.tests.ps1).
+    $folder = Join-Path $context.projectData 'metrics\event-log'
+    Assert-Quality ((Test-Path "$folder\latest.md") -and (Test-Path "$folder\latest.json") -and @(Import-Csv "$folder\weekly.csv").Count -eq 1) 'Event log metrics files missing.'
+    Assert-Quality ($global:Qualityposts[-1] -match 'no Asana data' -and $global:Qualityposts[-1] -notmatch 'Fixture ') 'The metrics comment was built from Asana tasks.'
     $config.metricsTaskGid = ''; Write-FactoryJsonAtomic $context.configPath $config
     $null = & (Join-Path $PluginRoot 'factory-metrics.ps1') -Repository $repository -Since '2026-10-12Z' -Until '2026-10-19T10:05:00Z' -Post
     Assert-Quality ($global:Qualityposts.Count -eq $postCount + 1) 'Empty metricsTaskGid still posted.'

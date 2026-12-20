@@ -642,7 +642,7 @@ config, so a project cannot weaken them.
 | `launcher.path` | empty | Optional legacy ROCK launcher. Direct ROCK can coexist; this remains a fallback for unowned ordinary tasks. |
 | `rocks.enabled`, `rocks.configPath` | `false`, empty | Opt-in direct ROCK and its private coordinator configuration. Use native `factory rock configure` for reviewed bindings. |
 | `metricsTaskGid` | empty | Asana task receiving an explicitly posted metrics report. |
-| `metricsSeeds`, `metricsReporterNames` | empty object, empty array | Historical defect mappings and fallback reporter names used by metrics. |
+| `metricsSeeds`, `metricsReporterNames` | empty object, empty array | Historical defect mappings and fallback reporter names of the retired Asana metrics. Still accepted, no longer read: `factory-metrics.ps1` reads the event log ([FACTORY-METRICS.md](FACTORY-METRICS.md)). |
 | `archiveSeed.recoveryFiles`, `archiveSeed.excludedCommits` | empty arrays | Explicit completed-archive recovery inputs. |
 | `repos.<repo>.securityCommand`, `securityPresentWhen` | no profiles | Optional security check for **this** Factory's `repo` slug. `securityPresentWhen` supports `composer.json has scripts.security`; a profile for another slug is ignored and removed on compaction. |
 

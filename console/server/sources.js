@@ -1,7 +1,9 @@
 // The only ways the console reads factory data:
 //   - `factory status --json --all` (docs/status-json.md)
 //   - Read-FactoryEvents and Get-FactoryReplayedTaskStatuses, through the
-//     read bridge scripts/console-bridge.ps1 (docs/dev/FACTORY-EVENT-LOG.md)
+//     read bridge scripts/console-bridge.ps1 (docs/dev/FACTORY-EVENT-LOG.md),
+//     and the metrics computed from the same read in a second bridge
+//     (docs/dev/FACTORY-METRICS.md)
 //   - `factory status` to reconcile, then `factory sessions` (docs/dev/SESSION-INDEX.md)
 // Every child gets an environment without the worker, orchestrator and actor
 // variables, so the factory CLI acts for the operator who opened the console.
@@ -94,15 +96,15 @@ export class ReadBridge {
         this.pending.clear();
     }
 
-    request(op, payload = {}) {
+    request(op, payload = {}, { timeoutMs = this.timeoutMs } = {}) {
         if (!this.child) this.start();
         const id = ++this.next;
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.pending.delete(id);
-                reject(new Error(`The read bridge did not answer '${op}' within ${Math.round(this.timeoutMs / 1000)} s.`));
+                reject(new Error(`The read bridge did not answer '${op}' within ${Math.round(timeoutMs / 1000)} s.`));
                 this.stop();
-            }, this.timeoutMs);
+            }, timeoutMs);
             this.pending.set(id, { resolve, reject, timer });
             this.child.stdin.write(`${JSON.stringify({ id, op, ...payload })}\n`);
         });
@@ -117,10 +119,16 @@ export class ReadBridge {
     }
 }
 
-export function createCliSources({ pluginRoot, pwsh = 'pwsh', log = () => {}, run = runProcess, bridge = null }) {
+export function createCliSources({ pluginRoot, pwsh = 'pwsh', log = () => {}, run = runProcess, bridge = null, metricsBridge = null }) {
     const entry = path.join(pluginRoot, 'factory.ps1');
     const factory = (args, options) => run(pwsh, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', entry, ...args], options);
-    const reader = bridge ?? new ReadBridge({ pwsh, script: path.join(pluginRoot, 'scripts', 'console-bridge.ps1'), log });
+    const script = path.join(pluginRoot, 'scripts', 'console-bridge.ps1');
+    const reader = bridge ?? new ReadBridge({ pwsh, script, log });
+    // A bridge answers one request at a time. Metrics read every factory's
+    // whole log, so they run in a bridge of their own: probes and event reads
+    // (the live updates) go on meanwhile, and their timeouts never stop a
+    // metrics read. That bridge keeps each factory's read while its log is unchanged.
+    const metricsReader = metricsBridge ?? new ReadBridge({ pwsh, script, timeoutMs: 180_000, log });
     return {
         async readStatus() {
             return parseJsonOutput(await factory(['status', '--json', '--all'], { timeoutMs: 120_000 }), 'factory status --json --all');
@@ -145,6 +153,9 @@ export function createCliSources({ pluginRoot, pwsh = 'pwsh', log = () => {}, ru
         probe({ projects, homes }) {
             return reader.request('probe', { projects, homes });
         },
-        close() { reader.stop(); },
+        readMetrics({ projects, weeks, now }) {
+            return metricsReader.request('metrics', { projects, weeks, now });
+        },
+        close() { reader.stop(); metricsReader.stop(); },
     };
 }

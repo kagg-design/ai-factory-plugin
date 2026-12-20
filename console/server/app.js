@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { assertLoopbackHost, CONSOLE_HOST } from './config.js';
-import { isTaskId } from './contracts.js';
+import { isProjectId, isTaskId } from './contracts.js';
 import { createIdentityMiddleware } from './identity.js';
 
 const MAX_INT32 = 2_147_483_647;
@@ -57,12 +57,17 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
         if (request.method !== 'GET') return send(response, 405, { error: { kind: 'method', message: 'The console API is read-only.' } }, { Allow: 'GET' });
         if (parts[0] === 'health' && parts.length === 1) return send(response, 200, { ok: true, instanceId, pid: process.pid, port, host, startedAt, version });
         if (parts[0] === 'stream' && parts.length === 1) return hub.subscribe(request, response);
+        if (parts[0] === 'metrics' && parts.length === 1) return metrics(response, url, null);
         if (parts[0] !== 'factories') return notFound(response);
         if (parts.length === 1) return send(response, 200, await readModel.getOverview());
         const [, projectId, section, taskId, leaf] = parts;
         if (parts.length === 2) {
             const factory = await readModel.getFactory(projectId);
             return factory ? send(response, 200, factory) : notFound(response, `Factory '${projectId}' is not in the status document.`);
+        }
+        if (parts.length === 3 && section === 'metrics') {
+            if (!isProjectId(projectId)) return send(response, 400, { error: { kind: 'project-id', message: 'A factory ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.' } });
+            return metrics(response, url, projectId);
         }
         if (section !== 'tasks' || !taskId || parts.length !== 5) return notFound(response);
         if (!isTaskId(taskId)) return send(response, 400, { error: { kind: 'task-id', message: 'A task ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.' } });
@@ -80,6 +85,14 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
             return conversation ? send(response, 200, conversation) : notFound(response, `Factory '${projectId}' is not in the status document.`);
         }
         return notFound(response);
+    }
+
+    // GET /api/metrics and /api/factories/<id>/metrics, ?weeks=1-26 (default 8).
+    async function metrics(response, url, projectId) {
+        const weeks = pageNumber(url.searchParams.get('weeks'), 8, 1, 26);
+        if (Number.isNaN(weeks)) return send(response, 400, { error: { kind: 'weeks', message: 'weeks must be a whole number from 1 to 26.' } });
+        const result = await readModel.getMetrics({ weeks, projectId });
+        return result ? send(response, 200, result) : notFound(response, `Factory '${projectId}' is not in the status document.`);
     }
 
     function serveStatic(request, response, url) {

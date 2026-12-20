@@ -31,7 +31,7 @@ if (Test-Path -LiteralPath (Join-Path $PluginRoot '.git')) {
 $missingTests = @($testScripts | Where-Object { $_ -cnotin $manifest.files })
 Assert-Portable ($missingTests.Count -eq 0) "Test scripts missing from MANIFEST.json: $($missingTests -join ', ')"
 
-foreach ($relative in @('config.default.json', 'rock-cycle.example.json', 'scripts/metrics-common.ps1')) {
+foreach ($relative in @('config.default.json', 'rock-cycle.example.json', 'scripts/factory-event-metrics.ps1')) {
     $content = Get-Content -LiteralPath (Join-Path $PluginRoot $relative) -Raw
     Assert-Portable ($content -notmatch '(?i)(?<![a-z])[a-z]:\\|(?<!\d)1\d{15}(?!\d)') "Absolute local path or Asana-style ID remains in $relative."
 }
