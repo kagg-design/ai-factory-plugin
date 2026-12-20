@@ -82,6 +82,8 @@ export const paths = {
     conversation: (projectId, taskId, opening) => `#/factory/${id(projectId)}/task/${id(taskId)}/conversation${conversationQuery(opening)}`,
     inbox: (projectId, taskId) => (projectId && taskId ? `#/inbox?task=${id(projectId)}/${id(taskId)}` : '#/inbox'),
     metrics: (projectId) => (projectId ? `#/metrics/${id(projectId)}` : '#/metrics'),
+    // The pairing page without its one-time code, which leaves the address bar at once.
+    pair: () => '#/pair',
 };
 
 // What the conversation screen opens, from its matched params and query.

@@ -63,17 +63,15 @@ function Test-FactoryConsoleOwnerOnlyFile {
     }
 }
 
-# Written for the current user only: the file holds the path secret. The
-# temporary file gets its owner-only permissions when it is created, before
-# the secret is written, and is removed whatever happens. When they cannot be
-# applied, nothing is written and tailscale.json stays as it was.
-function Write-FactoryConsoleTailscale {
-    param($Paths, [string]$OwnerLogin, [string]$TailnetHost, [string]$Secret)
+# Writes a file for the current user only. The temporary file gets its
+# owner-only permissions when it is created, before the secret is written, and
+# is removed whatever happens. When they cannot be applied or verified, nothing
+# is written, the target stays as it was and $Failure is thrown.
+function Write-FactoryConsoleOwnerOnlyFile {
+    param($Paths, [string]$Path, [string]$Text, [string]$Failure)
     New-Item -ItemType Directory -Path $Paths.directory -Force | Out-Null
-    $temporary = "$($Paths.tailscale).$PID.$([Guid]::NewGuid().ToString('N')).tmp"
-    $document = [ordered]@{ schemaVersion = 1; ownerLogin = $OwnerLogin; host = $TailnetHost; pathSecret = $Secret
-        changedAt = [DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture) }
-    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($document | ConvertTo-Json))
+    $temporary = "$Path.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
     $stream = $null
     try {
         if ($IsWindows) {
@@ -86,18 +84,46 @@ function Write-FactoryConsoleTailscale {
                 UnixCreateMode = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite }
             $stream = [IO.FileStream]::new($temporary, $options)
         }
-        if (-not (Test-FactoryConsoleOwnerOnlyFile -Stream $stream)) {
-            throw "tailscale.json cannot be made readable by your account only in '$($Paths.directory)' (a file system without permissions, such as FAT, exFAT or a network share?). Phone access was not changed; set CLAUDE_FACTORY_CONSOLE_HOME to a folder on an NTFS drive in your profile."
-        }
+        if (-not (Test-FactoryConsoleOwnerOnlyFile -Stream $stream)) { throw $Failure }
         $stream.Write($bytes, 0, $bytes.Length)
         $stream.Flush($true)
         $stream.Dispose()
         $stream = $null
-        [IO.File]::Move($temporary, $Paths.tailscale, $true)
+        [IO.File]::Move($temporary, $Path, $true)
     } finally {
         if ($null -ne $stream) { $stream.Dispose() }
         try { [IO.File]::Delete($temporary) } catch { }
     }
+}
+
+function Get-FactoryConsoleOwnerOnlyFailure {
+    param($Paths, [string]$Name, [string]$Outcome)
+    return "$Name cannot be made readable by your account only in '$($Paths.directory)' (a file system without permissions, such as FAT, exFAT or a network share?). $Outcome; set CLAUDE_FACTORY_CONSOLE_HOME to a folder on an NTFS drive in your profile."
+}
+
+# Checks up front, with an empty probe file, that the owner-only writer works in
+# the console folder, so a caller can refuse before it changes anything. The
+# probe, and the folder when this created it, are removed.
+function Assert-FactoryConsoleOwnerOnlyFolder {
+    param($Paths, [string]$Name, [string]$Outcome)
+    $created = -not [IO.Directory]::Exists($Paths.directory)
+    $probe = Join-Path $Paths.directory ".owner-only-probe.$PID.$([Guid]::NewGuid().ToString('N'))"
+    try {
+        Write-FactoryConsoleOwnerOnlyFile -Paths $Paths -Path $probe -Text '' `
+            -Failure (Get-FactoryConsoleOwnerOnlyFailure -Paths $Paths -Name $Name -Outcome $Outcome)
+    } finally {
+        try { [IO.File]::Delete($probe) } catch { }
+        if ($created) { try { [IO.Directory]::Delete($Paths.directory) } catch { } }
+    }
+}
+
+# tailscale.json holds the path secret: written for the current user only.
+function Write-FactoryConsoleTailscale {
+    param($Paths, [string]$OwnerLogin, [string]$TailnetHost, [string]$Secret)
+    $document = [ordered]@{ schemaVersion = 1; ownerLogin = $OwnerLogin; host = $TailnetHost; pathSecret = $Secret
+        changedAt = [DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture) }
+    Write-FactoryConsoleOwnerOnlyFile -Paths $Paths -Path $Paths.tailscale -Text ($document | ConvertTo-Json) `
+        -Failure (Get-FactoryConsoleOwnerOnlyFailure -Paths $Paths -Name 'tailscale.json' -Outcome 'Phone access was not changed')
 }
 
 function Get-FactoryConsoleServeCommand {
@@ -182,12 +208,13 @@ function Read-FactoryConsoleRecord {
     }
 }
 
+# console.json holds the per-start token, which also asks the console for a
+# pairing code, so its reader can write as the operator: written for the
+# current user only, like tailscale.json.
 function Write-FactoryConsoleRecord {
     param($Paths, $Record)
-    New-Item -ItemType Directory -Path $Paths.directory -Force | Out-Null
-    $temporary = "$($Paths.record).$PID.tmp"
-    [IO.File]::WriteAllText($temporary, ($Record | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
-    [IO.File]::Move($temporary, $Paths.record, $true)
+    Write-FactoryConsoleOwnerOnlyFile -Paths $Paths -Path $Paths.record -Text ($Record | ConvertTo-Json -Depth 5) `
+        -Failure (Get-FactoryConsoleOwnerOnlyFailure -Paths $Paths -Name 'console.json' -Outcome 'The console was not started')
 }
 
 # A recorded PID counts only while the same node process runs: a reused PID
@@ -324,13 +351,19 @@ function Start-FactoryConsole {
             }
             $health = Get-FactoryConsoleHealth -Port $portNumber -TimeoutSeconds 1
             if ($null -ne $health -and [string]$health.instanceId -ceq $instance) {
-                Write-FactoryConsoleRecord -Paths $paths -Record ([ordered]@{
-                    schemaVersion = 1; pid = $process.Id
-                    processStartTimeUtc = $process.StartTime.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture)
-                    port = $portNumber; instanceId = $instance; token = $token
-                    startedAt = [DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
-                    node = $node; pluginRoot = $PluginRoot
-                })
+                try {
+                    Write-FactoryConsoleRecord -Paths $paths -Record ([ordered]@{
+                        schemaVersion = 1; pid = $process.Id
+                        processStartTimeUtc = $process.StartTime.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+                        port = $portNumber; instanceId = $instance; token = $token
+                        startedAt = [DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+                        node = $node; pluginRoot = $PluginRoot
+                    })
+                } catch {
+                    # A token nobody can be kept from reading must not stay live.
+                    Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+                    throw
+                }
                 return [ordered]@{ started = $true; alreadyRunning = $false; staleRemoved = $staleRemoved; status = Get-FactoryConsoleStatus }
             }
             Start-Sleep -Milliseconds 150
@@ -367,6 +400,47 @@ function Stop-FactoryConsole {
     }
 }
 
+# The agent shell this command runs in, or $null: a worker session
+# (CLAUDE_FACTORY_TASK_ID, Claude or Codex), an orchestrator started by
+# `factory start` (CLAUDE_FACTORY_ORCHESTRATOR, Claude, Codex or Google), or
+# any Claude Code session (CLAUDECODE).
+function Get-FactoryConsoleAgentShell {
+    if ($env:CLAUDE_FACTORY_TASK_ID) { return "a worker session (task $($env:CLAUDE_FACTORY_TASK_ID); CLAUDE_FACTORY_TASK_ID is set)" }
+    if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { return 'a Factory orchestrator (CLAUDE_FACTORY_ORCHESTRATOR is set)' }
+    if ($env:CLAUDECODE) { return 'a Claude Code session (CLAUDECODE is set)' }
+    return $null
+}
+
+# `factory console pair [--phone]`: asks the running console for a one-time code
+# with the shutdown token and prints the link that pairs a browser for answers,
+# GO and reject (docs/dev/CONSOLE.md). With -Phone the code pairs only the
+# owner's phone through tailscale serve (docs/dev/CONSOLE-PHONE.md); a phone
+# itself can never ask for one. The code lives only in the service's memory.
+function Request-FactoryConsolePairing {
+    param([switch]$Open, [switch]$Phone)
+    # The paired page writes as the operator: an agent must not pair one, or
+    # its GO would be recorded as the operator's. No code is even requested.
+    $agent = Get-FactoryConsoleAgentShell
+    if ($agent) {
+        throw "'factory console pair' cannot run in $agent. Run it in your own PowerShell terminal: a browser paired from an agent shell would write as the operator. If no agent runs in this window, open a new PowerShell window."
+    }
+    $paths = Get-FactoryConsolePaths
+    $record = Read-FactoryConsoleRecord -Paths $paths
+    if (-not (Test-FactoryConsoleProcess -Record $record)) { throw "The console is not running. Run 'factory console start' first." }
+    try {
+        $target = if ($Phone) { @{ Body = '{"target":"phone"}'; ContentType = 'application/json' } } else { @{} }
+        $issued = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$([int]$record.port)/api/console/pairing" -Headers @{ 'X-Console-Token' = [string]$record.token } `
+            @target -TimeoutSec 5 -NoProxy -ErrorAction Stop
+    } catch {
+        throw "The console refused a pairing code: $($_.Exception.Message)$(if ($Phone) { " Phone pairing needs phone access: see 'factory console tailscale'." })"
+    }
+    $url = [string]$issued.url
+    $expected = if ($Phone) { '^https://[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net/#/pair\?code=[0-9a-f]{32}$' } else { '^http://127\.0\.0\.1:\d+/#/pair\?code=[0-9a-f]{32}$' }
+    if ($url -cnotmatch $expected) { throw 'The console answered with an unexpected pairing link.' }
+    if ($Open) { Start-Process -FilePath $url | Out-Null }
+    return [ordered]@{ url = $url; target = $(if ($Phone) { 'phone' } else { 'local' }); expiresAt = [string]$issued.expiresAt; ttlSeconds = [int]$issued.ttlSeconds; opened = [bool]$Open }
+}
+
 function Write-FactoryConsoleStatusText {
     param($Status)
     $port = if ($Status.port) { [string]$Status.port } else { "$(Get-FactoryConsolePort) (configured)" }
@@ -385,20 +459,26 @@ function Write-FactoryConsoleStatusText {
 # Parses `factory console <action> [--port N] [--json]` and prints the result.
 function Invoke-FactoryConsoleCommand {
     param([string]$Action = 'status', [string[]]$Options = @(), [string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
-    $usage = 'Use: factory console start|stop|status|install|uninstall [--port N] [--json], or factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]'
+    $usage = 'Use: factory console start|stop|status|install|uninstall [--port N] [--json], factory console pair [--open|--phone] [--json], or factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]'
     $action = if ($Action) { $Action.ToLowerInvariant() } else { 'status' }
-    if ($action -notin @('start', 'stop', 'status', 'install', 'uninstall', 'tailscale')) { throw $usage }
+    if ($action -notin @('start', 'stop', 'status', 'install', 'uninstall', 'pair', 'tailscale')) { throw $usage }
     $json = $false
     $port = ''
+    $open = $false
+    $phone = $false
     $tailscaleArguments = [Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $Options.Count; $index++) {
         $option = [string]$Options[$index]
         if ($option -ceq '--json') { $json = $true }
         elseif ($option -ceq '--port' -and $action -in @('start', 'install') -and $index + 1 -lt $Options.Count) { $port = [string]$Options[++$index]; $null = Get-FactoryConsolePort -Requested $port }
+        elseif ($option -ceq '--open' -and $action -eq 'pair' -and -not $phone) { $open = $true }
+        # The phone link is opened on the phone, never in this machine's browser.
+        elseif ($option -ceq '--phone' -and $action -eq 'pair' -and -not $open) { $phone = $true }
         elseif ($action -eq 'tailscale' -and -not $option.StartsWith('--', [StringComparison]::Ordinal)) { $tailscaleArguments.Add($option) }
         else { throw $usage }
     }
     $result = switch ($action) {
+        'pair' { Request-FactoryConsolePairing -Open:$open -Phone:$phone }
         'tailscale' { Invoke-FactoryConsoleTailscale -Arguments @($tailscaleArguments) }
         'start' { Start-FactoryConsole -Port $port -PluginRoot $PluginRoot }
         'stop' { Stop-FactoryConsole }
@@ -408,6 +488,12 @@ function Invoke-FactoryConsoleCommand {
     }
     if ($json) { return ($result | ConvertTo-Json -Depth 6) }
     switch ($action) {
+        'pair' {
+            if ($result.target -eq 'phone') { Write-Output "Open this link on your phone, with Tailscale on, to pair it with the console. It works once, within $($result.ttlSeconds) seconds, and only on your phone:" }
+            else { Write-Output "Open this link in the browser to pair it with the console. It works once, within $($result.ttlSeconds) seconds:" }
+            Write-Output $result.url
+            if ($result.opened) { Write-Output 'Opened it in the default browser.' }
+        }
         'status' { Write-FactoryConsoleStatusText -Status $result }
         'start' {
             if ($result.alreadyRunning) { Write-Output 'Console is already running.' }

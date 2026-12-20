@@ -42,6 +42,7 @@ async function main() {
     const hub = new SseHub({ instanceId: config.instanceId, onClientsChanged: (count) => readModel.setActive(count > 0) });
     readModel.on('status', (snapshot) => hub.publish('status', snapshot));
     readModel.on('events', (change) => hub.publish('events', change));
+    readModel.on('questions', (change) => hub.publish('questions', change));
 
     // Phone access: an invalid tailscale.json leaves it off, reported in /api/health.
     let phone = null;
@@ -74,6 +75,8 @@ async function main() {
         instanceId: config.instanceId, version: readVersion(config.pluginRoot), log,
         identityResolvers: phone ? [phone.resolver, directLoopbackResolver] : undefined,
         onConnection: phone?.onConnection, tailscaleState: phoneState,
+        // The owner may write from the phone, as from the laptop, only from a page paired with factory console pair --phone.
+        phone: phone ? { ownerLogin: phoneState().ownerLogin, host: phoneState().host } : null,
         onShutdown: () => setImmediate(() => stop('shutdown request')),
     });
     await app.listen();

@@ -60,6 +60,34 @@
   header route is refused before the marker, an unreadable sibling factory
   blocks pickup visibly, and the retired Factory field as a routing field is
   a config error instead of a crash.
+- Add the console inbox at `#/inbox`: every open question record and every
+  GO or MY CALL task of the machine's factories, grouped by task and newest
+  first, with live updates. Answer Yes, No or Other per question plus an
+  overall note; the console runs `factory question answer`, which resumes
+  the task through `answer-task.ps1`, and never preselects a proposed answer.
+  GO and reject run `factory go` and `factory reject -Keep`. The writes come
+  only from a browser page paired with the new `factory console pair`
+  (refused in a worker, orchestrator or Claude Code shell): a one-time
+  code, valid for 2 minutes, is exchanged for an HttpOnly, SameSite=Strict
+  cookie and a write token, and every write needs that cookie, its write
+  token header, the page's Origin and Sec-Fetch-Site, and a JSON body of at
+  most 16 KiB. The token is given out only in that exchange, never for the
+  cookie alone, which other 127.0.0.1 ports such as preview apps also
+  receive. A pairing ends after 72 hours without use and after 14 days. The
+  service keeps codes and sessions only in memory; the paired browser keeps
+  its write token in its localStorage for the console's address, in the
+  browser profile, until that site's data is cleared or the console refuses
+  it. An answer only records the answer, as `factory question answer` does:
+  it never runs GO, approves or passes a merge gate. The owner's phone
+  writes through Tailscale only after `factory console pair --phone` in the
+  owner's own terminal pairs it (a phone request can neither ask for nor
+  spend a laptop code; its cookie is Secure); an unpaired phone stays
+  read-only. Closed, foreign or changed items are refused. Question lists are
+  read again only for the factory that changed, at most two reads run at a
+  time and each factory waits at least 10 s between reads. A write that
+  outlives its 5-minute wait is reported as still running and keeps its
+  item locked. `factory reject` now passes a reason that starts with a
+  dash to `reject-task.ps1` intact.
 
 - Fix Windows CI failures in PR cleanup, scheduler recovery and publication
   retries. Use disposable Claude clients throughout cleanup and reject flows,

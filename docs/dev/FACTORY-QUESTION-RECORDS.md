@@ -75,7 +75,13 @@ and left unchanged.
 
 Consumers ignore unknown fields; `schemaVersion` increases for any
 incompatible change. Text that looks like a credential (private keys, GitHub,
-OpenAI-style, Slack, AWS or Asana tokens) is refused. Records never hold
+OpenAI-style, Slack, AWS or Asana tokens) is refused, and so is text with a
+character a reader would not see: Unicode controls (Cc), format characters (Cf,
+such as zero-width, bidirectional, soft hyphen, word joiner and the Unicode
+Tags U+E0000-E007F), line and paragraph separators (Zl, Zp), private use
+(Co), unassigned (Cn) and lone surrogates. Context, question text and
+proposed answer may keep tab, CR and LF; an answer and its note are one line.
+Records never hold
 secrets; events hold only identifiers.
 
 ## Stable IDs and merging

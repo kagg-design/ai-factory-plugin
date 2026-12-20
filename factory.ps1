@@ -53,7 +53,7 @@ param(
             "scheduler" { "status", "start", "stop", "restart", "tick" }
             "rotate" { "status", "cancel" }
             "preview" { "status", "stop" }
-            "console" { "setup", "start", "stop", "status", "install", "uninstall", "tailscale", "--port", "--json" }
+            "console" { "setup", "start", "stop", "status", "install", "uninstall", "pair", "tailscale", "--port", "--open", "--phone", "--json" }
         })
 
         if ($staticValues.Count -gt 0) {

@@ -43,11 +43,42 @@ function Get-FactoryQuestionRecordId {
     return 'qr-' + (Get-FactoryTextSha256 -Value "$TaskId`n$StoryGid`n$Attempt").Substring(0, 16)
 }
 
+function Get-FactoryHiddenTextCharacter {
+    <#
+    The first character a reader would not see, as 'U+XXXX', or ''. Refused:
+    controls (Cc), format characters (Cf: zero-width, bidirectional, soft
+    hyphen, word joiner, Unicode Tags U+E0000-E007F, interlinear annotation),
+    line and paragraph separators (Zl, Zp), private use (Co), unassigned (Cn)
+    and lone surrogates (Cs): the classes the console answer endpoint refuses
+    (console/server/answers.js). Multi-line text may keep tab, CR and LF.
+    #>
+    param([AllowEmptyString()][string]$Text, [switch]$AllowLineBreaks)
+
+    $refused = @([Globalization.UnicodeCategory]::Control, [Globalization.UnicodeCategory]::Format,
+        [Globalization.UnicodeCategory]::LineSeparator, [Globalization.UnicodeCategory]::ParagraphSeparator,
+        [Globalization.UnicodeCategory]::PrivateUse, [Globalization.UnicodeCategory]::OtherNotAssigned,
+        [Globalization.UnicodeCategory]::Surrogate)
+    for ($index = 0; $index -lt $Text.Length; $index++) {
+        $character = $Text[$index]
+        if ($AllowLineBreaks -and $character -in @("`t", "`r", "`n")) { continue }
+        $code = [int]$character
+        # A surrogate pair is one code point; a lone surrogate keeps its own category.
+        if ([char]::IsHighSurrogate($character) -and $index + 1 -lt $Text.Length -and [char]::IsLowSurrogate($Text[$index + 1])) {
+            $code = [char]::ConvertToUtf32($character, $Text[$index + 1]); $index++
+        }
+        if ([Globalization.CharUnicodeInfo]::GetUnicodeCategory($code) -in $refused) { return 'U+{0:X4}' -f $code }
+    }
+    return ''
+}
+
 function Assert-FactoryQuestionText {
-    param([AllowEmptyString()][string]$Text, [string]$Name, [switch]$Optional)
+    param([AllowEmptyString()][string]$Text, [string]$Name, [switch]$Optional, [switch]$SingleLine)
 
     if (-not $Text.Trim()) { if ($Optional) { return }; throw "Question record $Name is required." }
     if ($Text.Length -gt 2000) { throw "Question record $Name exceeds 2000 characters." }
+    # Hidden characters can carry instructions that a worker reads but the operator does not see.
+    $hidden = Get-FactoryHiddenTextCharacter -Text $Text -AllowLineBreaks:(-not $SingleLine)
+    if ($hidden) { throw "Question record $Name contains an invisible or control character ($hidden); use plain text$(if ($SingleLine) { ' on one line' })." }
     # Records are read by the console and kept on disk: refuse obvious credentials.
     if ($Text -match '(?i)(-----BEGIN [A-Z ]*PRIVATE KEY|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\b[0-9]/[0-9]{10,}:[0-9a-f]{20,})') { throw "Question record $Name looks like it contains a credential; remove it before publishing." }
 }
@@ -352,7 +383,7 @@ function ConvertFrom-FactoryQuestionAnswerTokens {
         if ($name -ceq '--note') {
             if ($note) { throw 'Give --note once.' }
             $note = $value.Trim()
-            Assert-FactoryQuestionText $note 'note' -Optional
+            Assert-FactoryQuestionText $note 'note' -Optional -SingleLine
             continue
         }
         if ($name -notmatch '^--q([1-9][0-9]?)$') { throw "Unknown answer option '$name'. Use --qN yes|no|other:TEXT and --note TEXT." }
@@ -362,7 +393,7 @@ function ConvertFrom-FactoryQuestionAnswerTokens {
         if ($value -notmatch '^(?i)other(:(?<text>.*))?$') { throw "Answer to question $number must be yes, no or other:TEXT." }
         $text = ([string]$Matches['text']).Trim()
         if (-not $text) { throw "Other for question $number requires text: --q$number other:`"...`"." }
-        Assert-FactoryQuestionText $text "answer to question $number"
+        Assert-FactoryQuestionText $text "answer to question $number" -SingleLine
         $answers[$number] = [pscustomobject]@{ choice = 'other'; text = $text }
     }
     return [pscustomobject]@{ answers = $answers; note = $note }

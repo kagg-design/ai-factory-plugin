@@ -57,6 +57,32 @@ export function directLoopbackResolver(request, context) {
     return { identity: { kind: 'local', login: null } };
 }
 
+// Which identities may write (an answer, GO, reject) from a paired page: a
+// direct loopback request, and with phone access ({ ownerLogin, host } from
+// tailscale.json) the configured owner through tailscale serve. Either still
+// needs the paired cookie and its write token: the identity alone writes
+// nothing. Only the local identity asks for a pairing code (app.js).
+export function canWrite(identity, phone = null) {
+    if (identity?.kind === 'local') return true;
+    return identity?.kind === 'tailscale' && typeof phone?.ownerLogin === 'string' && identity.login === phone.ownerLogin;
+}
+
+// The Origin a write of that identity must carry: the console's own page on
+// 127.0.0.1, or on the phone the ts.net page that tailscale serve publishes.
+export function writeOrigins(port, identity = { kind: 'local' }, phone = null) {
+    if (identity?.kind === 'tailscale') return phone?.host ? [`https://${phone.host}`] : [];
+    return [`http://127.0.0.1:${port}`, `http://localhost:${port}`];
+}
+
+// A write must come from the console's own page in a browser, which sends
+// Origin on every POST and Sec-Fetch-Site on every request. A client that
+// sends neither (curl, a script, a worker shell) is refused for writes.
+export function browserWriteReason(headers, origins) {
+    if (typeof headers.origin !== 'string' || !origins.includes(headers.origin)) return 'origin-required';
+    if (headers['sec-fetch-site'] !== 'same-origin') return 'fetch-site-required';
+    return null;
+}
+
 export function createIdentityMiddleware({ port, resolvers = [directLoopbackResolver] }) {
     const context = Object.freeze({ port });
     const decide = (result) => {

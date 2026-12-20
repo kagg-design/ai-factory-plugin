@@ -172,6 +172,19 @@ try {
     Assert-Setup ($denied -match "Warning: The logon task '[^']+' could not be updated: Access is denied" -and $denied -match "factory console install --port $newPort' once from an elevated PowerShell" -and
         $denied -match 'Console started\.' -and (Get-FactoryConsoleStatus).healthy) "an elevated task warns and the console still starts: $denied"
 
+    # A console folder where console.json cannot be made owner-only: refused before the task or the running console changes.
+    $running = (Get-FactoryConsoleStatus).pid
+    $registrations = $script:registrations
+    $files = Get-ConsoleFiles
+    $ownerOnly = ${function:Test-FactoryConsoleOwnerOnlyFile}
+    try {
+        ${function:Test-FactoryConsoleOwnerOnlyFile} = { param($Stream) $false }
+        $message = Get-SetupFailure { Invoke-Setup -Root $copy -Options @('--port', [string](Get-FreePort)) }
+    } finally { ${function:Test-FactoryConsoleOwnerOnlyFile} = $ownerOnly }
+    Assert-Setup ($message -match 'console\.json cannot be made readable by your account only' -and $message -match 'Nothing was changed' -and
+        $script:registrations -eq $registrations -and $script:registered[$taskName].Actions[0].Arguments -match " $newPort$" -and
+        (Get-FactoryConsoleStatus).pid -eq $running -and (Get-ConsoleFiles) -eq $files) "a console.json that cannot be locked down changes nothing: $message"
+
     # Phone access already ready: no serve step is repeated.
     $ready = Get-FactoryConsoleStatus
     $ready.autostart = Get-FactoryConsoleAutostart

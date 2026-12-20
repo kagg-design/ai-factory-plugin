@@ -77,6 +77,7 @@ Nothing here opens a port to the internet or changes DNS.
 | `factory console tailscale set <owner-login> <host>` | Sets the owner and the ts.net name; keeps the secret if there is one. |
 | `factory console tailscale command` | Prints the serve command. |
 | `factory console tailscale rotate` | Replaces the secret. Restart the console and run the new serve command; the old one stops working. |
+| `factory console pair --phone` | Prints a one-time link that pairs your phone for answers, GO and reject ([Answers from the phone](#answers-from-the-phone)). |
 | `factory console tailscale clear` | Removes `tailscale.json` and prints `tailscale serve --https=443 off`. |
 
 `set`, `rotate` and `command` print the path secret as part of the serve
@@ -122,8 +123,50 @@ nothing. `console/server/tailscale.js` accepts a proxied request only when:
 
 Direct requests from the laptop to `http://127.0.0.1:<port>/` work exactly as
 without phone access. A proxied request has the same rights as a local one and
-never more: everything is read-only, and only a local request can stop the
-console.
+never more: it reads what the laptop reads, writes only from a paired phone
+(below), and only a local request can stop the console or ask for a pairing
+code.
+
+## Answers from the phone
+
+Answers, GO and reject from the phone need the phone's own pairing, as on the
+laptop. Until then the phone shows the inbox read-only.
+
+1. On the laptop, in your own PowerShell terminal (not in a Claude Code,
+   worker or orchestrator shell, which is refused), run:
+
+   ```powershell
+   factory console pair --phone
+   ```
+
+   It prints `https://<machine>.<tailnet>.ts.net/#/pair?code=<code>`: no path
+   secret, since `tailscale serve` adds it. The link works once, within 10
+   minutes, and only on your phone through `tailscale serve`; the laptop's
+   browser cannot spend it, nor can the phone spend a laptop link.
+2. Open the link on the phone with Tailscale on. The page pairs and opens the
+   inbox. The cookie is `HttpOnly; SameSite=Strict; Secure`, and the phone's
+   browser keeps the write token in its `localStorage` for the ts.net address
+   until you clear that site's data on the phone or the console refuses it.
+   To clear it: in iOS Safari, Settings, Apps, Safari, Advanced, Website Data,
+   then swipe left on the ts.net address and delete it (on older iOS,
+   Settings, Safari, Advanced, Website Data); in Android Chrome, open the
+   console page, tap the icon left of the address, then Cookies and site data
+   (or Site settings) and Delete data. Menu names vary by version.
+3. A console restart unpairs the phone too; run step 1 again. A pairing also
+   ends after 72 hours without a write or reload and after 14 days.
+4. **A lost or stolen phone.** On the laptop run `factory console stop` and
+   `factory console start`: the restart unpairs every browser, the lost phone's
+   included. Then remove the phone from your tailnet in the Tailscale admin
+   console (Machines, the phone, Remove), so it cannot reach the laptop at all.
+   `factory console tailscale rotate` and the printed serve command, followed by
+   another restart, also replace the path secret the phone knew.
+
+The phone never starts a pairing: a request through `tailscale serve` that
+asks for a code is refused even with the right token, and the console has no
+other way to issue one. Every write from the phone needs the paired cookie,
+its write token, the `https://<machine>.<tailnet>.ts.net` Origin and a JSON
+body, on top of the checks above. The rules of the pairing itself are in
+[CONSOLE.md](CONSOLE.md#writes-and-pairing).
 
 ## Limits
 
@@ -132,9 +175,19 @@ console.
   read the serve configuration and the secret. Check 5 stops it from sending a
   request as you, unless it is an administrator. Such an account may still be
   able to have the Tailscale service open the connection for it (the local
-  API's dial function, used by `tailscale nc`); it gains nothing from that,
-  because every local account already reads the console through `127.0.0.1`.
-  On a laptop with one Windows account none of this applies.
+  API's `dial` function, used by `tailscale nc`), so check 5 then passes for
+  its request. For reads it gains nothing, because every local account already
+  reads the console through `127.0.0.1`. For writes the Tailscale proof is not
+  what protects you: the phone's write token is. Such a request carries no
+  paired cookie and no write token, which only your phone received, from a
+  link that only your own terminal printed. It cannot answer, GO or reject only
+  as long as it also cannot read `console.json`: the per-start token there asks
+  the console for a pairing code. The console writes `console.json` readable by
+  your account only and refuses to start when that cannot be applied or
+  verified, so this depends on that permission and on the console home
+  (`CLAUDE_FACTORY_CONSOLE_HOME`, or `console` in the runtime home) staying
+  private to your account; an administrator can read it anyway. On a laptop
+  with one Windows account none of this applies.
 - **Tagged devices** get no identity headers from Tailscale, so the console
   refuses them.
 - **Funnel turned on between two reads** of the state is still refused:
@@ -153,3 +206,5 @@ console.
 | `(proxy-proof)` | A request with Tailscale headers but without the current secret: run the printed serve command again after `rotate`. |
 | `(proxy-process)` | The connection was not opened by the running Tailscale service, or its owner could not be read. |
 | `(tailscale-login)`, `(tailscale-login-missing)` | Another account, a tagged device, or a sign-in other than the owner. |
+| The phone's inbox says `Read-only until this browser is paired` | Run `factory console pair --phone` in your own PowerShell on the laptop and open the link on the phone within 10 minutes ([Answers from the phone](#answers-from-the-phone)). |
+| `The pairing link is used, expired, unknown or meant for another device` | Each link works once, and a `--phone` link only on the phone, a plain `pair` link only on the laptop. Run the right command again. |

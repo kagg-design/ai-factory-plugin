@@ -166,6 +166,11 @@ function Invoke-FactoryConsoleSetup {
     if (($status.state -ne 'running' -or [int]$status.port -ne $portNumber) -and -not (Test-FactoryConsolePortFree -Port $portNumber)) {
         throw "Port $portNumber is in use by another program. Pick another with 'factory console setup --port N'. Nothing was changed."
     }
+    # A start writes console.json for the owner only and fails when it cannot:
+    # that is refused here too, before the task or the running console changes.
+    if ($status.state -ne 'running' -or $reason) {
+        Assert-FactoryConsoleOwnerOnlyFolder -Paths $paths -Name 'console.json' -Outcome 'Nothing was changed'
+    }
 
     $autostart = Update-FactoryConsoleSetupAutostart -Port $portNumber -PluginRoot $PluginRoot
     if ($reason) { Stop-FactoryConsole | Out-Null }

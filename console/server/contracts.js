@@ -30,6 +30,22 @@ export function checkStatusDocument(document) {
     return null;
 }
 
+// docs/dev/FACTORY-QUESTION-RECORDS.md: `factory question list --json`, schema 1.
+// A list whose projectId is not the factory it was read for belongs to another
+// factory, so none of its records is answered here.
+export function checkQuestionList(list, projectId) {
+    if (list === null || typeof list !== 'object' || Array.isArray(list) || !Array.isArray(list.records)) {
+        return { kind: 'questions-invalid', message: 'factory question list --json did not return a record list.' };
+    }
+    if (list.schemaVersion !== 1) {
+        return { kind: 'questions-schema', message: `Unknown question list schema version ${JSON.stringify(list.schemaVersion ?? null)}; this console reads version 1.` };
+    }
+    if (list.projectId !== projectId) {
+        return { kind: 'questions-ownership', message: `The question list is of factory ${JSON.stringify(list.projectId ?? null)}, not '${projectId}'.` };
+    }
+    return null;
+}
+
 const VOLATILE = new Set([
     'generatedAt', 'ageSeconds', 'stageAgeSeconds', 'stateAgeSeconds',
     'heartbeatAgeSeconds', 'heartbeatAt', 'lastTickAt', 'stateWrittenAt',

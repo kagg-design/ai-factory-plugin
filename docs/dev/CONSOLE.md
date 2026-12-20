@@ -1,17 +1,20 @@
 # Local console
 
 `factory console` runs a small local web service that shows every factory on
-this machine and updates the page live. It is a reader: it shows what the
-factory commands report, holds no factory lock, writes no factory state and is
-not needed by any factory or scheduler. Stopping it, or a crash, changes
-nothing for them.
+this machine and updates the page live. It shows what the factory commands
+report, holds no factory lock, writes no factory state itself and is not
+needed by any factory or scheduler. Stopping it, or a crash, changes nothing
+for them. Its only writes are existing operator commands run for the operator
+from the inbox: `factory question answer`, `factory go` and
+`factory reject -Keep` ([Inbox](#inbox)), and only from a browser page paired
+with `factory console pair` ([Writes and pairing](#writes-and-pairing)).
 
-It has the service, its read API and live stream, the factories overview,
+It has the service, its API and live stream, the factories overview,
 the factory screen with its tasks by state, the metrics page, the
-conversation page with search, and the gap, error and disconnection banners.
-Answers, GO and the inbox are separate work. The service accepts direct
-requests from this machine, and, when the owner sets it up, requests from
-their own phone through `tailscale serve`: see [CONSOLE-PHONE.md](CONSOLE-PHONE.md).
+conversation page with search, the inbox, and the gap, error and
+disconnection banners. The service accepts direct requests from this machine,
+and, when the owner sets it up, requests from their own phone through
+`tailscale serve`: see [CONSOLE-PHONE.md](CONSOLE-PHONE.md).
 To install or update it on your own machine in one step, follow
 [CONSOLE-INSTALL.md](CONSOLE-INSTALL.md).
 
@@ -33,6 +36,7 @@ factory console stop [--json]
 factory console status [--json]
 factory console install [--port N]
 factory console uninstall
+factory console pair [--open|--phone] [--json]
 factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]
 ```
 
@@ -44,6 +48,7 @@ factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--jso
 | `status` | `running` or `stopped`, the PID, the port, the URL, the start time and whether autostart is installed. `--json` prints the same as one document. |
 | `install` | Registers the logon task below; run it again to change the port. |
 | `uninstall` | Removes the logon task. A running console keeps running until `stop`. |
+| `pair` | Prints a one-time link that pairs a browser for answers, GO and reject; `--open` also opens it in the default browser, `--json` prints `{ url, target, expiresAt, ttlSeconds, opened }`. The link works once, within 2 minutes. `--phone` prints a link for your phone instead, valid for 10 minutes ([CONSOLE-PHONE.md](CONSOLE-PHONE.md#answers-from-the-phone)). Refused in an agent shell (`CLAUDE_FACTORY_TASK_ID`, `CLAUDE_FACTORY_ORCHESTRATOR` or `CLAUDECODE` set) and when the console is not running. |
 | `tailscale` | Phone access: the owner login, the ts.net name and the path secret, and the `tailscale serve` command to run ([CONSOLE-PHONE.md](CONSOLE-PHONE.md)). |
 
 The default port is **47800**. `CLAUDE_FACTORY_CONSOLE_PORT` changes the
@@ -79,10 +84,16 @@ overrides the directory):
 
 | File | Content |
 | --- | --- |
-| `console.json` | PID, process start time, port, instance ID and the shutdown token of the running service. |
+| `console.json` | PID, process start time, port, instance ID and the shutdown token of the running service. Readable by the current Windows account only, as the token asks for pairing codes; the console does not start when that cannot be applied. |
 | `console.log` | The service log, rotated at 1 MiB to `console.log.1`. Startup failures are written here too. |
 | `tailscale.json` | Phone access: owner login, ts.net name and path secret. Readable by the current Windows account only; kept across restarts. |
 | `setup.json` | Written by `setup`: the folder, the port and a hash of `console/server`, `console/dist`, `scripts/` (the read bridges dot-source them) and `MANIFEST.json` it started, so a re-run knows whether to restart. A missing or malformed file counts as absent. Uninstall leaves it; delete it by hand. No secret. |
+
+The service keeps pairing codes, paired sessions and write tokens only in its
+memory and writes none of them to these files or anywhere else. A paired
+browser does keep its own write token on disk: in its `localStorage` for the
+console's address, in the browser profile, until the site data is cleared or
+the console refuses it ([Writes and pairing](#writes-and-pairing)).
 
 A PID counts only while a `node` process with the recorded start time runs,
 so a reused PID is never taken for the console and never ended. `start` and
@@ -111,8 +122,10 @@ browser ──HTTP/SSE──▶ console/server (Node, 127.0.0.1 only)
 | `scripts/console-bridge.ps1` | The read bridge: one JSON request per line on stdin, one answer per line on stdout. The console runs two, one for metrics. |
 | `console/server/main.js` | Entry point. |
 | `console/server/app.js` | HTTP routes, static files, security headers. |
-| `console/server/identity.js` | The request identity hook and the direct loopback resolver. |
+| `console/server/identity.js` | The request identity hook, the direct loopback resolver and which identities may write. |
 | `console/server/tailscale.js`, `tailscale-state.js`, `tailscale-proof.js` | Phone access: the resolver, the Tailscale state monitor and the per-connection proof. |
+| `console/server/pairing.js` | Pairing codes and paired sessions, in memory. |
+| `console/server/actions.js`, `console/server/answers.js` | The two writes and their checks. |
 | `console/server/read-model.js` | Caches, change polling and the `status` and `events` notifications. |
 | `console/server/conversation-store.js` | Whole conversations in memory for search and message links. |
 | `console/server/contracts.js` | Schema check, sequence gaps and session problems. |
@@ -162,6 +175,25 @@ binds as that parameter's value even when it starts with `-`. Before that,
 the API accepts only task IDs matching `^[A-Za-z0-9][A-Za-z0-9._-]*$` (at
 most 128 characters) and starts nothing for a task the status document does
 not list.
+
+The writes and the free text in them follow the same rule. A record ID must
+match `^qr-[0-9a-f]{16}$`, an answer choice is `yes`, `no` or `other`, and the
+text of an Other answer, the overall note and a reject reason are one line of
+1-2000 characters with no character from the Unicode classes Cc, Cf, Zl, Zp,
+Co or Cn and no lone surrogate, so no zero-width, bidirectional, soft-hyphen,
+word-joiner or Unicode Tag character can hide text from the operator; the
+form drops them as they are typed and the factory CLI refuses the same
+classes. Because `pwsh -File` would bind
+a text argument that starts with a dash (also an en or em dash) as a parameter
+name, such as `-Repository:X`, each text argument gets one leading space,
+which the factory CLI trims; `factory reject` hands the reason on to
+`reject-task.ps1` as one `-Reason:<reason>` argument. A write is never killed
+on its 5-minute timeout, since it may already have reached the worker: the
+route answers 202 `{ running: true, message }`, the item stays locked (a second
+request gets 409 `in-progress`) until the process exits, and the console then
+reads that factory's questions and status again. A write settles one second
+after its process exits even when a child it started detached still holds the
+output pipes.
 
 ## Read contracts
 
@@ -238,8 +270,27 @@ end is read live, so new messages appear. The last page (`tail=1`) costs one
 `factory sessions` run when the conversation fits in one 1000-message page
 (that read is kept as the whole read) and two otherwise.
 
-The console reads no structured question records and has no questions
-endpoint; the inbox task adds them.
+4. **Question records**: `factory question list --json -Repository:<repo>`,
+   schema version 1, per factory with a known repository path
+   ([FACTORY-QUESTION-RECORDS.md](FACTORY-QUESTION-RECORDS.md)). A list with
+   another `schemaVersion`, or whose `projectId` is not the factory it was read
+   for, is a problem entry (`questions-schema`, `questions-ownership`) and none
+   of its records is shown. A record whose own `projectId` differs is never
+   shown either. A factory's list is read again after any of its
+   `question-record.*`, `question.*`, `task.*` or `go` events, after its own
+   status entry changed (ages and heartbeat times do not count) and at least
+   every 60 seconds while the inbox is open, but no sooner than 10 seconds
+   after its previous read: inside that interval the last list is served and
+   one read runs when it ends. After an answer, the list read for the reply
+   becomes the current one. At most two question list or inspect reads run at
+   a time across all factories.
+5. **GO and MY CALL details**: `factory inspect -Target:<task-id> -NoReconcile
+   -Repository:<repo>`, the existing read-only text view, once per shown
+   version of the task, shared by concurrent readers. Its `Plan summary`,
+   `Plan approach`, `Review`, `Review summary`, `My Call` and `Review risk`
+   lines are shown. The factory
+   records no rollback plan today; a `Rollback` line would be shown if it
+   appeared.
 
 ## HTTP API
 
@@ -256,12 +307,23 @@ All routes answer JSON with `Cache-Control: no-store`. Errors have the form
 | `GET /api/factories/<projectId>/search?q=<text>[&taskId=<id>][&offset=0][&limit=20]` | `{ query, taskId, results, paging, tasks, complete, error }`. `q` is 1-200 characters, matched as literal text, case-insensitively, in message text and tool step summaries; it is never a pattern. Without `taskId`, every task the status document lists is searched. `limit` is 1-100 and `offset` 0-100000. Each result has `taskId`, `sessionId`, `anchor`, `role`, `sessionRole`, `timestamp`, `field` (`text` or `tool`) and a one-line `snippet` of about 120 characters around the match. `tasks` gives each task's `state` (`searched`, `pending` or `error`), message count, `truncated` and match count. 404 for an unknown factory or a `taskId` it does not list. |
 | `GET /api/metrics?weeks=8` | `{ status, scope: "all", projectId: null, report, error }`: the weekly report of every factory in the status document and their total ([FACTORY-METRICS.md](FACTORY-METRICS.md)). `weeks` is 1-26. `report` is `null` with `error.kind = "metrics-read"` when the bridge failed, and `null` without an error when the status document itself is unusable (see `status.error`). |
 | `GET /api/factories/<projectId>/metrics?weeks=8` | The same for one factory (`scope: "factory"`). 404 when the factory is not in the status document. |
+| `GET /api/inbox` | `{ generatedAt, status, groups, problems, counts }`, below. |
+| `GET /api/factories/<projectId>/questions/<recordId>/anchor` | `{ taskId, anchor, error }`: the conversation anchor where the open record's question arose, or `null`. 404 for a record that is not open in that factory. |
+| `GET /api/factories/<projectId>/tasks/<taskId>/decision` | `{ version, details, error }` with `planSummary`, `planApproach`, `review`, `reviewSummary`, `myCall`, `risks` and `rollback` of a task waiting for GO or MY CALL; 404 for any other task. |
+| `POST /api/factories/<projectId>/questions/<recordId>/answer` | Answers an open record; see [Inbox](#inbox). Paired page only. |
+| `POST /api/factories/<projectId>/tasks/<taskId>/decision` | GO or reject for a task waiting for GO or MY CALL. Paired page only. |
+| `POST /api/console/pairing` | Used by `factory console pair`: `{ code, expiresAt, ttlSeconds, url }`. Needs the `X-Console-Token` header from `console.json` and refuses a request with `Origin` or `Sec-Fetch-Site`. |
+| `POST /api/console/pair` | `{ code }` from the console page: sets the paired cookie and returns `{ paired, writeToken, instanceId }`, the only answer that carries the write token; 403 `pairing` for a used, expired, replaced or unknown code. |
+| `POST /api/console/session` | `{ paired, instanceId }` when the paired cookie and its `X-Console-Write-Token` still pair the page; 401 `unpaired` or 403 `token` otherwise. Never returns the token. |
 | `GET /api/stream` | The event stream, below. |
 | `POST /api/console/shutdown` | Used by `factory console stop`; needs the `X-Console-Token` header from `console.json`. |
 
+No route serves the write token over a GET.
+
 A task ID outside the pattern in [Child processes](#child-processes) is
-refused with 400 (`error.kind = "task-id"`) on both task routes and as the
-search `taskId`. Other invalid parameters are 400 with `error.kind` `paging`,
+refused with 400 (`error.kind = "task-id"`) on the task routes and as the
+search `taskId`, a record ID outside `qr-` and 16 hexadecimal characters with
+400 (`record-id`). Other invalid parameters are 400 with `error.kind` `paging`,
 `query` or `target`. A refused request starts no child process. On the
 metrics routes, a factory ID that does not match
 `^[A-Za-z0-9][A-Za-z0-9._-]*$` (at most 200 characters) is refused with 400
@@ -271,9 +333,74 @@ one bridge read, whatever their `weeks`; a result is reused until a factory's
 event log or the status document changes or 60 seconds pass, and a failed
 read is not reused.
 
-The API is read-only: any other method is refused with 405. Future actions
-must call existing factory CLI commands and nothing else; answers, GO and inbox
-actions are not part of this version.
+Any other method is refused with 405. Every write calls an existing factory
+CLI command and nothing else.
+
+## Inbox
+
+`#/inbox` lists every open question record and every task the status document
+marks as waiting for GO or MY CALL (`waitingOn` `go` or `my-call`), across the
+factories of this machine. `#/inbox?task=<projectId>/<taskId>` shows one task.
+Entries are grouped by task; each group lists its records newest first, and
+groups are ordered by their newest record or decision. A record shows the
+factory, the task, its context, the numbered questions with their proposed
+answers, and `answeredBefore` with the earlier answer when present. A factory
+whose questions cannot be read, including one without a repository path, is
+listed as a problem.
+
+- **Answers.** Each question takes Yes, No or Other with text, and the record
+  takes an optional overall note. Nothing is preselected: the console never
+  fills in a proposed answer, and a `requiresHuman` record is marked as needing
+  the operator's own answer. The page sends the answer to
+  `POST .../questions/<recordId>/answer` with
+  `{ answers: [{ number, choice, text? }], note?, expectedVersion }`, where
+  `expectedVersion` is the record's `updatedAt` as shown. The service reads
+  the factory's records again with `--all` and refuses an unknown record (404),
+  a record of another factory (403, `ownership`), a record that is not open
+  (409, `record-closed`), a missing, repeated or unknown question number, a
+  bad choice or text (400), a record changed since it was shown (409,
+  `changed`) and one that is not answerable now (409, `not-answerable`, with
+  its blocker). It then runs
+  `factory question answer <recordId> --qN yes|no|other:TEXT ... [--note TEXT]
+  -Repository:<repo>`, which delivers the answer through `answer-task.ps1` with
+  operator attribution, and returns `{ result, record }`: the CLI's JSON and
+  the record read again. A refusal by the CLI, such as a stale answer, is a
+  409 with its message; a CLI that outlives the 5-minute wait is a 202
+  "still running" ([Child processes](#child-processes)). Text with control,
+  format (zero-width, bidirectional, soft hyphen, Unicode Tags), separator,
+  private-use or unassigned characters is refused. When a record
+  changes while it is shown, the page asks the operator to read it again and
+  keeps only the answers to questions whose text and proposal did not change.
+- **GO and MY CALL.** A decision shows the status reason and the plan, review,
+  My Call reason and risks from `factory inspect`. GO runs `factory go
+  <taskId>`; Reject runs `factory reject <taskId> -Keep [reason]`, which keeps
+  the worktree and branch. Both ask for a confirmation first and send the
+  shown `expectedVersion` (`<stage>@<updatedAt>`); the service reads the
+  status again and refuses a task that no longer waits (409, `not-waiting`) or
+  changed (409, `changed`). Discarding a task's artifacts stays in the factory
+  CLI. A factory without a repository path shows the decision read-only with a
+  "decide in the factory" notice.
+- **Conversation links.** Each question links to
+  `#/factory/<projectId>/task/<taskId>/conversation?anchor=<anchor>&from=<encoded inbox route>`.
+  The anchor is the last message of the record's asking attempt (and session,
+  when recorded) at or before the record was created; without one the link
+  has no anchor and opens at the latest message.
+- **Live updates.** The page reloads the inbox on every `questions` message
+  of the stream and when a `status` message changes the tasks waiting for GO
+  or MY CALL; other status pushes do not reload it.
+- **An answer is only an answer.** Sending answers runs `factory question
+  answer` and nothing else: it records the operator's answer exactly as that
+  command does in a terminal. It never runs GO, approves a review, passes a
+  merge gate or decides MY CALL, also for a task that waits for GO; those stay
+  the separate GO and Reject buttons below, or the factory CLI.
+- **Pairing.** A browser that is not paired sees the inbox read-only, with a
+  notice to run `factory console pair` (`--phone` for the phone); Send, GO
+  and Reject stay disabled. Answers from the phone need the phone's own
+  pairing: the Tailscale identity alone writes nothing
+  ([Writes and pairing](#writes-and-pairing)).
+- Questions stay with the operator: the console never posts them to Asana, a
+  ticket's reporter or anyone else, and it answers only records of factories
+  in this machine's status document.
 
 ## Live updates
 
@@ -284,6 +411,7 @@ actions are not part of this version.
 | `hello` | `instanceId` of this service run and `lastId`. Sent on every connection, without an ID. |
 | `status` | The `/api/factories` snapshot without `lastEvents`, when anything but ages and heartbeat times changed, or the error changed. |
 | `events` | `{ projectId, events, readState, baseline, lastEvent }`: the events that are new since the last read of that factory's log, its read state and its newest event (`null` for an empty log). The first read of a log is a `baseline` with no events. |
+| `questions` | `{ projectId }`: a question record of that factory was asked, merged, answered or withdrawn, or one of its tasks moved; the inbox reloads. |
 | `resync` | The client must reload `/api/factories`. |
 
 Every `status` and `events` message has the ID `<instanceId>-<n>`, and the
@@ -313,7 +441,9 @@ seconds keeps the connection open.
   neither header.
 - **Loopback is not authentication.** Any local account or process on this
   machine can reach `127.0.0.1:<port>` and read factory status and transcript
-  text through the API. Only the shutdown route needs the token.
+  text through the API. The shutdown route needs the shutdown token.
+- **Writes** need a paired browser page; see
+  [Writes and pairing](#writes-and-pairing).
 - **Phone access.** With `tailscale.json` present, a resolver before the
   loopback one accepts a request proxied by `tailscale serve` only with the
   path secret, a `Tailscale-User-Login` equal to the configured owner, the
@@ -330,7 +460,121 @@ seconds keeps the connection open.
   answering local requests; with phone access it also runs `tailscale`,
   `sc.exe` and `netstat.exe` as described there.
 - The shutdown token is random per start, kept in `console.json` and passed to
-  the service in its environment, never on its command line.
+  the service in its environment, never on its command line. Children of the
+  service do not inherit it.
+
+### Writes and pairing
+
+An answer, a GO and a reject are written as the operator, so the console
+accepts them only from a browser page the operator paired explicitly:
+
+1. `factory console pair` (refused in an agent shell, below) reads
+   the shutdown token from `console.json` and asks
+   `POST /api/console/pairing` for a code: 128 random bits, valid for 2
+   minutes, one at a time (a new code replaces an unused one). It prints
+   `http://127.0.0.1:<port>/#/pair?code=<code>`. `factory console pair
+   --phone` asks for a phone code instead, with the body
+   `{ "target": "phone" }`, valid for 10 minutes, and prints
+   `https://<host>/#/pair?code=<code>` (see
+   [CONSOLE-PHONE.md](CONSOLE-PHONE.md#answers-from-the-phone)). Only a direct
+   local request with the shutdown token gets a code; a request through
+   `tailscale serve` is refused with 403 `identity`, so a phone can never
+   start a pairing.
+2. The page at that link removes the code from the address bar and history
+   and posts it once to `POST /api/console/pair`. The service spends the code
+   on the first correct try, also when it has expired, and answers with a
+   cookie `factory_console_<port>=<64 hex>; HttpOnly; SameSite=Strict; Path=/`
+   (with `; Secure` for the phone, whose page is HTTPS) and a separate write
+   token. A laptop code is spent only by a direct `127.0.0.1` page and a phone
+   code only by the owner's page through `tailscale serve`. This answer is the
+   only one that ever carries the write token. A used, expired, replaced,
+   unknown or other-device code is refused with 403 `pairing`.
+3. **Where the token is kept.** The page stores the write token, with the
+   console's instance ID, in the browser's `localStorage` for the console's
+   origin, under the key `factory-console-pairing`. That is on disk, in the
+   browser profile (on the laptop for `http://127.0.0.1:<port>`, on the phone
+   for `https://<host>`), and it stays there after the browser closes; a page
+   on another port or site cannot read it. The service writes neither the
+   token nor the session to disk. To remove the token, clear the site data of
+   the console's address in the browser's settings (in Chrome or Edge: Site
+   settings, the address, Delete data; on a phone, iOS Safari or Android Chrome,
+   see [CONSOLE-PHONE.md](CONSOLE-PHONE.md#answers-from-the-phone), which also
+   says what to do with a lost phone); the console also drops a token it no
+   longer accepts, and a token outlives no console restart.
+4. Every write then needs, in this order: an identity that may write
+   (`canWrite` in `identity.js`: `local`, and with phone access the configured
+   Tailscale owner), the console's own `Origin` for that identity
+   (`http://127.0.0.1:<port>` or `http://localhost:<port>` locally,
+   `https://<host>` from the phone)
+   with `Sec-Fetch-Site: same-origin` (403 `browser-required` without them),
+   the paired cookie (401 `unpaired`), its write token in
+   `X-Console-Write-Token` (403 `token`; a double submit of the cookie's
+   session), `Content-Type: application/json` (415) and a body of at most
+   16 KiB, with or without `Content-Length` (413). Nothing is read from the
+   body and no command runs before these checks pass.
+5. After a reload the page checks the token it kept with
+   `POST /api/console/session`, which passes the same checks as a write and
+   answers `{ paired, instanceId }` without the token. When the token is
+   missing, refused or from another console start, the page removes it from
+   `localStorage`, but only while it is still the token that was refused: a
+   newer pairing that another tab stored meanwhile is kept and checked. The
+   page then shows the inbox read-only with the hint to run
+   `factory console pair`, as for a browser that was never paired. No route
+   gives out the token for the cookie alone.
+6. A paired session ends after 72 hours without a request it authorized (the
+   cookie and its token), and 14 days after pairing in any case; an ended
+   session reads as unpaired (401 `unpaired`). Codes, sessions (at most 16,
+   looked up by the SHA-256 of the cookie, bound to the identity that paired
+   them: a laptop session never works from the phone, nor the reverse) and
+   the service's copy of the write tokens exist only in its memory: a restart
+   unpairs every browser. Only the browser's copy of the token is on disk
+   (step 3).
+
+**Threat model.** The console guards against other web pages and against
+local programs that merely reach the port. A page on another site cannot
+send a write (Origin, Sec-Fetch-Site, SameSite=Strict, the preflight forced
+by the JSON content type and the custom header), and cannot read the token.
+Cookies are scoped to a host, not to a port: the browser also sends the
+paired cookie to every other server on `127.0.0.1`, such as an app that
+`factory preview` serves at `http://127.0.0.1:<appPort>` or any other local
+development server the operator opens in the same browser. Such a server
+holds the cookie and can forge `Origin` and `Sec-Fetch-Site`, so the cookie
+alone is not enough: no route returns the write token for it, every write
+also needs the token, and the token lives only in the console origin's
+storage, which a page on another port cannot read.
+A local program, such as `curl` or a worker shell following instructions in a
+ticket, gets no token from any open route, has no paired cookie, and is
+refused for sending no browser headers, so the console gives it no trivial
+write path. `factory console pair` refuses to run in an agent shell, so that
+an agent cannot pair a browser and have its GO recorded as the operator's:
+when `CLAUDE_FACTORY_TASK_ID` (a Claude or Codex worker session),
+`CLAUDE_FACTORY_ORCHESTRATOR` (an orchestrator started by `factory start`:
+Claude, Codex or Google) or `CLAUDECODE` (any Claude Code session) is set, it
+asks for no code, prints no link and tells the operator to run it in their
+own PowerShell terminal. Factory has no other marker of a Codex shell. These
+three markers guard against accidental or naive pairing, such as an agent
+following instructions in a ticket; they do not stop a determined process of
+the same Windows user, which can unset them.
+This matters because the console's own children drop `CLAUDE_FACTORY_TASK_ID`
+(they act for the operator), so the CLI's worker guard cannot stop a write
+that reaches them. Processes of the same Windows user are
+still powerful: one that reads `console.json`, forges the browser headers on
+purpose, unsets `CLAUDE_FACTORY_TASK_ID` or simply runs `factory go` itself
+can act as the operator, and the console cannot tell it from the operator.
+A program of the same Windows user can also read the token the laptop
+browser stored in its profile.
+
+**From the phone.** The owner's phone writes with the same proof as the
+laptop: the paired cookie, its write token and the page's Origin. Its pairing
+comes only from `factory console pair --phone`, which prints the link in the
+owner's own terminal and is refused in agent shells; a phone request can
+neither ask for a code nor spend a laptop code, and a phone without a pairing
+stays read-only. The Tailscale proof only says a request came from the owner
+through `tailscale serve`; it is not enough to write. That matters because
+another Windows account on the laptop may be able to have the Tailscale
+service open the proof connection for it (the local API's `dial`, see
+[CONSOLE-PHONE.md](CONSOLE-PHONE.md#limits)): without the phone's write token
+such a request still writes nothing.
 
 ## Interface
 
@@ -342,7 +586,8 @@ that names them, and the base buttons, status badge and count bubble in
 artifact differ, the app wins. The theme follows the system unless chosen in
 the header, and is set before the first paint.
 
-- **Header**: the name, the live connection state and the theme switch.
+- **Header**: the name, the Metrics and Inbox links (the inbox with the
+  waiting count), the live connection state and the theme switch.
 - **Overview** (`#/`): one card per factory with `running` or `idle`, paused,
   the scheduler health and phrase, active workers and capacity, the count of
   items waiting for the operator with their types (`counts.operatorItems` and
@@ -414,9 +659,11 @@ the header, and is set before the first paint.
   loads, so the console shows nothing until one is renamed; the build does
   not check it. A hash no screen has shows a short notice. `paths` in
   `console/ui/src/routes.js` builds the links, also to the inbox screen
-  before it exists; `paths.metrics(projectId)` opens one factory's metrics
+  (`screens/inbox.jsx`); `paths.metrics(projectId)` opens one factory's metrics
   (`screens/factory-metrics.jsx`) and `paths.conversation(projectId, taskId,
   { anchor, session, at, from })` a conversation.
+- **Inbox** (`screens/inbox.jsx`, `Inbox.jsx`, `QuestionRecord.jsx`,
+  `DecisionCard.jsx`): see [Inbox](#inbox). Answer buttons are at least 44 pixels high.
 - **Gap banner** (`GapBanner.jsx`): every unknown schema, stale status,
   incomplete event read, `seq` gap and session problem is listed, never
   collapsed into a number.
@@ -506,14 +753,47 @@ The build fails while the lock file holds any host but the npm registry.
   intervals while the status read is held back; event reads that do not wait
   for a slow status read; task summaries from the event log; the task groups
   and the waiting-for-operator counts against `test/fixtures/status-v1.json`;
-  and the route table with the conversation route and its `from` back link
-  check.
+  the route table with the conversation route and its `from` back link
+  check; the inbox grouping and order, a foreign or closed record, a repeated
+  question merged into its open record shown once, the anchor and inspect
+  parsing; per-factory question invalidation, at most two reads at a time and
+  the minimum interval per factory; every answer refusal (no Origin or
+  Sec-Fetch-Site, no or unknown paired cookie, missing or wrong token,
+  cross-site, content type, size with and without `Content-Length`, JSON,
+  record ID, project, record, ownership, closed, numbers, choice, text with
+  controls or invisible formatting characters, changed, not answerable), none
+  of which runs a command; pairing (an unpaired local client gets no token and
+  cannot write, a client with only the paired cookie and forged browser
+  headers gets no token and cannot answer or GO, a used, expired, replaced or
+  wrong code is refused, the cookie flags, a paired page answers, GOs and
+  rejects and keeps working after a reload, a cookie from another console
+  start is unknown, a session ends after 72 idle hours and after 14 days with
+  an injected clock); a write that outlives its timeout reported as running
+  with its item locked; the answers kept after a changed record is read
+  again; an answer to a task waiting for GO that runs only `factory question
+  answer` and leaves the task waiting; a stored pairing kept when an older
+  token is refused (`pairing-store.test.js`); phone writes
+  (`phone-writes.test.js`: an unpaired phone stays read-only, a phone cannot
+  ask for a code or spend a laptop code, a phone code pairs only the phone, with
+  a Secure cookie, on the stripped path, and its session never works from the
+  laptop); the CLI argument arrays, run without a shell, against a mocked CLI.
 - `tests/console.tests.ps1` (run by `tests/run-tests.ps1`): start, stop and
   status idempotency, the loopback listener, the token kept out of status,
-  dead and reused PIDs, a corrupt record, an abandoned lock, a busy port,
-  argument errors, `factory console tailscale` and the phone access status,
-  the logon task with the Task Scheduler mocked, and the Node
+  `factory console pair` against the real service (no open GET serves a token,
+  the code is not on disk, the page pairs once, a used code is refused,
+  `factory console pair` is refused with each agent-shell variable and prints
+  no link or code, `--phone` prints a ts.net link without the path secret
+  and needs phone access), dead and reused PIDs, a corrupt record, an abandoned lock,
+  a busy port, argument errors, `factory console tailscale` and the phone
+  access status, the logon task with the Task Scheduler mocked, and the Node
   tests.
+- `tests/console-inbox.tests.ps1`: a fixture factory's record answered through
+  the endpoint with the real factory CLI (`console/test/inbox-e2e.js`): the
+  script pairs and sends the requests the paired page would send, with Node's
+  `fetch`; the answer reaches `answer-task.ps1` verbatim, the record closes as
+  answered by the operator and the task resumes. It also rejects two tasks
+  with reasons that start with a dash and an en dash, as the console runs
+  `factory reject -Keep`.
 - `tests/console-install.tests.ps1`: `setup` with the Task Scheduler mocked:
   a missing or too-old Node, missing files, an elevated session and a busy
   port change nothing; a fresh install with zero factories; re-runs that keep
@@ -522,6 +802,9 @@ The build fails while the lock file holds any host but the npm registry.
   `tailscale.json` changed or removed and a missing or malformed
   `setup.json`; an elevated task that refuses the update; no secret or token
   in the output; and the CLI usage.
+- No test runs a browser: the React interface (pairing page, read-only state,
+  answer and decision forms) is checked by building it, not by an automated
+  browser test.
 
 ## Troubleshooting
 
@@ -534,6 +817,9 @@ The build fails while the lock file holds any host but the npm registry.
 | The page shows "Factory status cannot be shown" | `factory status --json --all` returned an unknown schema version or failed: the console and the plugin are from different versions, or the command fails; run it in a terminal. |
 | Event gaps or an incomplete read | The factory lost events or a segment is missing; see [FACTORY-EVENT-LOG.md](FACTORY-EVENT-LOG.md). The console only reports them. |
 | Sessions are missing or rejected | See [SESSION-INDEX.md](SESSION-INDEX.md); the reasons are those of `factory sessions`. |
+| The inbox says "Read-only until this browser is paired" | Run `factory console pair` in your own PowerShell terminal (not in a worker, orchestrator or Claude Code shell) and open the printed link in this browser within 2 minutes; for the phone, run `factory console pair --phone` on the laptop, in your own PowerShell terminal, and open its link on the phone within 10 minutes. A console restart unpairs every browser, and a pairing ends after 72 hours without a write or reload and after 14 days in any case. |
+| "The pairing link is used, expired, unknown or meant for another device" | Each link works once, within 2 minutes (10 for `--phone`), only the newest one works, and a `--phone` link works only on the phone. Run `factory console pair` again. |
+| A write answers "Still running" | The factory command took over 5 minutes and still runs; the inbox updates when it ends. Do not send it again; check the task with `factory inspect`. |
 | `Request refused (cross-site)` or `(origin)` | The page was opened from a link on another site, or another page called the API. Open `http://127.0.0.1:<port>/` from the address bar or a bookmark. |
 | The phone gets `Request refused (...)` | See the table in [CONSOLE-PHONE.md](CONSOLE-PHONE.md#troubleshooting). |
 | A task's conversation answers 404 | Only tasks in the status document (unfinished tasks) have a conversation route; read a finished task with `factory sessions <task-id>`. |

@@ -1,4 +1,6 @@
+import { paths } from '../routes.js';
 import { useTheme } from '../theme.js';
+import { NavBadge } from './base.jsx';
 
 const ICON = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true };
 const THEMES = [
@@ -32,7 +34,7 @@ const CONNECTION = {
     offline: { label: 'Reconnecting', dot: 'bg-danger', text: 'text-danger' },
 };
 
-export default function Header({ connection, onHome, onMetrics, metricsActive = false }) {
+export default function Header({ connection, onHome, onMetrics, metricsActive = false, waiting = 0, inbox = false }) {
     const state = CONNECTION[connection] ?? CONNECTION.connecting;
     return (
         <nav className="sticky top-0 z-30 border-b border-border bg-background pt-[env(safe-area-inset-top)]">
@@ -46,6 +48,11 @@ export default function Header({ connection, onHome, onMetrics, metricsActive = 
                     className={`rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors hover:bg-muted focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${metricsActive ? 'text-primary' : 'text-muted-foreground hover:text-foreground'}`}>
                     Metrics
                 </button>
+                <a href={paths.inbox()} aria-current={inbox ? 'page' : undefined}
+                    className={`inline-flex h-9 items-center rounded-lg px-2 text-sm font-semibold transition-colors hover:bg-muted focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${inbox ? 'text-primary' : 'text-foreground'}`}>
+                    Inbox
+                    <NavBadge count={waiting} label={`${waiting} waiting on you`} />
+                </a>
                 <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${state.text}`} role="status" aria-live="polite">
                     <span className={`h-2 w-2 rounded-full ${state.dot}`} aria-hidden="true" />
                     {state.label}

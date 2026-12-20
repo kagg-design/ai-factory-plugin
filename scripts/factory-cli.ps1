@@ -1499,7 +1499,9 @@ function Write-CliReject {
         "-TaskId", $TaskId,
         "-ClaudeCommand", $ClaudeCommand
     )
-    if ($Reason) { $arguments += @("-Reason", $Reason) }
+    # One `-Reason:value` argument: pwsh -File would bind a reason that starts with a
+    # dash (also an en or em dash), passed on its own, as a parameter name.
+    if ($Reason) { $arguments += "-Reason:$Reason" }
     if ($Confirm) { $arguments += "-Yes" }
     if ($Preserve) { $arguments += "-Keep" }
     $result = Invoke-CliJsonScript -ScriptName "reject-task.ps1" -Arguments $arguments
@@ -2189,7 +2191,8 @@ function Write-CliHelp {
             "  factory status --json [--all]",
             "  factory stats [--days N]",
             "  factory console setup [--port N] [--json]  (install or update the console in one step)",
-            "  factory console start|stop|status|install|uninstall [--port N] [--json]  (local read-only console)",
+            "  factory console start|stop|status|install|uninstall [--port N] [--json]  (local console)",
+            "  factory console pair [--open|--phone] [--json]  (pair this browser, or with --phone your phone, for answers, GO and reject)",
             "  factory console tailscale [set <owner-login> <machine>.<tailnet>.ts.net|command|rotate|clear]  (phone access)",
             "  factory ci [status|acknowledge <full-published-sha> <reason>]",
             "  factory pr <task-id>  (recover an interrupted automatic PR opening)",
@@ -2277,8 +2280,10 @@ function Write-CliHelp {
                 'factory console stop [--json]',
                 'factory console status [--json]',
                 'factory console install [--port N] | factory console uninstall',
+                'factory console pair [--open|--phone] [--json]',
                 'factory console tailscale [set <owner-login> <machine>.<tailnet>.ts.net|command|rotate|clear] [--json]',
-                'Runs the local console: a Node service bound to 127.0.0.1 that serves a read-only view of every factory on this machine.',
+                'Runs the local console: a Node service bound to 127.0.0.1 that shows every factory on this machine and its inbox.',
+                'pair prints (with --open also opens) a one-time link, valid for 2 minutes, that lets this browser answer questions, GO and reject; --phone prints a link for your phone through Tailscale, valid for 10 minutes. Run it in your own terminal: an agent shell cannot pair.',
                 'tailscale configures phone access through tailscale serve and prints the serve command; it never runs tailscale itself. Run it in your own terminal: the printed command holds the path secret. See docs/dev/CONSOLE-PHONE.md.',
                 'start and stop are idempotent; a stale PID or lock is cleared. The default port is 47800 (CLAUDE_FACTORY_CONSOLE_PORT overrides it).',
                 'install registers a per-user logon task without elevation; uninstall removes it. See docs/dev/CONSOLE.md.',
@@ -2745,7 +2750,7 @@ if ($normalizedCommand -eq "status") {
 
 if ($normalizedCommand -eq 'console') {
     # Machine-wide: no project context, initialization or reconciliation.
-    $consoleUsage = 'Use: factory console setup|start|stop|status|install|uninstall [--port N] [--json], or factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]'
+    $consoleUsage = 'Use: factory console setup|start|stop|status|install|uninstall [--port N] [--json], factory console pair [--open|--phone] [--json], or factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]'
     if ($anyDestructiveOptionsUsed -or $startOptionsUsed -or $fileOptionUsed) { throw $consoleUsage }
     if ($Target -and $Target.ToLowerInvariant() -eq 'setup') { Invoke-FactoryConsoleSetupCommand -Options @($remainingValues) -PluginRoot $pluginRoot; exit 0 }
     # The control script's own usage predates setup: name it here.

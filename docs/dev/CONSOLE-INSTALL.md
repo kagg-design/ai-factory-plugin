@@ -36,8 +36,10 @@ factory console setup
 It does, in this order:
 
 1. checks that it runs on Windows and not elevated, that Node is new enough,
-   that the shipped console files are there and that the port is free. If one
-   check fails, it says which and changes nothing;
+   that the shipped console files are there, that the port is free and, when
+   it is to start the console, that the console folder can keep `console.json`
+   readable by your account only. If one check fails, it says which and
+   changes nothing;
 2. registers the logon task through `factory console install`, or replaces
    it when the folder or the port changed; a matching task is kept. The task
    starts the console when you sign in, with your limited token;
@@ -92,10 +94,16 @@ secret as part of the serve command. If that has happened, run
   the Tailscale headers gets 403. The commands are in
   [CONSOLE-PHONE.md](CONSOLE-PHONE.md#check-that-others-are-refused).
 
-## Pair the inbox (follow-up)
+## Pair the inbox
 
-> **Not available yet.** Pairing the console with the inbox will be described
-> here once the inbox is published. Skip this step for now.
+The inbox shows questions, GO and MY CALL read-only until you pair. To answer
+from the laptop, run `factory console pair` (or `factory console pair --open`)
+and open the printed one-time link in the browser. To answer from the phone,
+run `factory console pair --phone` and open its link on the phone. Run both
+in your own terminal, not through an AI agent: an agent shell is refused.
+What pairing protects and how to unpair are in
+[CONSOLE.md](CONSOLE.md#writes-and-pairing) and
+[CONSOLE-PHONE.md](CONSOLE-PHONE.md#answers-from-the-phone).
 
 ## Update
 

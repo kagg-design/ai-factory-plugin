@@ -1,17 +1,22 @@
 // The console's view of every factory on the machine. It reads only through
 // `sources` (factory status --json, Read-FactoryEvents and the metrics computed
-// from it, factory sessions) and keeps the results in memory; it writes nothing.
+// from it, factory sessions, factory question list --json, factory inspect)
+// and keeps the results in memory; it writes nothing.
 
 import { EventEmitter } from 'node:events';
+import { decisionVersion, isDecisionTask } from './answers.js';
 import {
-    checkStatusDocument, conversationNotices, conversationProblems, findSequenceGaps, gapsWithin,
+    checkQuestionList, checkStatusDocument, conversationNotices, conversationProblems, findSequenceGaps, gapsWithin,
     isTaskId, lastSequence, projectDataPath, statusFingerprint, summarizeTasks,
 } from './contracts.js';
 import {
     ConversationStore, describeMatch, findMatches, FULL_PAGE, locateMessage, pageFits, pageOf, readWholeConversation,
 } from './conversation-store.js';
+import { buildInbox, parseInspectDetails, questionAnchor } from './inbox.js';
 
 const sourceError = (kind, error) => ({ kind, message: String(error?.message ?? error) });
+// Events after which a factory's open records or their answerable flag can differ.
+const INBOX_EVENT = /^(question-record\.|question\.|task\.|go$)/;
 
 // The most weeks a metrics request may ask for (?weeks=1-26).
 export const METRICS_WEEKS = 26;
@@ -28,6 +33,21 @@ export function sliceMetrics(report, weeks) {
     };
 }
 
+// Runs at most `limit` of the given jobs at a time, in the order they came.
+export function createLimiter(limit) {
+    let running = 0;
+    const waiting = [];
+    const next = () => {
+        if (running >= limit || !waiting.length) return;
+        running++;
+        const { job, resolve, reject } = waiting.shift();
+        Promise.resolve().then(job).then(resolve, reject).finally(() => { running--; next(); });
+    };
+    return (job) => new Promise((resolve, reject) => { waiting.push({ job, resolve, reject }); next(); });
+}
+
+const projectPrints = (document) => new Map((document?.projects ?? []).map((project) => [project?.projectId, statusFingerprint(project)]));
+
 export class ReadModel extends EventEmitter {
     // statusChangeMinMs: a changed state file triggers a status read no sooner
     // than this after the last one finished, because one read of every factory
@@ -35,12 +55,19 @@ export class ReadModel extends EventEmitter {
     // searchBudgetMs: how long a search waits for whole-conversation reads; the
     // reads go on in the background and the answer lists the pending tasks.
     // searchFreshMs: how long a finished search job answers new queries.
-    constructor({ sources, statusFloorMs = 60_000, statusChangeMinMs = 20_000, probeIntervalMs = 2_000, reconcileThrottleMs = 15_000, metricsMaxAgeMs = 60_000, searchBudgetMs = 4_000, searchFreshMs = 30_000, searchJobsMax = 8, conversationStore = null, now = Date.now, log = () => {} }) {
+    // readConcurrency: question lists and inspect reads run at most this many at a time.
+    // questionMinIntervalMs: a factory's question list is read again no sooner
+    // than this after its last read; a change inside the interval is read at its end.
+    constructor({ sources, statusFloorMs = 60_000, statusChangeMinMs = 20_000, probeIntervalMs = 2_000, reconcileThrottleMs = 15_000, metricsMaxAgeMs = 60_000, searchBudgetMs = 4_000, searchFreshMs = 30_000, searchJobsMax = 8, conversationStore = null,
+        readConcurrency = 2, questionMinIntervalMs = 10_000, now = Date.now, log = () => {} }) {
         super();
-        Object.assign(this, { sources, statusFloorMs, statusChangeMinMs, probeIntervalMs, reconcileThrottleMs, metricsMaxAgeMs, searchBudgetMs, searchFreshMs, searchJobsMax, now, log });
+        Object.assign(this, { sources, statusFloorMs, statusChangeMinMs, probeIntervalMs, reconcileThrottleMs, metricsMaxAgeMs, searchBudgetMs, searchFreshMs, searchJobsMax, questionMinIntervalMs, now, log });
         this.metrics = new Map();
         this.conversations = conversationStore ?? new ConversationStore({ now });
         this.searchJobs = new Map();
+        this.limit = createLimiter(readConcurrency);
+        this.questionTimers = new Map();
+        this.projectPrints = new Map();
         this.status = { fetchedAt: null, document: null, error: null };
         this.statusPrint = null;
         // Counts changes of the status document; cache keys use it, not the document.
@@ -54,6 +81,11 @@ export class ReadModel extends EventEmitter {
         this.timer = null;
         this.active = false;
         this.ticking = null;
+        this.questions = new Map();
+        this.questionReads = new Map();
+        this.questionGeneration = 0;
+        this.details = new Map();
+        this.detailReads = new Map();
     }
 
     statusSnapshot() {
@@ -80,6 +112,14 @@ export class ReadModel extends EventEmitter {
             }
             this.statusPrint = this.status.document ? statusFingerprint(this.status.document) : null;
             if (this.statusPrint !== previous.print) { this.statusVersion++; this.metrics.clear(); }
+            // Only the factories whose entry changed read their questions again.
+            if (this.status.document) {
+                const prints = projectPrints(this.status.document);
+                for (const id of new Set([...prints.keys(), ...this.projectPrints.keys()])) {
+                    if (prints.get(id) !== this.projectPrints.get(id)) this.invalidateQuestions(id);
+                }
+                this.projectPrints = prints;
+            }
             if (this.statusPrint !== previous.print || JSON.stringify(this.status.error) !== previous.error) {
                 this.emit('status', this.statusSnapshot());
             }
@@ -141,7 +181,129 @@ export class ReadModel extends EventEmitter {
             this.metrics.clear();
             this.emit('events', { projectId: project.projectId, events: added, readState: state, baseline: !previous, lastEvent: entry.events.at(-1) ?? null });
         }
+        if (previous && added.some((event) => INBOX_EVENT.test(String(event?.type ?? '')))) this.questionsChanged(project.projectId);
         return entry;
+    }
+
+    // The factory's records may have changed: read them again and tell the stream.
+    // list: a `question list --json --all` the caller just read (after an answer),
+    // kept as the current read instead.
+    questionsChanged(projectId, list = null) {
+        if (list && !checkQuestionList(list, projectId)) {
+            this.questionGeneration++;
+            this.questions.set(projectId, { readAt: this.now(), records: list.records.filter((record) => record?.status === 'open'), error: null, stale: false });
+        } else {
+            this.invalidateQuestions(projectId);
+        }
+        this.emit('questions', { projectId });
+    }
+
+    // Marks one factory's question read, or every one, as stale; a read already
+    // running when this happens is not kept as current.
+    invalidateQuestions(projectId = null) {
+        this.questionGeneration++;
+        for (const [id, entry] of this.questions) if (projectId === null || id === projectId) entry.stale = true;
+    }
+
+    // Open question records of one factory from `factory question list --json`.
+    // A stale read younger than questionMinIntervalMs is served as it is, and
+    // one read runs when the interval ends; the stream hears of any change.
+    projectQuestions(project) {
+        const id = project.projectId;
+        const entry = this.questions.get(id);
+        const age = entry ? this.now() - entry.readAt : Infinity;
+        if (entry && !entry.stale && age < this.statusFloorMs) return Promise.resolve(entry);
+        if (this.questionReads.has(id)) return this.questionReads.get(id);
+        if (entry && age < this.questionMinIntervalMs) {
+            this.readQuestionsLater(project, this.questionMinIntervalMs - age);
+            return Promise.resolve(entry);
+        }
+        const generation = this.questionGeneration;
+        const startedAt = this.now();
+        const pending = this.limit(async () => {
+            let next;
+            try {
+                const list = await this.sources.readQuestions({ repositoryPath: project.repositoryPath });
+                const problem = checkQuestionList(list, id);
+                next = { readAt: this.now(), records: problem ? [] : list.records, error: problem };
+            } catch (error) {
+                next = { readAt: this.now(), records: entry?.records ?? [], error: sourceError('questions-read', error) };
+            }
+            next.stale = generation !== this.questionGeneration;
+            // A list stored after this read started (an answer's) is newer.
+            const current = this.questions.get(id);
+            if (next.stale && current && current !== entry && current.readAt >= startedAt) return current;
+            this.questions.set(id, next);
+            return next;
+        }).finally(() => this.questionReads.delete(id));
+        this.questionReads.set(id, pending);
+        return pending;
+    }
+
+    readQuestionsLater(project, delay) {
+        const id = project.projectId;
+        if (this.questionTimers.has(id)) return;
+        const timer = setTimeout(async () => {
+            this.questionTimers.delete(id);
+            const before = JSON.stringify(this.questions.get(id)?.records ?? null);
+            const after = await this.projectQuestions(project).catch(() => null);
+            if (after && JSON.stringify(after.records) !== before) this.emit('questions', { projectId: id });
+        }, Math.max(0, delay));
+        timer.unref?.();
+        this.questionTimers.set(id, timer);
+    }
+
+    async getInbox() {
+        const snapshot = await this.getStatus();
+        const projects = (snapshot.document?.projects ?? []).filter((project) => project?.ok && project.repositoryPath);
+        // The limiter runs these one or two at a time.
+        await Promise.all(projects.map((project) => this.projectQuestions(project)));
+        return {
+            generatedAt: new Date(this.now()).toISOString(),
+            status: { fetchedAt: snapshot.fetchedAt, stale: snapshot.stale, error: snapshot.error },
+            ...buildInbox(snapshot.document, this.questions),
+        };
+    }
+
+    // The conversation anchor where an open record's question arose, or null.
+    async getQuestionAnchor(projectId, recordId) {
+        const { project } = await this.findProject(projectId);
+        if (!project) return null;
+        const entry = project.ok && project.repositoryPath ? await this.projectQuestions(project) : null;
+        const record = entry?.records.find((item) => item?.id === recordId && item.projectId === projectId);
+        if (!record) return { unknownRecord: true };
+        const page = 1000;
+        let read = await this.getConversation(projectId, record.taskId, { offset: 0, limit: page });
+        const total = read?.conversation?.paging?.total ?? 0;
+        if (total > page) read = await this.getConversation(projectId, record.taskId, { offset: total - page, limit: page });
+        const error = read?.unknownTask ? { kind: 'unknown-task', message: `Task '${record.taskId}' is not in the status document.` } : read?.error ?? null;
+        return { projectId, recordId, taskId: record.taskId, anchor: questionAnchor(read?.conversation?.messages, record), error };
+    }
+
+    // Plan, review risks and My Call of a GO or MY CALL task, per shown version.
+    async getDecisionDetails(projectId, taskId) {
+        const { project } = await this.findProject(projectId);
+        if (!project) return null;
+        const task = (project.tasks ?? []).find((item) => item?.taskId === taskId);
+        if (!task || !isDecisionTask(task)) return { notWaiting: true };
+        const version = decisionVersion(task);
+        const key = `${projectId}/${taskId}`;
+        if (this.details.get(key)?.version === version) return this.details.get(key).value;
+        if (!project.repositoryPath) return { projectId, taskId, version, details: null, error: { kind: 'repository-unresolved', message: 'The factory has no known repository path.' } };
+        // One inspect per task version at a time, through the shared limiter.
+        const reading = `${key}@${version}`;
+        if (this.detailReads.has(reading)) return this.detailReads.get(reading);
+        const pending = this.limit(async () => {
+            try {
+                const value = { projectId, taskId, version, details: parseInspectDetails(await this.sources.readTaskDetails({ repositoryPath: project.repositoryPath, taskId })), error: null };
+                this.details.set(key, { version, value });
+                return value;
+            } catch (error) {
+                return { projectId, taskId, version, details: null, error: sourceError('inspect-read', error) };
+            }
+        }).finally(() => this.detailReads.delete(reading));
+        this.detailReads.set(reading, pending);
+        return pending;
     }
 
     async projectEvents(project) {
@@ -436,6 +598,8 @@ export class ReadModel extends EventEmitter {
 
     async close() {
         this.setActive(false);
+        for (const timer of this.questionTimers.values()) clearTimeout(timer);
+        this.questionTimers.clear();
         await this.ticking;
     }
 }

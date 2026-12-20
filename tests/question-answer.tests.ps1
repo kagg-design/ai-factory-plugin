@@ -62,6 +62,23 @@ try {
         $refusal = Get-QuestionAnswerRefusal $recordId $case.tokens
         Assert-QuestionAnswer ($refusal -match $case.pattern) "Expected '$($case.pattern)' for $($case.tokens -join ' '), got '$refusal'."
     }
+    # Hidden characters, as the console refuses them: a Unicode Tag, the word joiner, soft hyphen,
+    # interlinear annotation, zero-width space, a private-use and a lone surrogate, plus line breaks.
+    foreach ($hidden in @([char]::ConvertFromUtf32(0xE0041), [string][char]0x2060, [string][char]0x00AD, [string][char]0xFFF9,
+            [string][char]0x200B, [string][char]0xE000, [string][char]0xD800, "`r", "`t")) {
+        foreach ($tokens in @(@('--q1', "other:yes${hidden}no", '--q2', 'no', '--q3', 'yes'), @('--q1', 'yes', '--q2', 'no', '--q3', 'yes', '--note', "note${hidden}x"))) {
+            $refusal = Get-QuestionAnswerRefusal $recordId $tokens
+            Assert-QuestionAnswer ($refusal -match 'invisible or control character \(U\+[0-9A-F]{4,6}\)') "A hidden character was accepted in '$($tokens -join ' ')': '$refusal'."
+        }
+    }
+    foreach ($hidden in @([char]::ConvertFromUtf32(0xE0041), [string][char]0x2060, [string][char]0x00AD, [string][char]0xFFF9)) {
+        $refusal = ''
+        try { Assert-FactoryQuestionText "Use Redis?$hidden" 'question text' } catch { $refusal = $_.Exception.Message }
+        Assert-QuestionAnswer ($refusal -match 'invisible or control character') "Question text accepted a hidden character: '$refusal'."
+    }
+    $multiLine = ''
+    try { Assert-FactoryQuestionText "Use Redis?`r`nSuggested default: 1`tok, Gr$([char]0xFC)$([char]0xDF)e $([char]::ConvertFromUtf32(0x1F600))" 'question text' } catch { $multiLine = $_.Exception.Message }
+    Assert-QuestionAnswer (-not $multiLine) "Multi-line visible question text was refused: '$multiLine'."
     Assert-QuestionAnswer ((Get-QuestionAnswerRefusal 'qr-missing' @('--q1', 'yes')) -match 'Unknown question record') 'An unknown record was not refused.'
     $task = @((Read-FactoryJson $context.statePath).tasks | Where-Object id -eq 'blocked-task')[0]
     Assert-QuestionAnswer ($task.status -eq 'blocked' -and $task.attempts -eq 1 -and -not (Test-Path (Join-Path $worktree 'FACTORY-DECISIONS.md'))) 'A refused answer reached the worker.'

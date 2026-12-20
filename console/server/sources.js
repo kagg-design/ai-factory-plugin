@@ -5,6 +5,11 @@
 //     and the metrics computed from the same read in a second bridge
 //     (docs/dev/FACTORY-METRICS.md)
 //   - `factory status` to reconcile, then `factory sessions` (docs/dev/SESSION-INDEX.md)
+//   - `factory question list --json` (docs/dev/FACTORY-QUESTION-RECORDS.md)
+//   - `factory inspect TASK_ID -NoReconcile` for a GO or MY CALL plan and risks
+// and the only ways it writes, each an existing operator command:
+//   - `factory question answer RECORD_ID --qN yes|no|other:TEXT [--note TEXT]`
+//   - `factory go TASK_ID` and `factory reject TASK_ID -Keep [REASON]`
 // Every child gets an environment without the worker, orchestrator and actor
 // variables, so the factory CLI acts for the operator who opened the console.
 
@@ -12,6 +17,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { CHOICES, DECISIONS, isRecordId } from './answers.js';
 import { isTaskId } from './contracts.js';
 
 const INHERITED_ROLE_VARIABLES = ['CLAUDE_FACTORY_TASK_ID', 'CLAUDE_FACTORY_ORCHESTRATOR', 'CLAUDE_FACTORY_EVENT_ACTOR', 'CLAUDE_FACTORY_CONSOLE_TOKEN'];
@@ -24,21 +30,29 @@ export function childEnvironment(env = process.env) {
     return copy;
 }
 
-export function runProcess(command, args, { cwd = os.homedir(), timeoutMs = 120_000, killOnTimeout = true, env = childEnvironment() } = {}) {
+// settleOnExitMs: resolve that long after the process exits even when a child
+// it started detached still holds its output pipes open.
+// A timeout rejects with kind 'timeout'; without killOnTimeout the process
+// keeps running and the error's `exited` promise resolves when it ends.
+export function runProcess(command, args, { cwd = os.homedir(), timeoutMs = 120_000, killOnTimeout = true, settleOnExitMs = null, env = childEnvironment() } = {}) {
     return new Promise((resolve, reject) => {
         const child = spawn(command, args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        const exited = new Promise((resolveExit) => { child.once('exit', () => resolveExit()); child.once('error', () => resolveExit()); });
         const stdout = [];
         const stderr = [];
         let settled = false;
         const finish = (callback) => { if (!settled) { settled = true; clearTimeout(timer); callback(); } };
         const timer = setTimeout(() => finish(() => {
             if (killOnTimeout) child.kill();
-            reject(new Error(`${path.basename(command)} ${args.slice(-4).join(' ')} did not finish within ${Math.round(timeoutMs / 1000)} s.`));
+            const error = new Error(`${path.basename(command)} ${args.slice(-4).join(' ')} did not finish within ${Math.round(timeoutMs / 1000)} s.`);
+            reject(Object.assign(error, { kind: 'timeout', exited: killOnTimeout ? null : exited }));
         }), timeoutMs);
         child.stdout.on('data', (chunk) => stdout.push(chunk));
         child.stderr.on('data', (chunk) => stderr.push(chunk));
+        const done = (code) => finish(() => resolve({ code, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') }));
         child.on('error', (error) => finish(() => reject(error)));
-        child.on('close', (code) => finish(() => resolve({ code, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') })));
+        child.on('close', done);
+        if (settleOnExitMs !== null) child.on('exit', (code) => setTimeout(() => done(code), settleOnExitMs).unref?.());
     });
 }
 
@@ -50,11 +64,27 @@ export function namedArgument(name, value) {
     return `-${name}:${value}`;
 }
 
-function parseJsonOutput(result, what) {
-    if (result.code !== 0) {
+// Free text for a write can start with a dash, and pwsh -File binds such an
+// argument as a parameter name (also with an en or em dash: '-Repository:X'
+// or '\u2013ClaudeCommand:X'). A leading space keeps it a value; the factory
+// CLI trims it.
+export function textArgument(value) {
+    if (typeof value !== 'string' || !value.trim() || /[\0\r\n]/.test(value)) throw new Error(`Refusing text ${JSON.stringify(value)}.`);
+    return ` ${value}`;
+}
+
+// A write command's failure keeps the CLI's own last lines for the operator.
+export class CliError extends Error {
+    constructor(what, result) {
         const detail = result.stderr.trim().split(/\r?\n/).slice(-3).join(' ') || `exit code ${result.code}`;
-        throw new Error(`${what} failed: ${detail}`);
+        super(`${what} failed: ${detail}`);
+        this.kind = 'cli';
+        this.exitCode = result.code;
     }
+}
+
+function parseJsonOutput(result, what) {
+    if (result.code !== 0) throw new CliError(what, result);
     try {
         return JSON.parse(result.stdout);
     } catch {
@@ -119,6 +149,8 @@ export class ReadBridge {
     }
 }
 
+const WRITE_OPTIONS = (cwd) => ({ cwd, timeoutMs: 300_000, killOnTimeout: false, settleOnExitMs: 1_000 });
+
 export function createCliSources({ pluginRoot, pwsh = 'pwsh', log = () => {}, run = runProcess, bridge = null, metricsBridge = null }) {
     const entry = path.join(pluginRoot, 'factory.ps1');
     const factory = (args, options) => run(pwsh, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', entry, ...args], options);
@@ -146,6 +178,38 @@ export function createCliSources({ pluginRoot, pwsh = 'pwsh', log = () => {}, ru
             });
             const args = ['sessions', namedArgument('Target', taskId), ...page, namedArgument('Repository', repositoryPath)];
             return parseJsonOutput(await factory(args, { cwd: repositoryPath, timeoutMs: 120_000 }), 'factory sessions');
+        },
+        async readQuestions({ repositoryPath, all = false }) {
+            const args = ['question', 'list', '--json', ...(all ? ['--all'] : []), namedArgument('Repository', repositoryPath)];
+            return parseJsonOutput(await factory(args, { cwd: repositoryPath, timeoutMs: 60_000 }), 'factory question list --json');
+        },
+        // Saved state only: -NoReconcile, so the read starts no session reconciliation.
+        async readTaskDetails({ repositoryPath, taskId }) {
+            if (!isTaskId(taskId)) throw new Error(`Refusing task ID ${JSON.stringify(taskId)}.`);
+            const result = await factory(['inspect', namedArgument('Target', taskId), '-NoReconcile', namedArgument('Repository', repositoryPath)], { cwd: repositoryPath, timeoutMs: 60_000 });
+            if (result.code !== 0) throw new CliError('factory inspect', result);
+            return result.stdout;
+        },
+        // A write is never killed half way: it may already have reached the worker.
+        async answerQuestion({ repositoryPath, recordId, answers, note = '' }) {
+            if (!isRecordId(recordId)) throw new Error(`Refusing record ID ${JSON.stringify(recordId)}.`);
+            const tokens = answers.flatMap(({ number, choice, text }) => {
+                if (!Number.isInteger(number) || number < 1 || number > 99 || !CHOICES.includes(choice)) throw new Error(`Refusing answer ${JSON.stringify({ number, choice })}.`);
+                return [`--q${number}`, choice === 'other' ? `other:${textArgument(text)}` : choice];
+            });
+            if (!tokens.length) throw new Error('Refusing an answer without questions.');
+            const args = ['question', 'answer', recordId, ...tokens, ...(note ? ['--note', textArgument(note)] : []), namedArgument('Repository', repositoryPath)];
+            return parseJsonOutput(await factory(args, WRITE_OPTIONS(repositoryPath)), 'factory question answer');
+        },
+        async decideTask({ repositoryPath, taskId, decision, reason = '' }) {
+            if (!isTaskId(taskId)) throw new Error(`Refusing task ID ${JSON.stringify(taskId)}.`);
+            if (!DECISIONS.includes(decision)) throw new Error(`Refusing decision ${JSON.stringify(decision)}.`);
+            const args = decision === 'go'
+                ? ['go', namedArgument('Target', taskId), namedArgument('Repository', repositoryPath)]
+                : ['reject', namedArgument('Target', taskId), '-Keep', ...(reason ? [textArgument(reason)] : []), namedArgument('Repository', repositoryPath)];
+            const result = await factory(args, WRITE_OPTIONS(repositoryPath));
+            if (result.code !== 0) throw new CliError(`factory ${decision}`, result);
+            return { output: result.stdout.trim().split(/\r?\n/).slice(-40).join('\n') };
         },
         readEvents({ projectData, taskId = '' }) {
             return reader.request('events', { projectData, taskId });

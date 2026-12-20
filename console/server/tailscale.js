@@ -44,8 +44,10 @@
 // `tailscale nc`), so another Windows account that tailscaled lets use that
 // API may be able to have tailscaled itself open the connection. Such an account already reads everything the console serves
 // through 127.0.0.1. That is why the tailscale identity never gets more rights
-// than the local one: today every route is read-only for both, and the
-// shutdown route accepts the local identity only.
+// than the local one, and why its proof alone writes nothing: an answer, GO or
+// reject from the phone also needs the cookie and write token of a pairing that
+// only `factory console pair --phone` in the owner's own terminal starts.
+// The shutdown route and the pairing codes accept the local identity only.
 
 import { timingSafeEqual } from 'node:crypto';
 import net from 'node:net';
