@@ -76,7 +76,7 @@ function Test-FactoryMergeGate {
     if ($asana) {
         $remote = Get-FactoryAsanaTask -Config $Config -Gid ([string]$Task.id)
         if ((Get-FactoryAsanaField -Task $remote -Gid ([string]$Config.asana.fields.factory)) -ne [string]$Config.asana.fields.taken) {
-            throw 'Asana task is no longer Taken. A new Ready requires a fresh run.'
+            throw 'Asana task is no longer Taken. The legacy run cannot merge.'
         }
         $notes += "`n" + [string]$remote.notes
     }

@@ -110,7 +110,7 @@ function Get-FactoryAsanaCommentActor {
         return $Matches[1].ToLowerInvariant()
     }
     if ($Text -match '^\s*ANSWER \([^()\r\n]+ via terminal\):') { return 'operator' }
-    if ($Text -match '^\s*(?:TAKEN|QUESTION|DONE|FAILED|MERGE GATE) \(factory\):' -or $Text -match '^\s*\[[^\]\r\n]+\]') { return 'factory' }
+    if ($Text -match '^\s*(?:TAKEN|PICKED UP|QUESTION|DONE|FAILED|MERGE GATE) \(factory\):' -or $Text -match '^\s*\[[^\]\r\n]+\]') { return 'factory' }
     return 'operator'
 }
 
@@ -155,11 +155,12 @@ function Get-FactoryOwnRepo {
 }
 
 function Get-FactoryAsanaSearchTasks {
-    param($Config, [string]$Path, [string]$FallbackPath)
+    param($Config, [string]$Path, [string]$FallbackPath, [string]$After = '')
     # Search has no next_page. Use the documented created_at cursor with an
     # overlapping millisecond and deduplication. If a timestamp bucket fills a
     # page, use the strongly paginated project listing to avoid dropping ties.
-    $rows = @{}; $cursor = ''
+    # -After starts the cursor, so older tasks are not listed at all.
+    $rows = @{}; $cursor = $After
     while ($true) {
         $query = $Path + '&limit=100&sort_by=created_at&sort_ascending=true'
         if ($cursor) { $query += '&created_at.after=' + [Uri]::EscapeDataString($cursor) }
@@ -190,61 +191,21 @@ function Assert-FactoryTaskRepo {
     param($Config, [string]$Repository, [string]$Notes, [switch]$Force)
     $own = Get-FactoryOwnRepo -Config $Config -Repository $Repository
     $target = Resolve-FactoryTaskRepo -Config $Config -Notes $Notes
-    if (-not $target) { throw 'Asana task has no Repo header and defaultRepo is not configured.' }
+    if (-not $target -and -not $Force) { throw 'Asana task has no Repo header and defaultRepo is not configured.' }
     if ($own -ne $target -and -not $Force) { throw "Task belongs to repo '$target'; this factory is '$own'. Use --force to import it explicitly." }
 }
 
-function Confirm-FactoryAsanaClaim {
-    param($Config, [string]$Gid)
-    Set-FactoryAsanaField -Config $Config -Gid $Gid -Field ([string]$Config.asana.fields.factory) -Value ([string]$Config.asana.fields.taken)
-    $readBack = Get-FactoryAsanaTask -Config $Config -Gid $Gid
-    if ((Get-FactoryAsanaField -Task $readBack -Gid ([string]$Config.asana.fields.factory)) -ne [string]$Config.asana.fields.taken) {
-        throw 'Claim aborted: Factory read-back is not Taken.'
+# The Factory value a starting run keeps. The field is retired: a new run
+# never claims it and must not start on a ticket that a legacy run still holds
+# as Taken or Question; a legacy run (AsanaMode) keeps its own value.
+function Get-FactoryAsanaLegacyHold {
+    param($Config, $AsanaTask, [bool]$AsanaMode)
+    $value = Get-FactoryAsanaField -Task $AsanaTask -Gid ([string]$Config.asana.fields.factory)
+    if ($AsanaMode) { return $value }
+    if ($value -and $value -in @([string]$Config.asana.fields.taken, [string]$Config.asana.fields.question)) {
+        throw 'Asana task is held as Taken or Question by a legacy Factory run; finish or release that run first.'
     }
-}
-
-function Reset-FactoryAsanaRun {
-    param($Context, $Fresh)
-    $lock = Enter-FactoryMutex -ProjectKey ([string]$Context.projectKey)
-    try {
-        $state = Read-FactoryJson -Path $Context.statePath
-        $task = Get-FactoryTask -State $state -TaskId ([string]$Fresh.gid)
-        if ([string]$task.status -in @('starting', 'planning', 'running', 'integrating', 'production', 'cleaning') -or
-            (Test-FactoryTaskHasLiveSession -Task $task)) { throw 'Previous run is still active; release it before reclaiming Ready.' }
-        $history = @(Get-FactoryNestedValue -Target $task -Name 'previousRuns' -Default @())
-        $snapshot = $task | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 80 | ConvertFrom-Json -DateKind String
-        $snapshot.PSObject.Properties.Remove('previousRuns')
-        Set-FactoryProperty -Target $task -Name 'previousRuns' -Value @($history + @($snapshot))
-        foreach ($name in @('commit', 'branch', 'worktree', 'workerResult', 'resultRecordedAt', 'resultInvalidatedAt', 'plan', 'planRecordedAt',
-            'review', 'approval', 'integration', 'production', 'cleanup', 'backgroundSession', 'syncPreparation',
-            'pendingInstructions', 'reworkRequestedAt', 'holdReason', 'heldFromStatus', 'error', 'asanaQuestion',
-            'asanaSyncedState', 'asanaSpecPath', 'security', 'mergeGate', 'launchStartedAt', 'launchCompletedAt',
-            'launchFailedAt', 'launchProcessId', 'launchProcessStartTimeUtc', 'completedAt', 'testDatabase',
-            'rockId', 'rockDispatchId', 'rockAppliedActions', 'rockAnswer')) {
-            Set-FactoryProperty -Target $task -Name $name -Value $null
-        }
-        Set-FactoryProperty -Target $task -Name 'title' -Value ([string]$Fresh.name)
-        Set-FactoryProperty -Target $task -Name 'brief' -Value ([string]$Fresh.notes)
-        Set-FactoryProperty -Target $task -Name 'acceptanceCriteria' -Value @()
-        Set-FactoryProperty -Target $task -Name 'sourceNotes' -Value @('Fresh run from the latest Ready description.')
-        Set-FactoryProperty -Target $task -Name 'runId' -Value ([Guid]::NewGuid().ToString('N'))
-        Set-FactoryProperty -Target $task -Name 'readyClaimedAt' -Value (Get-FactoryUtcTimestamp)
-        Set-FactoryProperty -Target $task -Name 'attemptPrepared' -Value $false
-        Set-FactoryProperty -Target $task -Name 'status' -Value 'queued'
-        Set-FactoryProperty -Target $task -Name 'asanaState' -Value 'Taken'
-        Set-FactoryProperty -Target $task -Name 'asanaMode' -Value $true
-        Set-FactoryProperty -Target $task -Name 'startMode' -Value 'auto'
-        Set-FactoryProperty -Target $task -Name 'updatedAt' -Value (Get-FactoryUtcTimestamp)
-        Write-FactoryJsonAtomic -Path $Context.statePath -Value $state
-    } finally { Exit-FactoryMutex -Mutex $lock }
-}
-
-function Test-FactoryAsanaRunCanRestart {
-    param($Task)
-    $source = Get-FactoryNestedValue $Task 'source'
-    $asana = [bool](Get-FactoryNestedValue $Task 'asanaMode' $false) -or [string](Get-FactoryNestedValue $source 'adapter') -eq 'asana'
-    return $asana -and [string]$Task.status -notin @('queued', 'starting', 'planning', 'running', 'integrating', 'production', 'cleaning') -and
-        -not (Test-FactoryTaskHasLiveSession -Task $Task)
+    return ''
 }
 
 function Move-FactoryAsanaTask {

@@ -179,6 +179,19 @@
     }
   },
   "poll": { "intervalMinutes": 5, "maxParallelWorkers": 2 },
+  "autopilot": {
+    "enabled": false,
+    "products": [],
+    "productField": "",
+    "typeField": "Type",
+    "skipTypes": ["Service Request"],
+    "skipSections": ["Hold Off On"],
+    "ownerGid": "",
+    "createdAfter": "",
+    "allowedCreators": [],
+    "headerRouting": true,
+    "pickupStartMode": "auto"
+  },
   "questions": { "answerPollMinutes": 5, "timeoutHours": 24 },
   "launcher": { "path": "" },
   "rocks": { "enabled": false, "configPath": "" }

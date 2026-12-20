@@ -181,7 +181,9 @@ Before enabling, import source snapshots and review all ownership bindings. A
 project must have its existing Factory runtime initialized. Starting this feature
 does not create a project runtime or resume an explicitly paused factory.
 Updating the board is a separate durable projection and never blocks native
-completion. Set `direct.publication.enabled:true` and initially use
+completion. It writes the Factory field of owned tasks as Taken, Question, Done
+or Failed only; Ready is retired, so a queued task is not projected and keeps
+its current field value. Set `direct.publication.enabled:true` and initially use
 `transport:"disabled"` to inspect factory review proposals. The existing ROCK
 adapter is enabled with `transport:"existing-rock"` after capability verification.
 The legacy `direct.browserProjection` and browser receipts remain available for
@@ -220,8 +222,8 @@ comments do not control this local mode; migrate that control explicitly.
 For rollback, pause the ROCK and drain/hold its direct tasks first. Keep the
 project binding available while a direct worker is waiting for its answer. Then
 disable future direct scheduling. Retain all ROCK/project state and snapshots.
-Do not turn legacy Ready polling back on for unfinished direct work without
-reconciling task ownership. No runtime deletion or automatic migration is involved.
+Legacy Ready polling is retired; do not route unfinished direct work through
+autopilot pickup without reconciling task ownership. No runtime deletion or automatic migration is involved.
 
 ## Verification and rollout
 

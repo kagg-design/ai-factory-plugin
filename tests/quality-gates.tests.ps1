@@ -98,7 +98,7 @@ try {
     Assert-Quality ((Invoke-FactorySecurityCheck $config $repository $repository).summary -eq 'not configured for this repo') 'Unconfigured security was not skipped.'
     $config.repo = 'exampleapp'
 
-    $global:QualityremoteValue = [string]$config.asana.fields.ready; $global:QualityreadBackTaken = $true
+    $global:QualityremoteValue = [string]$config.asana.fields.taken; $global:QualityreadBackTaken = $true
     $global:Qualityposts = New-Object Collections.Generic.List[string]; $global:Qualitycomments = @(); $global:QualityfixtureTasks = @(); $global:QualityfixtureStories = @{}
     $global:QualityRequests = [Collections.Generic.List[string]]::new()
     function Invoke-RestMethod {
@@ -124,12 +124,7 @@ try {
         }
         throw "Unexpected fixture request $Method $route. No network allowed."
     }
-    $global:QualityreadBackTaken = $false
-    $claimError = ''
-    try { Confirm-FactoryAsanaClaim $config '123' } catch { $claimError = $_.Exception.Message }
-    Assert-Quality ($claimError -match 'read-back is not Taken') 'Lost claim was accepted.'
-    $global:QualityreadBackTaken = $true
-    Confirm-FactoryAsanaClaim $config '123'
+    Assert-Quality ($null -eq (Get-Command Confirm-FactoryAsanaClaim -ErrorAction SilentlyContinue)) 'The retired Factory = Ready claim is still available.'
 
     $task = [pscustomobject]@{ id = '123'; url = $null; source = $null; commit = ('a' * 40); brief = 'Merge gate: ask Alex before merging'; asanaMode = $true; status = 'approved'; attempts = 1; branch = 'old'; worktree = 'retained'; workerResult = [pscustomobject]@{ commit = 'old' }; backgroundSession = $null }
     $lock = Enter-FactoryMutex $context.projectKey
@@ -159,9 +154,6 @@ try {
     Assert-Quality (-not (Test-FactoryMergeGate $context $config $task)) 'Old confirmation approved a new SHA.'
     Assert-Quality (Test-FactoryMergeGate $context $config $task -TerminalYes) 'Terminal yes was ignored.'
     Assert-Quality ($global:Qualityposts[-1] -match 'Operator confirmed \(terminal\)') 'Terminal confirmation was not posted.'
-    Reset-FactoryAsanaRun $context ([pscustomobject]@{ gid = '123'; name = 'Fresh'; notes = "New description`nStart-from: abcdef0123" })
-    $fresh = (Read-FactoryJson $context.statePath).tasks[0]
-    Assert-Quality ($fresh.status -eq 'queued' -and $null -eq $fresh.commit -and $null -eq $fresh.worktree -and $null -eq $fresh.workerResult -and $fresh.brief -match 'New description' -and $fresh.previousRuns.Count -eq 1) 'Re-Ready reused a stale result or lost retained run.'
     $activity = Get-FactoryWorkerActivity ([pscustomobject]@{ launchStartedAt = [DateTime]::UtcNow.AddHours(-3).ToString('o'); backgroundSession = [pscustomobject]@{ lastSeenAt = Get-FactoryUtcTimestamp } })
     Assert-Quality (([DateTime]::UtcNow - $activity).TotalHours -gt 2) 'Poll heartbeat concealed a stalled worker.'
 
@@ -206,6 +198,7 @@ try {
         @{ id = '456'; field = 'done' }
         @{ id = '457'; field = 'failed' }
         @{ id = '458'; field = 'taken' }
+        @{ id = '459'; field = 'question' }
     )) {
         $id = $case.id
         $field = $case.field
@@ -219,9 +212,15 @@ try {
         $message = ''
         try { $null = & (Join-Path $PluginRoot 'scripts\start-worker-session.ps1') -Repository $repository -TaskId $id -ClaudeCommand $fakeClaude } catch { $message = $_.Exception.Message }
         Assert-Quality ($global:QualityRequests -contains "GET /tasks/$id") "Manual launch skipped the fresh read for $field task $id."
-        Assert-Quality ($message -ceq 'Only Factory = Ready can be claimed by a new manual worker.') "Expected a Ready refusal for $field task $id, got '$message'."
+        # The Factory field is retired: a manual launch never claims it, and it
+        # refuses only a ticket another legacy run still holds (Taken/Question).
+        if ($field -in @('taken', 'question')) {
+            Assert-Quality ($message -match 'held as Taken or Question by a legacy Factory run') "Manual launch started on a ticket a legacy run holds as $field`: '$message'."
+        } else {
+            Assert-Quality ($message -notmatch 'Factory|Ready|Taken') "Manual launch consulted the retired Factory field for $field task $id`: '$message'."
+        }
         Assert-Quality (-not ($global:QualityRequests -notlike 'GET *')) "Manual launch attempted an Asana write for $field task $id."
-        Assert-Quality (-not @(Get-ChildItem $context.worktreeRoot -Directory).Count) "Manual launch created a checkout for $field task $id."
+        Assert-Quality (-not [bool](Get-FactoryTask (Read-FactoryJson $context.statePath) $id).asanaMode) "Manual launch entered the legacy Factory-field transport for $field task $id."
     }
     $config.repo = 'exampleapp'; Write-FactoryJsonAtomic $context.configPath $config
     $seeds = Get-FactoryMetricsSeeds -Config $config

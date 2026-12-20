@@ -40,6 +40,7 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'session-transcripts.ps1')
 . (Join-Path $PSScriptRoot 'console-control.ps1')
 . (Join-Path $PSScriptRoot 'console-autostart.ps1')
+. (Join-Path $PSScriptRoot 'autopilot-intake.ps1')
 # The CLI acts for whoever typed it, never for an actor inherited from a worker or the scheduler.
 Set-FactoryEventActor -Actor $(if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { 'orchestrator' } else { 'operator' })
 
@@ -820,6 +821,11 @@ function Write-CliStatus {
     if ($Config.allowedProviders.Count -lt 3) { $runtimeLabel += " / allowed $($Config.allowedProviders -join ', ')" }
     $lines.Add("$($script:Tree.Vertical)  $activity $($script:Tree.Horizontal) $runtimeLabel $($script:Tree.Horizontal) coding slots $activeWorkers/$concurrency $($script:Tree.Horizontal) scheduler $scheduler")
     $lines.Add("$($script:Tree.Vertical)  attention $($script:Tree.Horizontal) AI actions $($aiActions.Count) $($script:Tree.Horizontal) human decisions $($humanDecisions.Count) $($script:Tree.Horizontal) blocked tasks $blockedTaskCount")
+    $intakeFailures = Get-FactoryAutopilotFailureNotice (Get-FactoryAutopilotFailures -ProjectData ([string]$Context.projectData) -State $State)
+    foreach ($intakeNotice in @((Get-FactoryAutopilotNotice -Config $Config), $intakeFailures)) {
+        if (-not $intakeNotice) { continue }
+        Add-CliWrappedLine -Lines $lines -FirstPrefix "$($script:Tree.Vertical)  board intake $($script:Tree.Horizontal) " -ContinuationPrefix "$($script:Tree.Vertical)                 " -Text $intakeNotice
+    }
     if ($null -ne $ClaudeRemoteControl) {
         foreach ($line in (Format-FactoryClaudeRemoteControl $ClaudeRemoteControl)) {
             $lines.Add("$($script:Tree.Vertical)  $line")
@@ -1056,6 +1062,10 @@ function Write-CliInspect {
         $testCommand = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $test -Name "command") -Fallback "unnamed check"
         $testStatus = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $test -Name "status") -Fallback "unknown"
         Add-CliInspectLine -Lines $lines -Text "Test: $testStatus $($script:Tree.Horizontal) $testCommand"
+    }
+    foreach ($phase in 'workerResult','review','integration','production') {
+        $mirror = Get-CliProperty (Get-CliProperty $task $phase) 'publicMirrorCheck'
+        if ($mirror) { Add-CliInspectLine -Lines $lines -Text "Public mirror ($phase): $(ConvertTo-CliLine $mirror.summary)" }
     }
     $workerEventWarning = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $task -Name "workerEventWarning")
     if ($workerEventWarning) { Add-CliInspectLine -Lines $lines -Text "Warning: $workerEventWarning" }

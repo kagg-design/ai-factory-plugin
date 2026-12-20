@@ -636,7 +636,8 @@ config, so a project cannot weaken them.
 | `asana.fields.*`, `asana.sections.*` | empty strings | Custom field option and section GIDs for the configured project. |
 | `asana.operatorGid` | empty | Identity required for comment-based operator approvals and answers. |
 | `asana.postStartComment`, `postCompletionComment`, `markCompleteAfterProduction` | `false` | Optional Asana updates. |
-| `poll.intervalMinutes`, `poll.maxParallelWorkers` | `5`, `2` | Ordinary Asana intake cadence and held-task cap. |
+| `poll.intervalMinutes`, `poll.maxParallelWorkers` | `5`, `2` | Autopilot pickup cadence and the cap on open picked-up tasks. |
+| `autopilot.*` | off | Board pickup routing; see [Autopilot intake](#autopilot-intake). |
 | `questions.answerPollMinutes`, `questions.timeoutHours` | `5`, `24` | Asana answer checks and timeout. |
 | `launcher.path` | empty | Optional legacy ROCK launcher. Direct ROCK can coexist; this remains a fallback for unowned ordinary tasks. |
 | `rocks.enabled`, `rocks.configPath` | `false`, empty | Opt-in direct ROCK and its private coordinator configuration. Use native `factory rock configure` for reviewed bindings. |
@@ -645,6 +646,100 @@ config, so a project cannot weaken them.
 | `archiveSeed.recoveryFiles`, `archiveSeed.excludedCommits` | empty arrays | Explicit completed-archive recovery inputs. |
 | `repos.<repo>.securityCommand`, `securityPresentWhen` | no profiles | Optional security check for **this** Factory's `repo` slug. `securityPresentWhen` supports `composer.json has scripts.security`; a profile for another slug is ignored and removed on compaction. |
 
+### Autopilot intake
+
+Autopilot picks up new tickets on the intake board (`asana.project`) for the
+products this factory owns, without a manual add and without the retired
+Factory field. It needs `asana.enabled` and uses only the existing Asana
+connection (`asana.tokenEnv`). Every factory is configured on its own, in its
+private config:
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `autopilot.enabled` | `false` | Only a JSON `true` turns pickup on. A string does not. |
+| `autopilot.products` | `[]` | Product values this factory owns, compared without case. |
+| `autopilot.productField` | empty | The board's product custom field, by name or GID. Empty routes by `Repo:` header only. |
+| `autopilot.typeField`, `autopilot.skipTypes` | `Type`, `["Service Request"]` | Ticket types that are never picked up. |
+| `autopilot.skipSections` | `["Hold Off On"]` | Board sections, by name or GID, that are never picked up. Add the standing audit-feed column here. |
+| `autopilot.ownerGid` | empty | The factory owner's Asana user GID; empty uses `asana.operatorGid`. A ticket assigned to anyone else is skipped. Unassigned tickets are picked up. |
+| `autopilot.createdAfter` | empty | Optional ISO-8601 cutoff with an explicit offset or `Z`, for example `2026-12-20T09:00:00Z`. It can only move the cutoff later; see below. An invalid value refuses pickup with one config error line. |
+| `autopilot.allowedCreators` | `[]` | Asana user GIDs whose tickets may start a run here; empty allows any creator. Another creator's ticket is skipped (`creator-not-allowed`). |
+| `autopilot.headerRouting` | `true` | Only a JSON `false` turns it off: this factory then refuses `Repo:` headers that name it, in every factory's routing, and such a ticket falls back to its product. Without a product route it is `intake.unrouted` (`header-routing-off`). Headers for other factories are their call. |
+| `autopilot.pickupStartMode` | `auto` | `interactive` starts picked-up tickets with the plan stop. Another value refuses pickup with a config error. |
+
+Pickup takes only tickets created in the current pickup period. The cutoff is
+the later of `autopilot.createdAfter` and the time the period began: the first
+enabled poll records it in `state.json` as `autopilotPickup.enabledAt`, and the
+scheduler ends the period (`autopilotPickup.disabledAt`) with one write when it
+first sees pickup off. A re-enable starts a new period, so tickets created
+while pickup was off are not picked up automatically; the dry run lists them as
+"created while pickup was off" and they can be added by hand. A change made
+while the scheduler is stopped is seen only when it runs again. A paused
+factory does not poll, but its period stays open: tickets created while it was
+paused with pickup on are picked up when it is unpaused. The poll lists the
+board from the cutoff on and keeps its idempotency ledger in
+`<projectData>/autopilot-intake.json`.
+
+Every factory computes the same route for a ticket. A `Repo: owner/name` first
+line names the factory whose repo is `<name>` among those registered in the
+same runtime home. That factory accepts the header when its `headerRouting` is
+on and the owner matches its slug: an `owner/name` `repo`, or else the Git
+remote slug the factory publishes in its `state.json` (`autopilotPickup.slug`)
+at each poll, so its siblings see the same slug. With no known slug any owner
+matches. An accepted header wins over the product. A header no factory
+accepts falls back to the product in every factory; without a product route the
+ticket is `intake.unrouted` with `header-owner-mismatch` or
+`header-routing-off`. A Git remote whose repo name differs from `repo` leaves
+the factory with no header route, since the queue would refuse it. Discovery
+skips dot-directories such as `.pre-rebind-*` snapshots, names outside the
+project-key format, and projects without a `state.json` or that never ran; it
+reads only the sibling state fields it needs. A sibling whose files cannot be
+read is not dropped: while it stays unreadable, a ticket this factory would
+pick up is recorded as `intake.conflict` (`factory-unreadable`) instead. A
+header accepted by a factory that does not pick up on this board is recorded
+as `intake.unrouted` (`header-target-not-enabled`). Neither the product nor
+the type field may be the Factory field: that is a config error that refuses
+pickup. Two factories on the same board with pickup on that both match a
+ticket make a conflict, and neither picks it up. All factories on one board
+should use the same `productField`. The skip, unrouted, conflict and failed
+events are described in [ASANA-INTEGRATION.md](../ASANA-INTEGRATION.md).
+
+A skipped, unrouted or conflict decision is evaluated again when its inputs
+change: this factory's autopilot settings, any factory's enabled flag, board,
+products, slug or `headerRouting`, or the ticket's sections, type, product,
+assignee or `Repo:` header. So turning off one of two factories that conflict,
+adding a product or removing a skip type takes effect on earlier tickets of
+the current period. A picked-up, claimed, failed or manually added ticket is
+never evaluated again.
+
+Trust: any author of a board ticket can start an unattended worker whose brief
+is the ticket text. Review, MY CALL and the default-off auto-GO still protect
+the merge, not the run. `allowedCreators`, `headerRouting:false` and
+`pickupStartMode:"interactive"` narrow who can start a run and how; choose them
+when enabling pickup.
+
+Example mapping for four factories on one board. Each block is one factory's
+private config; the products and repos are synthetic. The review-desk factory
+lists no product: its tickets carry a `Repo:` header.
+
+```json
+{ "repo": "orbit-people", "autopilot": { "enabled": true, "productField": "Product", "products": ["Orbit People"], "skipSections": ["Hold Off On", "Audit feeds"] } }
+{ "repo": "orbit-help", "autopilot": { "enabled": true, "productField": "Product", "products": ["Orbit Help"], "skipSections": ["Hold Off On", "Audit feeds"] } }
+{ "repo": "orbit-logs", "autopilot": { "enabled": true, "productField": "Product", "products": ["Orbit Logs"], "skipSections": ["Hold Off On", "Audit feeds"] } }
+{ "repo": "review-desk", "autopilot": { "enabled": true, "productField": "Product", "products": [], "skipSections": ["Hold Off On", "Audit feeds"] } }
+```
+
+No shipped config turns pickup on. Preview a factory's decisions with
+`pwsh -NoProfile -File scripts\asana-poller.ps1 -Repository <repo> -DryRun`
+before enabling it. The dry run evaluates every open ticket, labels those
+before the cutoff, shows tickets beyond the free worker slots and writes
+nothing.
+
+Migration: the board poll no longer runs for a factory with `asana.enabled`
+and pickup off; `factory status` and `factory doctor` show "No board intake"
+for it. Tickets that are Factory = Ready today are older than the cutoff of a
+newly enabled factory and must be added by hand (`factory add <url>`).
+
 ## Retired fields
 
 `concurrency` is a legacy alias. On reading an old file that lacks
@@ -652,7 +747,12 @@ config, so a project cannot weaken them.
 removes the alias on write. `pollCron` has no reader; `poll.intervalMinutes` is
 the Asana cadence. `launcher.configPaths` and `launcher.epicGids` are also
 ignored and removed. Empty or unrelated `repos`
-security profiles are removed when `repo` is known.
+security profiles are removed when `repo` is known. The Factory field is
+retired: `asana.fields.ready` has no reader, and nothing sets Factory = Ready.
+The other Factory options are used by legacy runs that already hold Taken or
+Question, by the historical metrics report, and by direct ROCK, which still
+writes Taken, Question, Done and Failed for its owned tasks (a queued ROCK task
+is not projected).
 
 Project `config.json` is an operational file, not a backup. A retained
 `.pre-rebind-*` directory is a historical snapshot and is not normalized by

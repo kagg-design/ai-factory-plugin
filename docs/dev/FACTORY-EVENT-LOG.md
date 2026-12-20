@@ -64,6 +64,23 @@ Event types:
 | `worker-session.started` | A new `backgroundSession.id` was recorded, or a closed session was resumed under its ID. | `runtime`, `backgroundId`, `resumed` when resumed |
 | `worker-session.ended` | An open session reached `done`, `stopped` or `failed`, its record was cleared or replaced, or its task was removed. | `runtime`, `backgroundId`, `state` (`released` when cleared, `removed` with the task) |
 
+Autopilot intake (`docs/ASANA-INTEGRATION.md`) adds `intake.picked-up`,
+`intake.skipped`, `intake.unrouted`, `intake.conflict` and `intake.failed`,
+written with `Write-FactoryEvents` outside a ledger commit, without `seq`,
+actor `factory`. `taskId` is the Asana ticket GID. `data` holds `source`
+(`asana`), `ticket`, `route` (`product`, `header` or empty), `product`,
+`repo`, `reason`, `detail` and `factories`. Reasons: `type`, `section`,
+`assigned-elsewhere`, `creator-not-allowed` and `header-routing-off` for a
+skip; `no-product`, `ambiguous-product` and `unknown-product`, prefixed
+`invalid-header-` when the ticket's `Repo:` header names no registered
+factory, and `header-target-not-enabled` for unrouted; `several-factories`,
+`picked-up-elsewhere` and `lost-race` (with `detail` naming the winning
+factory id) for a conflict; `empty-title`, `title-too-long`, `brief-too-long`,
+`repo-mismatch` and `enqueue-retries-exhausted` for a terminal failure. The
+event ID derives from the project and the decision, and a writer never appends
+an ID already in the log (read once per poll process), so a retry or restart
+repeats no intake event.
+
 Question records (`docs/dev/FACTORY-QUESTION-RECORDS.md`) add
 `question-record.asked`, `question-record.updated`,
 `question-record.answered` and `question-record.withdrawn`. They are written

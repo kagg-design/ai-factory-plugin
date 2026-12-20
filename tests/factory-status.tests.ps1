@@ -299,12 +299,14 @@ public static class StatusRuntime {
             [pscustomobject]@{ commit = $evidenceTask.commit; added = 5; deleted = 1; aboveTarget = $false }
         )
         tests = @([pscustomobject]@{ command = 'php tests/CaseTest.php'; status = 'passed'; summary = 'case passed' })
+        publicMirrorCheck = [pscustomobject]@{ status = 'skipped'; summary = 'Gitleaks unavailable. Scan deferred to CI.' }
     }
     $state = Read-FactoryJson -Path $context.statePath
     $state.tasks = @($state.tasks) + @($evidenceTask)
     Write-StatusState -Value $state
     $evidenceInspect = (& $pwshPath -NoProfile -File (Join-Path $PluginRoot 'factory.ps1') inspect change-evidence -Repository $repository -NoReconcile | Out-String)
     Assert-Status ($evidenceInspect -match 'Change map: 4 files; tests 1, fixtures 1, docs 1, other 1') 'Inspect did not group changed files.'
+    Assert-Status ($evidenceInspect.Contains('Gitleaks unavailable. Scan deferred to CI.')) 'Inspect hid the skipped public mirror scan.'
     Assert-Status ($evidenceInspect -match 'Fixture: tests/fixtures/case.json' -and
         $evidenceInspect -match 'Series commit: dddddddd' -and
         $evidenceInspect -match 'Series commit: cccccccc' -and

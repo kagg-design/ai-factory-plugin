@@ -22,7 +22,15 @@ function Get-FactoryRockStatusMutation {
     $ctx=& (Join-Path $PSScriptRoot 'project-context.ps1') -Repository ([string]$binding[0].repository)|ConvertFrom-Json -DateKind String
     $cfg=Read-FactoryJson $ctx.configPath
     $factoryField=[string]$cfg.asana.fields.factory
-    $option=[string](Get-FactoryNestedValue $cfg.asana.fields ([string]$Item.factoryState).ToLowerInvariant())
+    # An explicit map, never a lookup by the state's name: Ready is retired and
+    # ROCK writes only Taken, Question, Done and Failed.
+    $option=switch -CaseSensitive ([string]$Item.factoryState){
+        'Taken'{[string]$cfg.asana.fields.taken}
+        'Question'{[string]$cfg.asana.fields.question}
+        'Done'{[string]$cfg.asana.fields.done}
+        'Failed'{[string]$cfg.asana.fields.failed}
+        default{throw "ROCK cannot set Factory = '$([string]$Item.factoryState)'."}
+    }
     if($factoryField -cnotmatch '^\d+$' -or $option -cnotmatch '^\d+$'){throw 'Native Factory field mapping is unavailable.'}
     $fields=@{};$fields[$factoryField]=$option
     # The existing Claude Asana update_tasks schema uses "task", unlike the

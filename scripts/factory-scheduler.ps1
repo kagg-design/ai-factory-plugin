@@ -18,6 +18,7 @@ $schedulerScriptPath = $MyInvocation.MyCommand.Path
 . (Join-Path $PSScriptRoot 'rock-common.ps1')
 . (Join-Path $PSScriptRoot 'attention-state.ps1')
 . (Join-Path $PSScriptRoot 'factory-questions.ps1')
+. (Join-Path $PSScriptRoot 'autopilot-intake.ps1')
 if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'factory-incidents.ps1')){. (Join-Path $PSScriptRoot 'factory-incidents.ps1')}
 
 if ($RuntimeHome) {
@@ -223,6 +224,28 @@ function Test-SchedulerOwnershipHeld {
     } finally {
         $probe.Dispose()
     }
+}
+
+# The board poll runs only for a factory with Asana and autopilot pickup on.
+# A factory with pickup off never starts the poller, so it costs no process per
+# tick, and it never wakes the idle daemon for a poll: both the poll-due check
+# and the next-poll wake come from this one helper. $null means no poll at all.
+function Get-SchedulerAutopilotNextPollAt {
+    param($Config, $State)
+    $asanaEnabled = Get-CliSafeProperty -InputObject (Get-CliSafeProperty -InputObject $Config -Name 'asana') -Name 'enabled' -Default $false
+    $autopilotEnabled = Get-CliSafeProperty -InputObject (Get-CliSafeProperty -InputObject $Config -Name 'autopilot') -Name 'enabled' -Default $false
+    if (-not ($asanaEnabled -is [bool] -and $asanaEnabled -and $autopilotEnabled -is [bool] -and $autopilotEnabled)) { return $null }
+    if ([bool](Get-CliSafeProperty -InputObject $State -Name 'paused' -Default $false)) { return $null }
+    $lastAsanaPoll = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-CliSafeProperty -InputObject $State -Name 'asanaPollAt')
+    $pollMinutes = [Math]::Max(1, [int](Get-CliSafeProperty -InputObject (Get-CliSafeProperty -InputObject $Config -Name 'poll') -Name 'intervalMinutes' -Default 1))
+    if (-not $lastAsanaPoll.success) { return [DateTime]::UtcNow }
+    return $lastAsanaPoll.value.AddMinutes($pollMinutes)
+}
+
+function Test-SchedulerAutopilotPollDue {
+    param($Config, $State)
+    $next = Get-SchedulerAutopilotNextPollAt -Config $Config -State $State
+    return $null -ne $next -and [DateTime]::UtcNow -ge $next
 }
 
 function Get-CliSafeProperty {
@@ -747,23 +770,22 @@ function Invoke-SchedulerTick {
             }
             $state = Read-FactoryJson -Path ([string]$context.statePath)
         }
+        # Ends the pickup period once pickup is seen off, paused or not, so a
+        # re-enable does not take the tickets created in between. One write.
+        try { $null = Close-FactoryAutopilotPeriod -Context $context -Config $asanaConfig -State $state }
+        catch { $errors.Add("Autopilot period: $($_.Exception.Message)") }
         if (-not [bool]$state.paused) {
             try {
                 Sync-FactoryRockTaskEvents -Context $context -Config $asanaConfig -State $state
                 Start-FactoryRockService -Context $context -Config $asanaConfig
             } catch { $errors.Add("Direct ROCK: $($_.Exception.Message)") }
-            $asanaEnabled = [bool](Get-CliSafeProperty -InputObject (Get-CliSafeProperty -InputObject $asanaConfig -Name 'asana') -Name 'enabled' -Default $false)
-            $lastAsanaPoll = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-CliSafeProperty -InputObject $state -Name 'asanaPollAt')
-            $pollMinutes = [Math]::Max(1, [int](Get-CliSafeProperty -InputObject (Get-CliSafeProperty -InputObject $asanaConfig -Name 'poll') -Name 'intervalMinutes' -Default 1))
-            $asanaPollDue = -not $lastAsanaPoll.success -or
-                ([DateTime]::UtcNow - $lastAsanaPoll.value).TotalMinutes -ge $pollMinutes
-            if ($asanaEnabled -and $asanaPollDue) { try {
+            if (Test-SchedulerAutopilotPollDue -Config $asanaConfig -State $state) { try {
                 $asanaPoll = Invoke-FactoryNativeProcess -Command 'pwsh' -Arguments @(
                     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'asana-poller.ps1'),
                     '-Repository', [string]$context.repositoryRoot
                 ) -TimeoutSeconds 120
                 if ([int]$asanaPoll.exitCode -ne 0) { throw [string]$asanaPoll.output }
-                if ([string]$asanaPoll.stdout -match 'Claimed:') {
+                if ([string]$asanaPoll.stdout -match 'Picked up:') {
                     Write-SchedulerLog -Stream stdout -Event 'asana-poll' -Values @{ result = [string]$asanaPoll.stdout }
                 }
             } catch {
@@ -932,12 +954,8 @@ function Invoke-SchedulerTick {
                 $state = Read-FactoryJson -Path ([string]$context.statePath)
             }
         }
-        $nextAsanaPollAt = $null
-        if (-not [bool]$state.paused -and [bool](Get-CliSafeProperty -InputObject (Get-CliSafeProperty -InputObject $asanaConfig -Name 'asana') -Name 'enabled' -Default $false)) {
-            $lastAsanaPoll = ConvertFrom-FactoryRoundtripTimestamp -Value (Get-CliSafeProperty -InputObject $state -Name 'asanaPollAt')
-            $pollMinutes = [Math]::Max(1, [int](Get-CliSafeProperty -InputObject (Get-CliSafeProperty -InputObject $asanaConfig -Name 'poll') -Name 'intervalMinutes' -Default 1))
-            $nextAsanaPollAt = if ($lastAsanaPoll.success) { $lastAsanaPoll.value.AddMinutes($pollMinutes).ToString('o') } else { Get-FactoryUtcTimestamp }
-        }
+        $nextAsanaPoll = Get-SchedulerAutopilotNextPollAt -Config $asanaConfig -State $state
+        $nextAsanaPollAt = if ($null -ne $nextAsanaPoll) { $nextAsanaPoll.ToString('o') } else { $null }
         $activeWorkers = Get-FactoryLaunchedWorkerCount -State $state
         $queuedCount = @($state.tasks | Where-Object { [string]$_.status -eq "queued" }).Count
         $approvedCount = @($state.tasks | Where-Object { [string]$_.status -in @("approved", "integrating", "production") }).Count

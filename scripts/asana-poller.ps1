@@ -9,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'factory-common.ps1')
 . (Join-Path $PSScriptRoot 'asana-common.ps1')
+. (Join-Path $PSScriptRoot 'autopilot-intake.ps1')
 
 function Get-AsanaPriorityRank {
     param($Task)
@@ -30,21 +31,21 @@ function Get-AsanaPriorityRank {
     return 3
 }
 
-function Get-ReadyTasks {
-    param($Config)
+# Lists the board's open tickets, from the cutoff on when one is given. The
+# retired Factory field is neither a filter nor read.
+function Get-AutopilotTickets {
+    param($Config, $AfterUtc = $null)
     $asana = $Config.asana
-    $fields = 'gid,name,permalink_url,custom_fields.gid,custom_fields.name,custom_fields.enum_value.gid,custom_fields.enum_value.name,custom_fields.text_value,created_at,completed'
-    $query = "/workspaces/$($asana.workspace)/tasks/search?projects.any=$($asana.project)&completed=false&custom_fields.$($asana.fields.factory).value=$($asana.fields.ready)&opt_fields=$fields"
+    $fields = Get-FactoryAutopilotTicketFields
+    $query = "/workspaces/$($asana.workspace)/tasks/search?projects.any=$($asana.project)&completed=false&opt_fields=$fields"
+    # created_at.after is exclusive: one millisecond back keeps a ticket made at the cutoff.
+    $after = if ($null -ne $AfterUtc) { ([DateTime]$AfterUtc).AddMilliseconds(-1).ToString('o') } else { '' }
     try {
-        $tasks = @(Get-FactoryAsanaSearchTasks -Config $Config -Path $query -FallbackPath "/projects/$($asana.project)/tasks?limit=100&completed_since=1970-01-01T00:00:00Z&opt_fields=$fields")
+        $tasks = @(Get-FactoryAsanaSearchTasks -Config $Config -Path $query -After $after -FallbackPath "/projects/$($asana.project)/tasks?limit=100&completed_since=now&opt_fields=$fields")
     } catch {
-        $fallback = "/projects/$($asana.project)/tasks?limit=100&completed_since=now&opt_fields=$fields"
-        $tasks = @(Get-FactoryAsanaPages -Config $Config -Path $fallback)
+        $tasks = @(Get-FactoryAsanaPages -Config $Config -Path "/projects/$($asana.project)/tasks?limit=100&completed_since=now&opt_fields=$fields")
     }
-    return @($tasks | Where-Object {
-        -not [bool]$_.completed -and
-        (Get-FactoryAsanaField -Task $_ -Gid ([string]$asana.fields.factory)) -eq [string]$asana.fields.ready
-    } | Sort-Object @{ Expression = { Get-AsanaPriorityRank $_ } },
+    return @($tasks | Where-Object { -not [bool]$_.completed } | Sort-Object @{ Expression = { Get-AsanaPriorityRank $_ } },
         @{ Expression = { [string]$_.created_at } }, @{ Expression = { [string]$_.gid } })
 }
 
@@ -55,6 +56,9 @@ if (-not (Test-Path -LiteralPath $context.configPath -PathType Leaf) -or
 }
 $config = Read-FactoryJson -Path $context.configPath
 if (-not [bool]$config.asana.enabled) { Write-Output 'Asana polling disabled.'; return }
+$settings = Get-FactoryAutopilotSettings -Config $config
+# A dry run previews the decisions before pickup is switched on.
+if (-not $settings.enabled -and -not $DryRun) { Write-Output 'Autopilot intake disabled.'; return }
 $state = Read-FactoryJson -Path $context.statePath
 if ([bool]$state.paused -and -not $DryRun) { Write-Output 'Factory paused.'; return }
 
@@ -77,117 +81,87 @@ try {
             $state = Read-FactoryJson -Path $context.statePath
             if ([bool]$state.paused) { Write-Output 'Factory paused.'; return }
             Set-FactoryProperty -Target $state -Name 'asanaPollAt' -Value (Get-FactoryUtcTimestamp)
+            if (-not $settings.configError) { Open-FactoryAutopilotPeriod -State $state -Now (Get-FactoryUtcTimestamp) }
+            # Siblings route Repo: headers by the identity this factory publishes.
+            Set-FactoryAutopilotIdentity -State $state -Identity (Get-FactoryAutopilotIdentity $config ([string]$context.repositoryRoot))
             Write-FactoryJsonAtomic -Path $context.statePath -Value $state
         } finally { Exit-FactoryMutex -Mutex $stateMutex }
     }
 
+    # An invalid setting refuses pickup with one clear line, after the poll
+    # time is recorded, so it neither throws nor reruns on every tick.
+    if ($settings.configError) { Write-Output "Autopilot intake refused: $($settings.configError)"; return }
+    $ledger = Read-FactoryAutopilotLedger -Context $context
+    # Only tickets created in the current pickup period are new; older ones,
+    # and those created while pickup was off, stay manual.
+    $cutoff = Get-FactoryAutopilotCutoff -Settings $settings -State $state
+    $factories = @(Get-FactoryAutopilotFactories -Context $context -Config $config)
+    $routingFingerprint = Get-FactoryAutopilotRoutingFingerprint -Settings $settings -Factories $factories
+    if ($DryRun) { foreach ($factory in @($factories | Where-Object self)) { $factory.enabled = $true } }
+    $selfRepo = [string]@($factories | Where-Object self)[0].repo
+    . (Join-Path $PSScriptRoot 'rock-common.ps1')
+    $directConfiguration = Get-FactoryRockConfiguration -Config $config
     $held = @($state.tasks | Where-Object {
-        [bool](Get-FactoryNestedValue -Target $_ -Name 'asanaMode' -Default $false) -and
-        [string]$_.status -notin @('done', 'failed', 'rejected')
+        [string](Get-FactoryNestedValue (Get-FactoryAutopilotEntry $ledger ([string]$_.id)) 'phase' '') -and [string]$_.status -notin @('done', 'failed', 'rejected')
     }).Count
     $capacity = [Math]::Max(0, [int]$config.poll.maxParallelWorkers - $held)
-    $ready = @(Get-ReadyTasks -Config $config)
-    $selected = New-Object Collections.Generic.List[object]
-    $repositorySlug = Get-FactoryOwnRepo -Config $config -Repository ([string]$context.repositoryRoot)
-    foreach ($task in $ready) {
-        if ($selected.Count -ge $capacity) { break }
-        $gid = [string]$task.gid
-        if (-not $gid) { continue }
-        . (Join-Path $PSScriptRoot 'rock-common.ps1')
-        $directConfiguration = Get-FactoryRockConfiguration -Config $config
+    $picked = 0
+    $pollErrors = New-Object Collections.Generic.List[string]
+    # A poll lists only tickets from the cutoff on; a dry run evaluates every
+    # open ticket and labels those before the cutoff. A dry run never writes.
+    $listed = @(Get-AutopilotTickets -Config $config -AfterUtc $(if ($DryRun) { $null } else { $cutoff }))
+    foreach ($ticket in $listed) {
+        $gid = [string]$ticket.gid
+        if (-not $gid -or [bool]$ticket.completed) { continue }
+        $created = if ([string]$ticket.created_at) { ConvertTo-FactoryUtcDateTime -Value ([string]$ticket.created_at) } else { $null }
+        $early = $null -eq $created -or $created -lt $cutoff
+        if ($early -and -not $DryRun) { continue }
         if ($null -ne $directConfiguration -and $null -ne (Get-FactoryRockOwner $directConfiguration $gid ([string]$context.repositoryRoot))) { continue }
-        $existing = @($state.tasks | Where-Object { [string]$_.id -eq $gid })
-        if ($existing.Count -and -not (Test-FactoryAsanaRunCanRestart -Task $existing[0])) { continue }
-        $fresh = Get-FactoryAsanaTask -Config $config -Gid $gid
-        if ([bool]$fresh.completed -or
-            (Get-FactoryAsanaField -Task $fresh -Gid ([string]$config.asana.fields.factory)) -ne [string]$config.asana.fields.ready) {
+        $entry = Get-FactoryAutopilotEntry $ledger $gid
+        if (Test-FactoryAutopilotDecided $entry $ticket $settings $routingFingerprint) {
+            if ($DryRun) { Write-Output "Already decided: $gid | $([string]$entry.outcome)" }
             continue
         }
-        $targetRepo = Resolve-FactoryTaskRepo -Config $config -Notes ([string]$fresh.notes)
-        if ($targetRepo -ne $repositorySlug) { Write-Debug "Skipping $gid for repo $targetRepo (own repo $repositorySlug)."; continue }
-        $selected.Add($fresh)
-    }
-    if ($DryRun) {
-        foreach ($task in $selected) { Write-Output "Ready: $($task.gid) | $($task.name) | $($task.permalink_url)" }
-        if ($selected.Count -eq 0) { Write-Output 'No Ready tasks fit the available capacity.' }
-        return
-    }
-
-    $claimErrors = New-Object Collections.Generic.List[string]
-    foreach ($task in $selected) {
-        $gid = [string]$task.gid
-        $safeName = ConvertTo-FactoryTaskArtifactName -TaskId $gid
-        $worktreeName = "worker-$safeName-a1"
-        $existing = @($state.tasks | Where-Object { [string]$_.id -eq $gid })
-        if ($existing.Count -and [string]$existing[0].worktree) {
-            $worktreeName = "worker-$safeName-a$([int]$existing[0].attempts + 1)"
+        # A ticket added by hand is never picked up, even after it leaves the state.
+        $phase = [string](Get-FactoryNestedValue $entry 'phase' '')
+        if (@($state.tasks | Where-Object { [string]$_.id -eq $gid }).Count -and $phase -notin @('marking', 'marked')) {
+            if ($DryRun) { Write-Output "Not picked up: $gid | added by hand" }
+            else { Set-FactoryAutopilotEntry $context $ledger $gid ([ordered]@{ outcome = 'manual' }) }
+            continue
         }
-        $phase = 'claim'
+        $decision = Get-FactoryAutopilotDecision $ticket $settings $factories
+        if ($decision.action -eq 'ignore') { continue }
+        if ($DryRun) {
+            $why = if ($null -eq $created) { 'no creation time' } elseif ($early) { Get-FactoryAutopilotCutoffLabel -Settings $settings -State $state -CreatedUtc $created } else { '' }
+            if ($decision.action -eq 'event') { Write-Output ("Not picked up: $gid | $($decision.type) $($decision.reason) $($decision.detail)".TrimEnd()) }
+            elseif ($why) { Write-Output "Not picked up: $gid | before the cutoff, $why; add it by hand if wanted | $($ticket.name)" }
+            elseif ($picked -ge $capacity) { Write-Output "Pickup when a slot frees: $gid | $($ticket.name) | $($ticket.permalink_url)" }
+            else { Write-Output "Pickup: $gid | $($ticket.name) | $($ticket.permalink_url)"; $picked++ }
+            continue
+        }
+        if ($decision.action -eq 'event') {
+            $key = Get-FactoryAutopilotEventKey $gid $decision
+            try {
+                if ([string](Get-FactoryNestedValue $entry 'eventKey' '') -cne $key) { $null = Write-FactoryAutopilotEvent $context $gid $decision }
+                Set-FactoryAutopilotEntry $context $ledger $gid ([ordered]@{ outcome = $decision.type; eventKey = $key
+                    routingFingerprint = $routingFingerprint; ticketFingerprint = (Get-FactoryAutopilotTicketFingerprint $ticket $settings) })
+            } catch { $pollErrors.Add("Autopilot event for ticket $gid failed: $($_.Exception.Message)") }
+            continue
+        }
+        if ($picked -ge $capacity) { continue }
+        $latestState = Read-FactoryJson -Path $context.statePath
+        if ([bool]$latestState.paused) { break }
         try {
-            $latestState = Read-FactoryJson -Path $context.statePath
-            if ([bool]$latestState.paused) { continue }
-            $existing = @($latestState.tasks | Where-Object { [string]$_.id -eq $gid })
-            if ($existing.Count -and -not (Test-FactoryAsanaRunCanRestart -Task $existing[0])) { continue }
-            $heldNow = @($latestState.tasks | Where-Object {
-                [bool](Get-FactoryNestedValue -Target $_ -Name 'asanaMode' -Default $false) -and
-                [string]$_.status -notin @('done', 'failed', 'rejected')
-            }).Count
-            if ($heldNow -ge [int]$config.poll.maxParallelWorkers) { continue }
-            # Search results are only hints. Recheck immediately before writing Taken.
-            $fresh = Get-FactoryAsanaTask -Config $config -Gid $gid
-            if ([bool]$fresh.completed -or
-                (Get-FactoryAsanaField -Task $fresh -Gid ([string]$config.asana.fields.factory)) -ne [string]$config.asana.fields.ready) {
-                continue
+            if (Invoke-FactoryAutopilotPickup $context $config $settings $factories $ledger $gid $selfRepo) {
+                $picked++
+                Write-Output "Picked up: $gid | $([string]$ticket.name)"
             }
-            $targetRepo = Resolve-FactoryTaskRepo -Config $config -Notes ([string]$fresh.notes)
-            if ($targetRepo -ne $repositorySlug) { Write-Debug "Skipping $gid for repo $targetRepo (own repo $repositorySlug)."; continue }
-            Confirm-FactoryAsanaClaim -Config $config -Gid $gid
-            $phase = 'move'
-            Move-FactoryAsanaTask -Config $config -Gid $gid -Section ([string]$config.asana.sections.inProgress)
-            $phase = 'comment'
-            $null = Add-FactoryAsanaComment -Config $config -Gid $gid -Text "TAKEN (factory): worker $gid, worktree $worktreeName."
-            Write-FactoryAsanaTransition -Context $context -Gid $gid -From 'Ready' -To 'Taken' -WorkerId $gid
-            $phase = 'enqueue'
-            if ($existing.Count) {
-                Reset-FactoryAsanaRun -Context $context -Fresh $fresh
-                Write-Output "Claimed again: $gid | $($fresh.name)"
-                continue
-            }
-            $url = [string]$fresh.permalink_url
-            if (-not $url) { $url = "https://app.asana.com/0/0/$gid" }
-            $notes = [string]$fresh.notes
-            if (-not $notes) { $notes = "Asana task $gid`: $([string]$fresh.name)" }
-            $intake = [ordered]@{
-                version = 1
-                source = [ordered]@{ adapter = 'asana'; id = $gid; url = $url; suppliedUrl = $url }
-                startMode = 'auto'
-                title = [string]$fresh.name
-                brief = $notes
-                acceptanceCriteria = @()
-                sourceNotes = @('Claimed by the Asana poller.')
-                sourceError = $null
-            }
-            $intakePath = Join-Path $context.sessionsPath "asana-poll-$gid-$([Guid]::NewGuid().ToString('N')).json"
-            try {
-                Write-FactoryJsonAtomic -Path $intakePath -Value $intake
-                $queued = & (Join-Path $PSScriptRoot 'enqueue-task.ps1') -Repository $context.repositoryRoot -IntakePath $intakePath -NoResume -AsanaMode | ConvertFrom-Json -DateKind String
-                if ($queued.duplicate -or -not $queued.queued) { throw "Factory could not queue claimed task $gid." }
-            } finally { Remove-Item -LiteralPath $intakePath -Force -ErrorAction SilentlyContinue }
-            Write-Output "Claimed: $gid | $($fresh.name)"
-        } catch {
-            $reason = "Could not finish Asana claim during $phase`: $($_.Exception.Message)"
-            # A lost claim belongs to whoever changed the field. Do not overwrite it.
-            if ($phase -eq 'claim') { Write-Warning $reason; continue }
-            try {
-                $null = Add-FactoryAsanaComment -Config $config -Gid $gid -Text "FAILED (factory):`nReason: $reason`nTried: claim and enqueue.`nNext: inspect and re-groom this task.`nWorktree: $worktreeName"
-                Set-FactoryAsanaField -Config $config -Gid $gid -Field ([string]$config.asana.fields.factory) -Value ([string]$config.asana.fields.failed)
-                Write-FactoryAsanaTransition -Context $context -Gid $gid -From 'Taken' -To 'Failed' -WorkerId $gid
-                Start-FactoryRockCycle -Config $config -Reason 'Failed' -Gid $gid
-            } catch { Write-Warning "Could not report claim failure for Asana task $gid`: $($_.Exception.Message)" }
-            $claimErrors.Add($reason)
-        }
+        } catch { $pollErrors.Add("Autopilot pickup of ticket $gid failed: $($_.Exception.Message)") }
     }
-    if ($claimErrors.Count) { throw ($claimErrors.ToArray() -join [Environment]::NewLine) }
+    # A failed pickup the operator closed on the board stops counting as one.
+    if (-not $DryRun) { $null = Update-FactoryAutopilotClosedFailures $context $config $ledger $state @($listed | ForEach-Object { [string]$_.gid }) }
+    if ($DryRun -and $picked -eq 0) { Write-Output 'No tickets to pick up.' }
+    if ($pollErrors.Count) { throw ($pollErrors.ToArray() -join [Environment]::NewLine) }
 } finally {
     if ($ownsPollMutex) { $pollMutex.ReleaseMutex() }
     if ($pollMutex) { $pollMutex.Dispose() }

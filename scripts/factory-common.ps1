@@ -2242,6 +2242,26 @@ function Get-FactoryPublicSnapshotChecker {
     return $Matches[1]
 }
 
+function Get-FactoryGitleaksPath {
+    # Resolve before entering the candidate repository. Never search its
+    # working directory for a scanner or accept its scanner configuration.
+    if ($env:GITLEAKS_BIN) {
+        if (-not [IO.Path]::IsPathFullyQualified($env:GITLEAKS_BIN) -or -not [IO.File]::Exists($env:GITLEAKS_BIN)) {
+            throw 'Gitleaks requires an absolute executable path in GITLEAKS_BIN.'
+        }
+        return $env:GITLEAKS_BIN
+    }
+    $name = if ($IsWindows) { 'gitleaks.exe' } else { 'gitleaks' }
+    $app = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($app) { return $app.Source }
+    # A running Windows scheduler may predate the WinGet PATH update.
+    if ($IsWindows -and $env:LOCALAPPDATA) {
+        $package = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages/Gitleaks.Gitleaks_Microsoft.Winget.Source_8wekyb3d8bbwe/gitleaks.exe'
+        if ([IO.File]::Exists($package)) { return $package }
+    }
+    return ''
+}
+
 # Only a policy denial is a worker validation failure. All other failures
 # require operator attention and must leave the worker's result retryable.
 function Assert-FactoryPublicSnapshot {
@@ -2257,13 +2277,14 @@ function Assert-FactoryPublicSnapshot {
     if (-not (Get-Command $python -CommandType Application -ErrorAction SilentlyContinue)) {
         throw "Public mirror validation requires Python 3.11 or newer. Make '$python' available on PATH."
     }
-    # Use the checker's --check-only entry point with the base script and
-    # candidate policy blobs. No checkout (including a PR merge) is required.
+    $scanner = Get-FactoryGitleaksPath
+    # Run the base checker against the candidate policy and committed blobs.
+    # Without a scanner we can still enforce the path and text rules.
     $loader = @'
 from pathlib import Path
-import re, runpy, subprocess, sys, tempfile, unicodedata
+import json, os, re, runpy, subprocess, sys, tempfile, unicodedata
 
-oid, commit = sys.argv[1:]
+oid, commit, scanner = sys.argv[1:]
 repo = Path.cwd()
 findings = []
 
@@ -2273,6 +2294,32 @@ def git(*args):
 def deny(reason):
     print(reason, file=sys.stderr)
     sys.exit(3)
+
+def scan_with_locations(root, scanner):
+    try:
+        trusted_scan(root, scanner)
+    except ValueError as error:
+        if not str(error).startswith("Gitleaks flagged"):
+            sys.exit(4)
+        # The CI checker discards scanner output. Only after a denial, ask
+        # for locations on the same export. Never forward a match or stderr.
+        details = []
+        try:
+            paths = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+            report = subprocess.run([scanner, "dir", str(root), "--no-banner", "--redact=100",
+                                     "--ignore-gitleaks-allow", "--max-decode-depth=2", "--exit-code=64",
+                                     "--report-format=json", "--report-path=-"], cwd=root.parent,
+                                    env={k: v for k, v in os.environ.items() if not k.startswith("GITLEAKS_")},
+                                    capture_output=True, timeout=30)
+            if report.returncode == 64:
+                for row in json.loads(report.stdout)[:40]:
+                    path = (root / row["File"]).relative_to(root).as_posix()
+                    line, rule = row["StartLine"], row["RuleID"]
+                    if path in paths and type(line) is int and line > 0 and re.fullmatch(r"[a-z0-9_-]{1,80}", rule):
+                        details.append(f"{path}:{line} {rule}")
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            pass
+        deny("Gitleaks flagged the export (redacted).\n" + "\n".join(details) if details else str(error))
 
 def collect(path, data, rules):
     # The trusted checker decides whether the file passes. Expand only its
@@ -2323,8 +2370,11 @@ with tempfile.TemporaryDirectory(prefix="factory-mirror-") as directory:
         (checker.parent / name).write_bytes(git("cat-file", "blob", commit + ":" + path))
     mirror = runpy.run_path(str(checker))
     build = mirror["build"]
+    if scanner:
+        trusted_scan = mirror["scan"]
+        build.__globals__["scan"] = scan_with_locations
     try:
-        build(repo, commit, None, check_only=True)
+        build(repo, commit, scanner, check_only=not scanner)
     except ValueError as error:
         # A second pass only expands an existing denial. It can never turn
         # a failure into success, even if the checker's diagnostics change.
@@ -2337,15 +2387,25 @@ with tempfile.TemporaryDirectory(prefix="factory-mirror-") as directory:
             deny(first)
         deny("\n".join(findings) or first)
 '@
-    $check = Invoke-FactoryNativeProcess $python @('-I', '-B', '-c', $loader, $trusted, $Commit) `
+    $check = Invoke-FactoryNativeProcess $python @('-I', '-B', '-c', $loader, $trusted, $Commit, $scanner) `
         -WorkingDirectory $Repository -TimeoutSeconds 600 -KillProcessTreeOnTimeout
     if ($check.exitCode -eq 3) {
         $detail = [string]$check.stderr
         if ($detail.Length -gt 3500) { $detail = $detail.Substring(0, 3500) + '...' }
         throw [IO.InvalidDataException]::new("Public mirror snapshot validation failed: $detail")
     }
+    if ($check.exitCode -eq 4) {
+        throw 'Gitleaks could not scan the Public mirror export. Verify the scanner and retry.'
+    }
     if ($check.exitCode) {
         throw "Public mirror check could not run (exit $($check.exitCode)). Verify Python, Git and the committed maintenance policy files."
+    }
+    [pscustomobject]@{
+        command = 'gitleaks dir (Public mirror)'
+        commit = $Commit
+        status = if ($scanner) { 'passed' } else { 'skipped' }
+        summary = if ($scanner) { 'Gitleaks passed on the public export.' }
+                  else { 'Gitleaks unavailable. Paths and text passed. Scan deferred to CI.' }
     }
 }
 

@@ -98,6 +98,7 @@ A readable project also has these fields:
 | `freshness` | object | Age of the saved state, below. |
 | `capacity` | object | `limit` (configured `codingConcurrency`), `activeWorkers`, `available`. |
 | `counts` | object | `unfinished`, `nativeRunnable`, `blocked`, `aiActions`, `humanDecisions`, `operatorItems`, `orchestratorItems`. |
+| `boardIntake` | object | The text status's `board intake` lines as data. `notice` (string or null): no working board intake, or an autopilot setting that refuses pickup. `failedPickups`: `count` of autopilot pickups that ended as `intake.failed` and were not added by hand since, `claimed` (how many of them have a board marker and nothing queued) and `latestTicketIds` (at most three Asana ticket ids, newest first; never ticket text). |
 | `tasks` | array | Every unfinished task (status other than `done`). |
 | `operatorItems` | array | Attention events the operator decides, below. |
 | `orchestratorItems` | array | Attention events the AI orchestrator handles, below. |

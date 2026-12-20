@@ -18,32 +18,125 @@ completion stays with the shared coordinator.
    Keep the token out of files, logs, and comments.
 2. Run `factory config path` for the target repository. Set the Asana workspace,
    project, field and section IDs, plus `asana.operatorGid` for comment-based
-   merge approval. Set `asana.enabled` to `true` and `launcher.path` to the
+   merge approval. Configure the factory's `autopilot` routing; leave
+   `autopilot.enabled` false until the dry run below shows the expected tickets. Set `asana.enabled` to `true` and `launcher.path` to the
    absolute path of `rock-cycle.ps1`.
    The shipped default is disabled until setup is complete.
-3. Preview candidate tasks without writing local state or Asana:
+3. Preview pickup decisions without writing local state, events or Asana:
 
    ```powershell
    pwsh -NoProfile -File scripts\asana-poller.ps1 -Repository C:\path\to\your-app -DryRun
    ```
 
-The scheduler polls every five minutes while the factory is active. It claims
-only tasks with Factory = Ready, in priority and creation order, up to two
-active Asana workers. Each private config records its own `repo` (initialized
-from the Git remote, or checkout name for local remotes). The first line
-`Repo: owner/name` selects a task's repository; otherwise the configured
-`defaultRepo` owns it. With no header and no default, intake refuses the task.
-Other factories skip it before Taken, branches or
-worktrees. Manual `factory add <asana-link>` and `--file` intake refuse another
-repo unless `--force` is explicit. A task without a Factory value keeps the
-existing terminal flow. Ready is compared by option GID, reread before claim,
-and Taken must read back successfully before work starts.
+The Factory field is retired for intake: no code path reads or sets
+Factory = Ready, and a queued task is never projected as Ready. Direct ROCK
+still writes the Factory field for its owned tasks, but only Taken, Question,
+Done and Failed.
+Board intake is **autopilot pickup**, off until a factory sets
+`autopilot.enabled` (see
+[PROJECT-CONFIG.md](dev/PROJECT-CONFIG.md#autopilot-intake)). While the factory
+is active and pickup is on, the scheduler polls every `poll.intervalMinutes`
+(five by default); with pickup off it starts no poll at all.
+The poll lists the board's open tickets from the cutoff on, with no Factory
+field filter. The cutoff is the later of `autopilot.createdAfter` and the start
+of the current pickup period: tickets created before pickup was enabled, or
+while it was off, are not picked up automatically. A paused factory does not
+poll; tickets created while it was paused with pickup on are picked up when it
+is unpaused. A skipped, unrouted or conflict decision is evaluated again when
+its routing inputs (any factory's autopilot routing settings) or the ticket's
+own inputs (sections, type, product, assignee, `Repo:` header) change. A
+section move does not change Asana's `modified_at`, so it is not used.
 
-A new Ready after a settled run snapshots the previous run in `previousRuns`,
-clears its result/review/approval, and queues the current description into a new
-attempt and worktree. Old artifacts remain available for inspection. Use a
-`Start-from: <commit>` directive to choose the fresh run's base. An active old
-worker must be stopped/released before a fresh claim.
+Each ticket is routed to the owning factory's repository, and every factory
+computes the same route:
+
+- A first-line `Repo: owner/name` header names the registered factory whose
+  repo is `<name>`. That factory accepts it when its `autopilot.headerRouting`
+  is on and the owner matches its known slug (any owner when none is known);
+  an accepted header wins. A sibling factory knows its slug from its own
+  `repo` or publishes its Git remote slug at each poll; one that has not
+  published it yet (paused, Asana off, or not polled since the update that
+  added slug publishing) accepts any owner in the other factories' views
+  until it polls. Its first poll changes the routing fingerprint, so a
+  skipped, unrouted or conflict ticket decided meanwhile is evaluated again
+  then. An unknown repo, a wrong owner or a factory that
+  refuses headers makes the header fall back to the product; with no product
+  route the ticket is unrouted (`invalid-header-...`, `header-owner-mismatch`
+  or `header-routing-off`).
+- Otherwise the ticket's product field (`autopilot.productField`) must have
+  exactly one value, listed in one factory's `autopilot.products`.
+- Tickets of another factory are left alone. If two factories with pickup on,
+  on the same board, both match, none picks the ticket up. While a sibling
+  factory's files cannot be read, a ticket this factory would pick up is an
+  `intake.conflict` (`factory-unreadable`) instead.
+
+Before pickup, Service Requests (the `Type` field), tickets in the Hold Off On
+and audit-feed sections (`autopilot.skipSections`), tickets assigned to someone
+other than the factory owner and, when `autopilot.allowedCreators` is set,
+tickets by another creator are skipped. An unknown or ambiguous product with
+no valid header is not picked up, and neither is a valid header for a factory
+that does not pick up on this board (`header-target-not-enabled`). Each
+skipped, unrouted or conflicting ticket gets one `intake.skipped`,
+`intake.unrouted` or `intake.conflict` event in the factory's event log
+([FACTORY-EVENT-LOG.md](dev/FACTORY-EVENT-LOG.md)), so it stays visible.
+
+A pickup re-reads the ticket, posts one board marker
+`PICKED UP (factory): repo <repo>, factory <id>, routed by ...` saying the
+factory has claimed it, reads the stories back, queues the ticket as a native
+task and writes one `intake.picked-up` event. The marker names only the repo,
+a short factory id (a hash of the project key) and the route: no paths, tokens
+or local details. When two factories claim a ticket at once, the earliest
+marker wins; the other records `intake.conflict` (`lost-race`, or
+`picked-up-elsewhere` when the marker was already there) and does not queue
+it. The loser's own marker stays on the ticket, so a lost race leaves a second
+"claimed" marker; the earliest one names the factory that has the ticket. The
+factory id derives from the project key: a rebind changes it, so a ticket that
+was mid-pickup during a rebind reads its old marker as another factory's and
+ends as `picked-up-elsewhere`; add such a ticket by hand. At most
+`poll.maxParallelWorkers` picked-up tasks are open at once. Pickup is
+idempotent across retries, restarts and repeated polls: the local ledger
+`<projectData>/autopilot-intake.json`, the marker read back from the board and
+a deterministic event ID each prevent a second marker or event. A ticket
+Factory can never queue (an empty or over-long title, a brief over 50,000
+characters, or a header route whose repo is not this factory's) is refused
+before the marker is posted: one terminal `intake.failed` event with a fixed
+reason and no marker. A failure after the marker leaves the ticket claimed on
+the board with nothing queued: a transient enqueue failure is retried at most
+five times, then ends as `intake.failed` (`enqueue-retries-exhausted`), and a
+refusal by the queue itself ends at once. `factory status` shows failed
+pickups on a `board intake` line, `factory doctor` as the
+`boardIntakeFailures` warning and `factory status --json` as
+`boardIntake.failedPickups`: the count, how many are claimed, and the latest
+ticket ids, never ticket text. Add such a ticket by hand or close it; once
+added it no longer counts, and once closed the next poll records `closedAt` on
+its ledger entry and it no longer counts either. Its outcome stays `failed`:
+it is never evaluated or picked up again, and closing it writes nothing to the
+board or the event log. A ticket already added by hand is never picked up,
+even after it is rejected.
+
+A factory with `asana.enabled` and pickup off has no board intake: the poll
+does not run, and `factory status` and `factory doctor` say so. Tickets that
+are Factory = Ready today are older than the cutoff and must be added by hand.
+
+Picked-up tasks follow the ordinary native flow: plan-free automatic start
+(or the plan stop with `autopilot.pickupStartMode: "interactive"`), review, GO
+and publication, then `source-completion` closes the card. They do
+not use the legacy Taken/Question/Done/Failed comment protocol. Automatic GO
+applies only through `orchestrator.autoGoApprovedReviews` (off by default),
+with `resources/my-call-policy.json` as the only MY CALL definition: a
+`humanCall.required = true` review always waits for the operator.
+
+Manual `factory add <asana-link>` and `--file` intake still use the `Repo:`
+header or `defaultRepo` and refuse another repo unless `--force` is explicit.
+`--force` also accepts a task without either, as autopilot does for a ticket
+it routed by product; a header route to this factory needs no override. The
+legacy transport keeps only runs it already owns (Factory = Taken or
+Question), and a new run refuses a ticket such a run still holds.
+
+Trust: any ticket author can start an unattended worker whose brief is the
+ticket text. Review, MY CALL and the default-off auto-GO protect the merge,
+not the run. `autopilot.allowedCreators`, `autopilot.headerRouting` and
+`autopilot.pickupStartMode` narrow that when pickup is enabled.
 
 ## Quality gates
 
@@ -211,14 +304,25 @@ other changes.
 
 ## Verification
 
-`tests/asana-integration.tests.ps1` covers factory fields, repo routing,
+`tests/asana-integration.tests.ps1` covers board listing, repo routing,
 comment tags, named rock selection, pause handling, and pagination without
-contacting Asana. `tests/quality-gates.tests.ps1` adds seeded metrics, malformed
-lines, cross-project origins, dry runs/posts, Ready claims, merge confirmation,
-environment redaction and stalled-session fixtures. The publication pipeline
-and worker-chat suites cover security failure before push, pending merge gates
-and recording the final task HEAD. Live acceptance needs sandbox tasks and
-the token: verify
-Ready → Taken, Question → Taken, Done, Failed, timeout fallback, duplicate
-polling, shared-task cross-wakes, and separate pause controls before
-enabling unattended intake.
+contacting Asana. `tests/autopilot-routing.tests.ps1` covers product and
+header routing, header precedence, each skip rule, unknown, ambiguous and
+conflicting routes, owner matching, header targets without pickup, snapshot
+discovery, the trust levers, the config checks, the intake notice, the off
+default and a regression scan of every shipped script for Factory = Ready
+reads and writes, literal or by a computed field lookup; ROCK writes only
+Taken, Question, Done and Failed. `tests/autopilot-pickup.tests.ps1` runs full
+polls against a synthetic board: one marker and one event per pickup across
+retries and restarts, two factories racing on one ticket, terminal and bounded
+enqueue failures, manual adds, the cutoff across disable and re-enable, the
+dry run on a fresh factory (no write of any kind), visible skip events, no
+Factory field in any request, and the auto-GO contract for picked-up tasks.
+`tests/quality-gates.tests.ps1`
+adds seeded metrics, malformed lines, cross-project origins, dry runs/posts,
+merge confirmation, environment redaction and stalled-session fixtures. The
+publication pipeline and worker-chat suites cover security failure before
+push, pending merge gates and recording the final task HEAD. Live acceptance
+needs the token and runs only after the operator enables pickup: a test
+ticket for a routed product starts within one poll interval, with one marker
+and one `intake.picked-up` event.

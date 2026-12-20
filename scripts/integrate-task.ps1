@@ -551,7 +551,7 @@ try {
             $integrator = Reset-PipelineWorktree $repositoryRoot $context.worktreeRoot integrator $remoteDevelopment $config $dependencyLogDirectory
             $integrationMessage = New-PipelineMergeMessage $task $taskCommit $developmentBranch
             $integrationMerge = Invoke-PipelineMerge $integrator $taskCommit Development $integrationMessage
-            Assert-FactoryPublicSnapshot $repositoryRoot $remoteDevelopment $integrationMerge
+            $integrationMirror = Assert-FactoryPublicSnapshot $repositoryRoot $remoteDevelopment $integrationMerge
             if ($devAdvance) { $devAdvance.approvalCarriedForward = $true }
             $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $integrator -LogDirectory $dependencyLogDirectory)
         } else {
@@ -567,7 +567,7 @@ try {
             $promoting = if ($plan.productionMode -eq 'task-only') { "this task's commit only" } else { "$developmentBranch (may include commits from other tasks)" }
             $productionMessage = New-PipelineMergeMessage $task $taskCommit $productionBranch $promoting
             $releaseMerge = Invoke-PipelineMerge $release $productionSource Production $productionMessage
-            Assert-FactoryPublicSnapshot $repositoryRoot $remoteProduction $releaseMerge
+            $releaseMirror = Assert-FactoryPublicSnapshot $repositoryRoot $remoteProduction $releaseMerge
             if ($prodAdvance) { $prodAdvance.approvalCarriedForward = $true }
             $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $release -LogDirectory $dependencyLogDirectory)
             $releaseAttempts++
@@ -607,6 +607,7 @@ try {
                 validatedAt = Get-FactoryUtcTimestamp
             }
         }
+        if ($integrationMirror) { Set-FactoryProperty $integrationAudit 'publicMirrorCheck' $integrationMirror }
         Set-PipelineAdvanceAudit $integrationAudit
         if (-not [bool]$integrationCheckSet.success) {
             $currentStage = "integration"
@@ -640,6 +641,7 @@ try {
                 checksParallel = $true
                 validatedAt = Get-FactoryUtcTimestamp
             }
+            if ($releaseMirror) { Set-FactoryProperty $productionAudit 'publicMirrorCheck' $releaseMirror }
         }
 
         if (-not $developmentPublished) {

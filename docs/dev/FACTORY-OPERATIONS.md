@@ -804,6 +804,65 @@ After the worker finishes, return to the orchestrator and reconcile:
 /factory status
 ```
 
+### Autopilot pickup from the intake board
+
+A factory with `autopilot.enabled` picks up new intake-board tickets for its
+own products by itself, within one poll interval, with no `factory add` and no
+Factory field. Routing, skip rules and the off default are configured per
+factory; see
+[PROJECT-CONFIG.md](PROJECT-CONFIG.md#autopilot-intake) and
+[ASANA-INTEGRATION.md](../ASANA-INTEGRATION.md).
+
+Preview what the next poll would do, also while pickup is still off. A dry
+run evaluates every open ticket and writes no state, ledger, event or board
+comment:
+
+```powershell
+pwsh -NoProfile -File scripts\asana-poller.ps1 -Repository C:\path\to\your-app -DryRun
+```
+
+It prints `Pickup: <gid> | <title> | <url>` for each ticket it would pick up,
+`Pickup when a slot frees: <gid> | ...` for one beyond the free worker slots,
+`Not picked up: <gid> | <event> <reason>` for each skipped, unrouted or
+conflicting one, and `Not picked up: <gid> | before the cutoff, <why>; add it
+by hand if wanted` for a ticket created before pickup was enabled, while it
+was off, or before `autopilot.createdAfter`. A real pickup posts one
+`PICKED UP (factory): repo <repo>, factory <id>, ...` marker that says the
+factory has claimed the ticket, reads the stories back (the earliest marker
+wins when two factories claim at once), queues it as an automatic task (or
+with the plan stop under `pickupStartMode: "interactive"`) and writes one
+`intake.picked-up` event; the scheduler log shows `Picked up:`. When two
+factories race, the loser's marker stays on the ticket as a second "claimed"
+marker; the earliest marker is the one that counts. Skip, unrouted and
+conflict decisions appear as events, readable in the console's event list for
+the factory or with `Read-FactoryEvents`. A ticket keeps its decision until
+its inputs change: the product is set, the ticket leaves Hold Off On (a
+section move, which Asana does not count in `modified_at`), or a factory's
+routing settings change, for example when you turn off one of two factories
+that both claim a product. The next poll then records the new outcome. A
+ticket Factory cannot queue ends with one `intake.failed` event. Failed
+pickups also show in `factory status` (`board intake` line), in `factory
+doctor` (`boardIntakeFailures`) and in `factory status --json`
+(`boardIntake.failedPickups`) by ticket id; one that failed after its marker
+is claimed on the board with nothing queued, so add it by hand or close it.
+Either way it stops counting: a closed one at the next poll, which records
+`closedAt` on its ledger entry and never picks it up. A ticket already added
+by hand is never picked up. A paused factory does not
+poll; tickets created during the pause are picked up after you unpause it.
+
+The task then follows the usual automatic flow: review, GO and publication.
+Automatic GO still needs `orchestrator.autoGoApprovedReviews` and a
+`humanCall.required = false` review; a MY CALL review waits for you.
+Turning `autopilot.enabled` off stops new pickups and leaves queued tasks
+alone. Turning it on again picks up only tickets created from then on.
+
+A factory with `asana.enabled` and pickup off has no board intake:
+`factory status` shows a `board intake` line and `factory doctor` a
+`boardIntake` warning. Factory = Ready starts nothing; enable autopilot or add
+tickets by hand. Any ticket author can start an unattended run through
+pickup; see the trust levers in
+[PROJECT-CONFIG.md](PROJECT-CONFIG.md#autopilot-intake).
+
 ## 9. Automatic task flow
 
 For a small, unambiguous task that should not wait for plan approval:
@@ -824,7 +883,16 @@ checker reads the public file list, deny-list and file contents from that
 commit. A denial fails validation. Factory lists the affected paths, lines
 and policy rule numbers without quoting the matched text. Long reports
 keep the first findings. The standalone `--check-only` command stops at
-the first finding. Gitleaks still runs in CI.
+the first finding and checks only paths and text.
+
+The native task check also runs the mirror's Gitleaks scan on the public
+export. It uses an absolute `GITLEAKS_BIN` path, an executable on `PATH`,
+or the Windows user's WinGet installation. A finding blocks the candidate.
+Factory reports the rule and location when available and omits matched text.
+A broken scanner blocks validation until it can run. When no scanner is
+installed, `factory inspect` shows the skipped scan for each checked stage.
+These native results are separate from the worker's own tests. The public
+mirror workflow always requires Gitleaks.
 
 Factory runs the checker from the Git base using Python 3.11 or newer
 (`python` on Windows, `python3` elsewhere). A changed or removed checker,

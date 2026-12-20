@@ -459,9 +459,12 @@ An Asana connector is needed only when the Codex orchestrator must read an
 Asana URL. It can be connected later without changing local task operation.
 
 For optional unattended intake from a configured Asana board and the ROCK
-orchestrator launcher, see [Factory and Asana](docs/ASANA-INTEGRATION.md). This
-path uses a PAT in the factory's environment and does not require a ChatGPT
-Asana connection.
+orchestrator launcher, see [Factory and Asana](docs/ASANA-INTEGRATION.md).
+Autopilot pickup routes each new board ticket by its product field or `Repo:`
+header to the owning factory; it is off by default and never uses the retired
+Factory field. An Asana factory with pickup off has no board intake, and
+`factory status` says so. This path uses a PAT in the factory's environment
+and does not require a ChatGPT Asana connection.
 
 ### Conversation language
 

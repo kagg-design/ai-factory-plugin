@@ -573,8 +573,9 @@ $reconcilePass = {
 
         if ($resultIsCurrent -or $followupAfterResult) {
             $result = $resultEvent.payload
-            # Only native conflict validation can populate this review evidence.
+            # Only native validation can populate this review evidence.
             $result.PSObject.Properties.Remove('conflictsResolvedToBase')
+            $result.PSObject.Properties.Remove('publicMirrorCheck')
             $resultStatus = [string]$result.status
             $validationError = $null
             $invalidReportedCommit = $false
@@ -742,7 +743,7 @@ $reconcilePass = {
                                 if (-not $problem -and $required) {
                                     $snapshotChecks[$taskId] = @{
                                         base=$series.baseCommit; commit=$resolvedCommit; session=$expectedEventSessionId
-                                        status=$task.status; denial=''; problem=''
+                                        status=$task.status; denial=''; problem=''; receipt=$null
                                     }
                                     # A terminal session may already be awaiting review or held.
                                     # Its result is still pending, even if this process stops here.
@@ -757,6 +758,7 @@ $reconcilePass = {
                                     $check.session -cne $expectedEventSessionId) { continue }
                                 $validationError = $check.denial
                                 $problem = $check.problem
+                                if ($check.receipt) { Set-FactoryProperty $result 'publicMirrorCheck' $check.receipt }
                             }
                             if ($problem) {
                                 # Blocked tasks raise attention and are revisited on the next
@@ -1070,7 +1072,7 @@ try {
         # state and revalidate the session, event, clean HEAD and series afterward.
         foreach ($check in $snapshotChecks.Values) {
             try {
-                Assert-FactoryPublicSnapshot $context.repositoryRoot $check.base $check.commit
+                $check.receipt = Assert-FactoryPublicSnapshot $context.repositoryRoot $check.base $check.commit
             } catch [IO.InvalidDataException] {
                 $check.denial = $_.Exception.Message
             } catch {

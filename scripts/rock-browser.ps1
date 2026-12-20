@@ -23,7 +23,8 @@ function Add-FactoryRockBrowserItem {
     if (-not (Test-FactoryRockBrowserProjection $Configuration)) { return $null }
     $goal = Get-FactoryRockOrchestrator $Configuration $EpicGid
     $kind = if ($FactoryState) { 'status' } else { 'comment' }
-    if ($kind -eq 'status' -and ($FactoryState -cnotin @('Ready', 'Taken', 'Question', 'Done', 'Failed') -or
+    # Ready is retired: ROCK never sets it. A queued task is not projected.
+    if ($kind -eq 'status' -and ($FactoryState -cnotin @('Taken', 'Question', 'Done', 'Failed') -or
         -not @($goal.ownedTasks | Where-Object { [string]$_.taskId -ceq $TaskId }).Count)) { throw 'Board status must target a trusted owned task.' }
     if ($kind -eq 'comment' -and (-not $Text.Trim() -or $Text.Length -gt 24000)) { throw 'Browser digest must contain 1-24000 characters.' }
     $paths = Get-FactoryRockCoordinatorPaths $Configuration
@@ -66,8 +67,8 @@ function Sync-FactoryRockBrowserStatuses {
         $owner = Get-FactoryRockOwner $Configuration ([string]$task.id) ([string]$Context.repositoryRoot)
         if ($null -eq $owner -or [string]$owner.epicGid -cne [string]$task.rockId) { continue }
         $question = Get-FactoryNestedValue $task 'asanaQuestion'
+        # A queued task leaves the Factory field as it is: Ready is retired.
         $field = switch ([string]$task.status) {
-            'queued' { if ((Test-FactoryRockPrerequisites $Configuration ([string]$task.id) ([string]$Context.repositoryRoot)).ready) { 'Ready' } }
             { $_ -in @('starting', 'planning', 'running', 'awaiting-review', 'approved', 'integrating', 'production') } { 'Taken' }
             { $_ -in @('blocked', 'awaiting-input') } { if ($null -ne $question -and [string](Get-FactoryNestedValue $question 'channel') -eq 'rock') { 'Question' } }
             'done' { 'Done' }
@@ -93,7 +94,6 @@ function Test-FactoryRockBrowserStatusCurrent {
     if ([string](Get-FactoryNestedValue $task 'rockId') -cne [string]$Item.rockId) { return $false }
     if ($view.runId -cne [string]$Item.sourceRunId -or [int]$view.attempts -ne [int]$Item.sourceAttempts) { return $false }
     $current = switch ($view.status) {
-        'queued' { if ((Test-FactoryRockPrerequisites $Configuration ([string]$binding[0].taskId) ([string]$binding[0].repository)).ready) { 'Ready' } }
         { $_ -in @('starting', 'planning', 'running', 'awaiting-review', 'approved', 'integrating', 'production') } { 'Taken' }
         { $_ -in @('blocked', 'awaiting-input') } { if ($view.questionId -and $view.questionId -ceq [string]$Item.sourceQuestionId) { 'Question' } }
         'done' { if ($view.commit -ceq [string]$Item.sourceCommit) { 'Done' } }

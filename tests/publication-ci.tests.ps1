@@ -618,6 +618,7 @@ function Test-MirrorFixture([switch]$Release) {
     $repository = Join-Path $fixture 'repo'
     $bare = Join-Path $fixture 'remote.git'
     $savedHome = $env:CLAUDE_FACTORY_HOME
+    $savedScanner = $env:GITLEAKS_BIN
     $env:CLAUDE_FACTORY_HOME = Join-Path $fixture 'private'
     $id = 'snapshot'
     $branch = "factory-worker/$id"
@@ -657,13 +658,48 @@ function Test-MirrorFixture([switch]$Release) {
         $null = Invoke-MirrorGit $repository @('worktree','add','-b',$branch,$worker,$base)
         $readme = Join-Path $worker 'README.md'
         $notice = [IO.File]::ReadAllText($readme)
-        $denied = 'H' + 'R'
-        $privateAddress = 'user' + '@inside.invalid'
-        [IO.File]::WriteAllText($readme, "$notice$denied`n$denied`n$privateAddress`n")
-        $bad = New-MirrorRevision $worker
-        $hit = 'README.md:2 denied by policy line 22'
+        # A scanner-only finding passes all the path and text rules. Require
+        # the same redaction and decoding as CI on just the exported blobs.
+        $env:GITLEAKS_BIN = Join-Path $fixture 'gitleaks.exe'
+        Build-FactoryTestExecutable -OutputAssembly $env:GITLEAKS_BIN -TypeDefinition @'
+using System;
+using System.IO;
+using System.Linq;
+class Scanner {
+    static int Main(string[] args) {
+        if (args.Contains("--report-format=json"))
+            Console.WriteLine(@"[{""File"":""README.md"",""StartLine"":2,""RuleID"":""fixture-rule"",""Match"":""private-scanner-output""}]");
+        else Console.WriteLine("private-scanner-output");
+        Console.Error.WriteLine("private-scanner-error");
+        if (args.Length < 2 || args[0] != "dir" ||
+            !new[] {"--no-banner", "--redact=100", "--ignore-gitleaks-allow", "--max-decode-depth=2", "--exit-code=64"}.All(args.Contains) ||
+            Environment.GetEnvironmentVariable("GITLEAKS_CONFIG") != null ||
+            Directory.GetFiles(args[1], "*", SearchOption.AllDirectories).Length != 4) return 2;
+        if (Environment.GetEnvironmentVariable("FACTORY_TEST_SCAN_ERROR") == "1") return 1;
+        return File.ReadAllText(Path.Combine(args[1], "README.md")).Contains("scanner-fixture") ? 64 : 0;
+    }
+}
+'@
+        [IO.File]::WriteAllText($readme, "${notice}scanner-fixture`n")
+        $flagged = New-MirrorRevision $worker
+        if (-not $Release) {
+            $denial = Submit-MirrorResult 'running' $flagged @{GITLEAKS_BIN=$null; PATH="$fixture;$env:PATH"; GITLEAKS_CONFIG='ignored'}
+            Assert-Mirror ($denial.status -eq 'failed' -and $denial.resultRecordedAt -and -not $denial.commit -and
+                $denial.error -match 'Gitleaks flagged' -and $denial.error.Contains('README.md:2 fixture-rule') -and
+                $denial.error -notmatch 'private-scanner') 'Scanner-only finding was accepted, lost its location or leaked scanner output.'
+            $pending = Submit-MirrorResult 'running' $flagged @{FACTORY_TEST_SCAN_ERROR='1'}
+            Assert-Mirror ($pending.status -eq 'blocked' -and -not $pending.resultRecordedAt -and
+                $pending.error -match 'Gitleaks' -and $pending.error -notmatch 'private-scanner') 'A scanner error consumed the worker result or leaked output.'
+            $withoutScanner = @($PSHOME, (Split-Path (Get-Command git).Source), (Split-Path (Get-Command python).Source),
+                [Environment]::SystemDirectory) -join [IO.Path]::PathSeparator
+            $deferred = Invoke-MirrorReconcile @{GITLEAKS_BIN=$null; PATH=$withoutScanner; LOCALAPPDATA=$fixture}
+            Assert-Mirror ($deferred.status -eq 'awaiting-review' -and $deferred.workerResult.publicMirrorCheck.status -eq 'skipped' -and
+                $deferred.workerResult.publicMirrorCheck.summary -match 'Gitleaks unavailable') 'Missing scanner was not explicitly recorded.'
+        }
         if ($Release) {
             # Development and the worker are clean. Only the release merge contains the finding.
+            $bad = $flagged
+            $hit = 'README.md:2 fixture-rule'
             $null = Invoke-MirrorGit $bare @('update-ref','refs/heads/release',$bad)
             $null = Invoke-MirrorGit $repository @('update-ref','refs/remotes/origin/release',$bad)
             [IO.File]::WriteAllText($readme, $notice)
@@ -671,10 +707,16 @@ function Test-MirrorFixture([switch]$Release) {
             $good = New-MirrorRevision $worker
             $safe = Submit-MirrorResult 'running' $good -WithPlan
             Assert-Mirror ($safe.status -eq 'awaiting-review' -and $safe.commit -eq $good) "Safe result failed: $($safe.error)"
+            Assert-Mirror ($safe.workerResult.publicMirrorCheck.status -eq 'passed') 'Successful scan was not recorded.'
             Test-MirrorDirect $safe $bad
             Test-MirrorPr $safe $bad
             return
         }
+        $denied = 'H' + 'R'
+        $privateAddress = 'user' + '@inside.invalid'
+        [IO.File]::WriteAllText($readme, "$notice$denied`n$denied`n$privateAddress`n")
+        $bad = New-MirrorRevision $worker
+        $hit = 'README.md:2 denied by policy line 22'
         $task = Submit-MirrorResult 'running' $bad
         Assert-Mirror ($task.status -eq 'failed' -and $task.error.Contains($hit) -and $task.resultRecordedAt -and -not $task.commit -and
             $task.error.Contains('README.md:3 denied by policy line 22') -and $task.error.Contains('README.md:4 denied by policy line 38') -and
@@ -732,6 +774,7 @@ function Test-MirrorFixture([switch]$Release) {
         $removed = Submit-MirrorResult 'running' (New-MirrorRevision $worker)
         Assert-Mirror ($removed.status -eq 'blocked' -and -not $removed.resultRecordedAt -and $removed.error -match 'maintenance/public_snapshot.py') 'Removing the checker bypassed validation.'
     } finally {
+        $env:GITLEAKS_BIN = $savedScanner
         $env:CLAUDE_FACTORY_HOME = $savedHome
         Write-Host "Mirror fixture: $fixture"
     }

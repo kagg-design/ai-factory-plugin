@@ -221,6 +221,7 @@ public static class StatusRuntime {
     Assert-Json ($a.ok -and $a.state -eq 'running' -and $a.repositoryPath -ieq $alpha.repositoryRoot -and $a.name -eq 'alpha' -and $a.runtimeHome -ieq $runtime) 'alpha identity or state is wrong.'
     Assert-Json ($a.scheduler.health -eq 'healthy' -and $a.scheduler.alive -and $a.freshness.keptCurrent -and -not $a.freshness.reconciled -and $a.freshness.stateAgeSeconds -ge 0) 'alpha scheduler or freshness is wrong.'
     Assert-Json ($a.capacity.limit -eq 1 -and $a.capacity.activeWorkers -eq 1) 'alpha capacity is wrong.'
+    Assert-Json ($null -ne $a.boardIntake -and $null -eq $a.boardIntake.notice -and $a.boardIntake.failedPickups.count -eq 0 -and @($a.boardIntake.failedPickups.latestTicketIds).Count -eq 0) 'alpha board intake is wrong.'
     $waiting = Get-Waiting $a
     $expected = @{ run = 'running/worker/worker'; queue = 'queued/capacity/factory'; input = 'awaiting-input/question/operator'; go = 'awaiting-approval/go/operator'
         mycall = 'my-call/my-call/operator'; '701' = 'queued/prerequisite/factory'; '702' = 'held/held/none' }

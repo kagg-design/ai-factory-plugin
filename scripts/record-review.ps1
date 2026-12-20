@@ -142,6 +142,7 @@ try {
     $integrationPlan = $null
     $series = $null
     $projectChecks = $null
+    $mirrorCheck = $null
     if ($verdict -eq "approved") {
         $publicationMode = Get-FactoryPublicationMode -Config $config -Task $task
         $handoff = $publicationMode -in @('local','pr-only')
@@ -183,7 +184,7 @@ try {
         if ($reportedBase -and $reportedBase -cne $series.baseCommit) {
             throw "Worker result base differs from the reviewed task series."
         }
-        Assert-FactoryPublicSnapshot $context.repositoryRoot $developmentBase $reviewCommit
+        $mirrorCheck = Assert-FactoryPublicSnapshot $context.repositoryRoot $developmentBase $reviewCommit
         if ($null -ne $humanCall -and -not $humanCall.required -and
             (Test-FactoryPluginRepository -RepositoryRoot ([string]$context.repositoryRoot) -BaseCommit $series.baseCommit)) {
             throw "Changes to the Factory plugin itself are MY CALL. Set humanCall.required=true with category factory-plugin, plan, risks and rollback."
@@ -310,6 +311,7 @@ try {
         integrationPlan = $integrationPlan
     })
     if ($projectChecks) { Set-FactoryProperty $task.review 'projectChecks' $projectChecks }
+    if ($mirrorCheck) { Set-FactoryProperty $task.review 'publicMirrorCheck' $mirrorCheck }
     if ($ReviewerSnapshot) {
         Set-FactoryProperty $task.review 'runtime' $selectedReviewer.runtime
         Set-FactoryProperty $task.review 'model' $selectedReviewer.model
@@ -342,6 +344,7 @@ try {
         releaseTestCommands = if ($null -ne $integrationPlan) { @($integrationPlan.releaseTestCommands) } else { @() }
     }
     if ($reviewNotice) { $reviewOutput.notice = $reviewNotice }
+    if ($mirrorCheck) { $reviewOutput.publicMirrorCheck = $mirrorCheck }
     if ($ReviewerSnapshot) { $reviewOutput.reviewer = $selectedReviewer }
 } finally {
     Exit-FactoryMutex -Mutex $mutex

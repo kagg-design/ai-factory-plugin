@@ -382,6 +382,7 @@ function Get-PrGate {
 
 function Get-PrPublicSnapshot {
     param($Pull, [string]$Head, [string]$BaseCommit)
+    $mirrorCheck = $null
     try {
         if (Get-FactoryPublicSnapshotChecker $context.repositoryRoot $BaseCommit) {
             $number = [int]$Pull.number
@@ -396,7 +397,7 @@ function Get-PrPublicSnapshot {
                     $remote, "refs/pull/$number/merge:$ref")
                 $parents = Invoke-PrGit @('--no-replace-objects','rev-list','--parents','-1',$ref)
                 if ($parents -cne "$merge $BaseCommit $Head") { return $wait }
-                Assert-FactoryPublicSnapshot $context.repositoryRoot $BaseCommit $merge
+                $mirrorCheck = Assert-FactoryPublicSnapshot $context.repositoryRoot $BaseCommit $merge
                 if ((Get-PrRemoteBranchSha $remote $Pull.base.ref) -cne $BaseCommit) { return $wait }
             } finally {
                 $null = Invoke-PrGit @('update-ref','-d',$ref)
@@ -407,7 +408,7 @@ function Get-PrPublicSnapshot {
     } catch {
         return [pscustomobject]@{status='snapshot-error'; reason="Public mirror validation pending: $($_.Exception.Message)"}
     }
-    return [pscustomobject]@{ status='ready'; reason='' }
+    return [pscustomobject]@{ status='ready'; reason=''; publicMirrorCheck=$mirrorCheck }
 }
 
 function Invoke-PrSecurityGate {
@@ -552,6 +553,7 @@ if ([string]$task.status -eq 'blocked') {
 }
 
 if ([string]$task.status -in @('approved', 'integrating')) {
+    $developmentMirror = $null
     $pull = Get-PrPull $slug ([int]$pr.number)
     Assert-PrPull $pull $slug $commit ([string]$plan.developmentBranch) ([string]$task.branch)
     if (-not [bool]$pull.merged) {
@@ -591,6 +593,7 @@ if ([string]$task.status -in @('approved', 'integrating')) {
             return
         }
         if ($gate.status -ne 'ready') { [ordered]@{taskId=$TaskId;status="pr-$($gate.status)";reason=$gate.reason;url=[string]$pr.url} | ConvertTo-Json -Depth 8; return }
+        $developmentMirror = $gate.publicMirrorCheck
         if ($PrAction -eq 'observe') { [ordered]@{taskId=$TaskId;status='pr-ready';url=[string]$pr.url} | ConvertTo-Json -Depth 8; return }
         $security = Invoke-PrSecurityGate
         if ([int]$security.exitCode -ne 0) {
@@ -605,6 +608,7 @@ if ([string]$task.status -in @('approved', 'integrating')) {
         status='published';taskCommit=$commit;mergeCommit=$mergeCommit;branch=[string]$plan.developmentBranch
         prNumber=[int]$pr.number;prUrl=[string]$pr.url;publishedAt=Get-FactoryUtcTimestamp
     }
+    if ($developmentMirror) { Set-FactoryProperty $integration 'publicMirrorCheck' $developmentMirror }
     Set-FactoryProperty $pr 'status' 'merged'
     Set-FactoryProperty $pr 'mergeCommit' $mergeCommit
     Set-FactoryProperty $pr 'mergedAt' (Get-FactoryUtcTimestamp)
@@ -710,6 +714,7 @@ if (-not [bool]$promotion.merged) {
         return
     }
     if ($gate.status -ne 'ready') { [ordered]@{taskId=$TaskId;status="pr-$($gate.status)";reason=$gate.reason;url=[string]$production.prUrl} | ConvertTo-Json -Depth 8; return }
+    if ($gate.publicMirrorCheck) { Set-FactoryProperty $production 'publicMirrorCheck' $gate.publicMirrorCheck }
     if ($PrAction -eq 'observe') { [ordered]@{taskId=$TaskId;status='pr-ready';url=[string]$production.prUrl} | ConvertTo-Json -Depth 8; return }
     $security = Invoke-PrSecurityGate
     if ([int]$security.exitCode -ne 0) {

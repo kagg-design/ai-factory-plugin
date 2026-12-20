@@ -179,20 +179,13 @@ try {
             $asanaTask = Get-FactoryAsanaTask -Config $config -Gid $TaskId
             $freshAsanaRead = $true
             Assert-FactoryTaskRepo -Config $config -Repository ([string]$context.repositoryRoot) -Notes ([string]$asanaTask.notes) -Force:([bool](Get-FactoryNestedValue -Target $task -Name 'repoForce' -Default $false))
-            $factoryValue = Get-FactoryAsanaField -Task $asanaTask -Gid ([string]$config.asana.fields.factory)
+            # The Factory field is retired. New tasks never claim it, and refuse a
+            # ticket another legacy run holds; only a run the legacy transport
+            # already owns (Taken/Question) keeps it.
+            $factoryValue = Get-FactoryAsanaLegacyHold -Config $config -AsanaTask $asanaTask -AsanaMode $asanaMode
             if ($factoryValue) {
-                if ($asanaMode -and $factoryValue -eq [string]$config.asana.fields.ready) { throw 'Ready changed after this run was claimed. The poller must prepare a fresh run from the current description.' }
-                if (-not $asanaMode -and $factoryValue -ne [string]$config.asana.fields.ready) { throw 'Only Factory = Ready can be claimed by a new manual worker.' }
-                $asanaMode = $true
                 $asanaNotes = [string]$asanaTask.notes
-                if ($factoryValue -notin @([string]$config.asana.fields.ready, [string]$config.asana.fields.taken, [string]$config.asana.fields.question)) { throw 'Asana task is not Ready or owned by an active Taken/Question run.' }
-                if ($factoryValue -eq [string]$config.asana.fields.ready) {
-                    Confirm-FactoryAsanaClaim -Config $config -Gid $TaskId
-                    Move-FactoryAsanaTask -Config $config -Gid $TaskId -Section ([string]$config.asana.sections.inProgress)
-                    $null = Add-FactoryAsanaComment -Config $config -Gid $TaskId -Text "TAKEN (factory): worker $TaskId, worktree $(Split-Path $worktree -Leaf)."
-                    Write-FactoryAsanaTransition -Context $context -Gid $TaskId -From 'Ready' -To 'Taken' -WorkerId $TaskId
-                    $factoryValue = [string]$config.asana.fields.taken
-                }
+                if ($factoryValue -notin @([string]$config.asana.fields.taken, [string]$config.asana.fields.question)) { throw 'Asana task is not owned by an active Taken/Question run.' }
                 $mutex = Enter-FactoryMutex -ProjectKey ([string]$context.projectKey)
                 try {
                     $state = Read-FactoryJson -Path $context.statePath

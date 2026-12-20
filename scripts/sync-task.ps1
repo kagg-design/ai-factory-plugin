@@ -309,7 +309,7 @@ try {
             if (-not $recoveryBase) {
                 $recoveryBase = (Get-FactoryTaskCommitSeries $worktree $head "$($config.remote)/$($config.developmentBranch)").baseCommit
             }
-            Assert-FactoryPublicSnapshot $repositoryRoot $recoveryBase $head
+            $mirrorCheck = Assert-FactoryPublicSnapshot $repositoryRoot $recoveryBase $head
             if ($recoveryStatus -eq 'approved') {
                 $plan = Get-FactoryNestedValue $task.review 'integrationPlan'
                 $planHash = Assert-FactoryIntegrationPlan -Plan $plan -TaskId $TaskId -Commit $commit
@@ -326,6 +326,7 @@ try {
                     throw "Task '$TaskId' changed during reconciliation recovery."
                 }
                 Assert-SyncRecoveryCheckout -Worktree $worktree -Commit $commit -Branch $branch
+                if ($mirrorCheck) { Set-FactoryProperty $currentTask.workerResult 'publicMirrorCheck' $mirrorCheck }
                 $now = Get-FactoryUtcTimestamp
                 if ($recoveryStatus -eq 'awaiting-review') {
                     Set-FactoryProperty $currentTask 'review' $null
@@ -362,7 +363,7 @@ try {
         }
         $series = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $head -BaseRef $baseRef
         if ($series.baseCommit -cne $baseCommit) { throw "Sync candidate is not based on current '$baseRef'." }
-        Assert-FactoryPublicSnapshot $repositoryRoot $baseCommit $head
+        $mirrorCheck = Assert-FactoryPublicSnapshot $repositoryRoot $baseCommit $head
         if ($reworkRecoveryMode -eq 'append' -and -not (Test-FactoryReworkRetainsHistory -Task $task -Series $series)) {
             throw 'Rework recovery requires the retained task series followed by at least one appended commit.'
         }
@@ -399,6 +400,7 @@ try {
             blockingReason = ""
         }
         if ($resolvedToBase.Count) { Set-FactoryProperty $result 'conflictsResolvedToBase' $resolvedToBase }
+        if ($mirrorCheck) { Set-FactoryProperty $result 'publicMirrorCheck' $mirrorCheck }
         $now = Get-FactoryUtcTimestamp
         $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
         try {

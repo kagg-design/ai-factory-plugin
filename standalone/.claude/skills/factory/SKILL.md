@@ -1102,7 +1102,7 @@ and head SHA. After rework or sync it updates the same PR using a guarded lease
 on the previously recorded remote SHA. It never silently overwrites an
 unrecognized remote change.
 
-### Merge, security and Ready gates
+### Merge, security and intake gates
 
 Tasks with `Merge gate: ask operator before merging` need a separate operator decision
 for the exact SHA only when `go` was automatic or its approval source is unknown.
@@ -1116,11 +1116,19 @@ separate confirmation before merging.
 Workers run the supplied `securityScript` after tests. Nonzero means fix within
 scope or fail with summary lines only. Never baseline/suppress a finding without
 a `QUESTION (factory):` decision. Synchronization precedes the final result; any
-later history change requires a fresh result naming HEAD. A re-Ready is a fresh
-run from the latest description, not permission to merge retained results.
-Each factory claims only its configured repo; tasks without a Repo header
-belong to board `defaultRepo` when configured. Manual cross-repo intake requires
-explicit `--force`. Metrics comments tagged `[factory-metrics]` never count as
+later history change requires a fresh result naming HEAD. The Factory field is
+retired: Factory = Ready starts, claims and restarts nothing, and a new run
+refuses a ticket a legacy run still holds as Taken or Question. Board intake is
+autopilot pickup, off until `autopilot.enabled`: it routes a new ticket by a
+valid `Repo: owner/name` header (which wins, unless `autopilot.headerRouting`
+is false) or by the product field, takes only tickets created in the current
+pickup period, posts one claim marker and records every pickup, skip, unrouted,
+conflict or failure as an `intake.*` event. A factory with Asana on and pickup
+off has no board intake (status and doctor say so); add its tickets by hand.
+Manual `factory add` uses the Repo header or board `defaultRepo` and refuses
+another repo; `--force` accepts another repo or a task without either. Picked-up
+tasks auto-GO only under the published contract, never for MY CALL. See
+`docs/dev/PROJECT-CONFIG.md#autopilot-intake`. Metrics comments tagged `[factory-metrics]` never count as
 the operator. For an escaped Bug, include Escaped-from (Done task GIDs), Found-in and
 optional Regression lines. See `docs/ASANA-INTEGRATION.md` for native metrics.
 

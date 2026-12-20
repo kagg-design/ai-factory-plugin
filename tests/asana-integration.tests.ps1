@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PluginRoot 'scripts\asana-common.ps1')
 . (Join-Path $PluginRoot 'scripts\factory-common.ps1')
 . (Join-Path $PluginRoot 'scripts\attention-state.ps1')
+. (Join-Path $PluginRoot 'scripts\autopilot-intake.ps1')
 
 function Assert-AsanaIntegration {
     param([bool]$Condition, [string]$Message)
@@ -38,6 +39,17 @@ $config.asana.fields.factory = '30'; $config.asana.fields.ready = '31'; $config.
 $config.asana.fields.done = '33'; $config.asana.fields.failed = '34'; $config.asana.fields.question = '35'
 $config.asana.fields.resolution = '36'; $config.asana.fields.resolutionFixed = '37'
 $config.asana.fields.priority = '38'
+# A new run refuses a ticket a legacy run holds as Taken or Question, and never
+# keeps a Factory value; a legacy run keeps its own Taken/Question value.
+function New-HeldTicket { param([string]$Option) [pscustomobject]@{ custom_fields = @([pscustomobject]@{ gid = '30'; enum_value = $(if ($Option) { [pscustomobject]@{ gid = $Option } } else { $null }) }) } }
+foreach ($held in @('32', '35')) {
+    $refused = ''; try { $null = Get-FactoryAsanaLegacyHold -Config $config -AsanaTask (New-HeldTicket $held) -AsanaMode $false } catch { $refused = $_.Exception.Message }
+    Assert-AsanaIntegration ($refused -match 'held as Taken or Question') "A new run started on a ticket a legacy run holds ($held)."
+    Assert-AsanaIntegration ((Get-FactoryAsanaLegacyHold -Config $config -AsanaTask (New-HeldTicket $held) -AsanaMode $true) -eq $held) 'A legacy run lost its own Factory value.'
+}
+foreach ($free in @('', '33', '34')) {
+    Assert-AsanaIntegration ((Get-FactoryAsanaLegacyHold -Config $config -AsanaTask (New-HeldTicket $free) -AsanaMode $false) -eq '') "A new run kept or refused Factory value '$free'."
+}
 $script:calls = New-Object Collections.Generic.List[object]
 function Invoke-FactoryAsana {
     param($Config, [string]$Method = 'GET', [string]$Path, $Data = $null)
@@ -123,7 +135,7 @@ $tokens = $null
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
 Assert-AsanaIntegration (@($parseErrors).Count -eq 0) 'Asana poller does not parse.'
-foreach ($name in @('Get-AsanaPriorityRank', 'Get-ReadyTasks')) {
+foreach ($name in @('Get-AsanaPriorityRank', 'Get-AutopilotTickets')) {
     $functionAst = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true))[0]
     Assert-AsanaIntegration ($null -ne $functionAst) "Missing poller function $name."
     . ([scriptblock]::Create($functionAst.Extent.Text))
@@ -136,11 +148,7 @@ foreach ($name in @('Get-AsanaPriorityRank', 'Get-ReadyTasks')) {
 
 function New-ReadyFixture {
     param([string]$Gid, [string]$Priority, [string]$CreatedAt, [bool]$Completed = $false)
-    $customFields = @([pscustomobject]@{
-        gid = [string]$config.asana.fields.factory
-        name = 'Factory'
-        enum_value = [pscustomobject]@{ gid = [string]$config.asana.fields.ready; name = 'Ready' }
-    })
+    $customFields = @()
     if ($Priority) {
         $customFields += [pscustomobject]@{
             gid = 'priority-field'; name = 'Priority'
@@ -167,13 +175,14 @@ function Get-FactoryAsanaPages {
     return $script:readyFixtures
 }
 
-$ordered = @(Get-ReadyTasks -Config $config | ForEach-Object { [string]$_.gid })
-Assert-AsanaIntegration (($ordered -join ',') -eq '5,2,4,1,3') 'Ready tasks were not sorted by priority then creation time.'
+$ordered = @(Get-AutopilotTickets -Config $config | ForEach-Object { [string]$_.gid })
+Assert-AsanaIntegration (($ordered -join ',') -eq '5,2,4,1,3') 'Board tickets were not sorted by priority then creation time.'
 Assert-AsanaIntegration ($script:seenPaths[0] -like '/workspaces/*/tasks/search*') 'Poller did not use Asana search.'
+Assert-AsanaIntegration ($script:seenPaths[0] -notmatch 'custom_fields\.30|\.value=31') 'The board listing still filters on the retired Factory field.'
 $script:searchFailure = $true
 $script:seenPaths.Clear()
-$ordered = @(Get-ReadyTasks -Config $config | ForEach-Object { [string]$_.gid })
-Assert-AsanaIntegration (($ordered -join ',') -eq '5,2,4,1,3') 'Fallback task query changed Ready ordering.'
+$ordered = @(Get-AutopilotTickets -Config $config | ForEach-Object { [string]$_.gid })
+Assert-AsanaIntegration (($ordered -join ',') -eq '5,2,4,1,3') 'Fallback task query changed the ticket ordering.'
 Assert-AsanaIntegration ($script:seenPaths[1] -like '/projects/*/tasks*') 'Poller did not fall back to project tasks.'
 
 $rockSource = Get-Content -LiteralPath (Join-Path $PluginRoot 'rock-cycle.ps1') -Raw

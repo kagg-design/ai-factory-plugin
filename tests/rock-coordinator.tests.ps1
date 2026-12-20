@@ -244,6 +244,11 @@ if($confirmed.status -ne 'published'){throw 'PS7 date/receipt roundtrip failed.'
     $unchanged=Invoke-FactoryRockCoordinatorCycle $rock -Reason schedule -ModelInvoker $model
     Assert-Coord ($unchanged.processed -eq 0 -and $script:coordModelCalls -eq 0) 'Unchanged scheduled inputs paid for another model cycle.'
     $queued=(Read-FactoryJson $one.statePath).tasks[0]
+    # Ready is retired: a queued task with met prerequisites is not projected.
+    Sync-FactoryRockBrowserStatuses $rock $one (Read-FactoryJson $one.statePath)
+    Assert-Coord (-not @(Get-FactoryRockBrowserItems $rock | Where-Object { $_.kind -eq 'status' -and $_.targetGid -eq '501' -and $_.factoryState -eq 'Ready' }).Count) 'A queued ROCK task was projected as Factory = Ready.'
+    $refused=''; try { $null=Add-FactoryRockBrowserItem $rock '100' 'retired-ready' -TaskId '501' -FactoryState 'Ready' } catch { $refused=$_.Exception.Message }
+    Assert-Coord ($refused -match 'trusted owned task') 'A Factory = Ready board status was accepted.'
     $queued.status='running'
     Set-CoordFixtureTasks $one @($queued)
     Sync-FactoryRockBrowserStatuses $rock $one (Read-FactoryJson $one.statePath)

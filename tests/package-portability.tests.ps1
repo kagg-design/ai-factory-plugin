@@ -36,3 +36,40 @@ foreach ($relative in @('config.default.json', 'rock-cycle.example.json', 'scrip
     Assert-Portable ($content -notmatch '(?i)(?<![a-z])[a-z]:\\|(?<!\d)1\d{15}(?!\d)') "Absolute local path or Asana-style ID remains in $relative."
 }
 Write-Output 'Package portability checks passed (identity, private configuration, and safe defaults).'
+
+# Incident validation runs before the patch is committed. Scan the candidate
+# bytes of the public package, excluding incident files and private tooling.
+if ((Test-Path -LiteralPath (Join-Path $PluginRoot 'maintenance/public_snapshot.py')) -and
+    (Test-Path -LiteralPath (Join-Path $PluginRoot '.git'))) {
+    . (Join-Path $PluginRoot 'scripts/factory-common.ps1')
+    $scanner = Get-FactoryGitleaksPath
+    if (-not $scanner) {
+        Write-Output 'Public mirror scan skipped. Gitleaks unavailable. Scan deferred to CI.'
+        return
+    }
+    $python = if ($IsWindows) { 'python' } else { 'python3' }
+    $scanPackage = @'
+from pathlib import Path
+import runpy, shutil, sys, tempfile
+
+repo = Path.cwd().resolve()
+mirror = runpy.run_path("maintenance/public_snapshot.py")
+allow = set((mirror["HERE"] / "public-files.txt").read_text(encoding="utf-8").splitlines())
+selected = mirror["entries"](repo, "HEAD", allow)
+with tempfile.TemporaryDirectory(prefix="factory-package-") as directory:
+    root = Path(directory) / "tree"
+    for path in selected:
+        source = repo / path
+        if source.resolve(strict=True) != source or not source.is_file():
+            sys.exit("Unsafe public package input.")
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    mirror["scan"](root, sys.argv[1])
+print(f"Gitleaks passed on {len(selected)} public package files.")
+'@
+    $scan = Invoke-FactoryNativeProcess $python @('-I','-B','-c',$scanPackage,$scanner) -WorkingDirectory $PluginRoot -TimeoutSeconds 600 -KillProcessTreeOnTimeout
+    if ($scan.exitCode -and $scan.stderr.Contains('Gitleaks flagged')) { throw 'Gitleaks flagged the public package. Inspect locally with redaction enabled.' }
+    Assert-Portable ($scan.exitCode -eq 0) 'Could not scan the public package. Verify Git, Python, the file list and Gitleaks.'
+    Write-Output $scan.stdout
+}

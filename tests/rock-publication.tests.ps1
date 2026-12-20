@@ -268,6 +268,9 @@ try{
     $statusClaim=Invoke-FactoryRockBrowserControl $rock claim '100'
     Assert-Publication ($statusClaim.kind -eq 'status' -and $statusClaim.factoryState -eq 'Done') 'Native status projection was not attested.'
     Assert-Publication ($statusClaim.url -ceq 'https://app.asana.com/0/0/501') 'Status projection did not target the owned task URL.'
+    $retiredReady=$statusClaim|ConvertTo-Json -Depth 20|ConvertFrom-Json -DateKind String; $retiredReady.factoryState='Ready'
+    $refused=''; try{$null=Get-FactoryRockStatusMutation $rock $retiredReady}catch{$refused=$_.Exception.Message}
+    Assert-Publication ($refused -match "cannot set Factory = 'Ready'") 'The publisher prepared a Factory = Ready update.'
     $statusPrepared=New-FactoryRockPublisherRequest $rock $statusClaim
     $mutation=$statusPrepared.mutation|ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10 -Compress|ConvertFrom-Json -DateKind String
     Assert-Publication ($mutation.tasks[0].task -ceq '501' -and $null -eq $mutation.tasks[0].PSObject.Properties['task_id']) 'Existing Asana update_tasks schema was not respected.'

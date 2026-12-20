@@ -166,6 +166,11 @@ Add-DoctorCheck `
         "runtime is outside the plugin checkout: $([string]$context.runtimeHome)"
     })
 Add-DoctorCheck -Name "stateJson" -Passed ($null -ne $state.tasks) -Detail "v$($state.version), $(@($state.tasks).Count) task(s)"
+. (Join-Path $PSScriptRoot 'autopilot-intake.ps1')
+$boardIntakeNotice = Get-FactoryAutopilotNotice -Config $config
+Add-DoctorCheck -Name 'boardIntake' -Passed (-not $boardIntakeNotice) -Severity 'warning' -Detail $(if ($boardIntakeNotice) { $boardIntakeNotice } elseif ([bool]$config.asana.enabled) { 'autopilot pickup on' } else { 'Asana off' })
+$boardIntakeFailures = Get-FactoryAutopilotFailureNotice (Get-FactoryAutopilotFailures -ProjectData ([string]$context.projectData) -State $state)
+Add-DoctorCheck -Name 'boardIntakeFailures' -Passed (-not $boardIntakeFailures) -Severity 'warning' -Detail $(if ($boardIntakeFailures) { $boardIntakeFailures } else { 'no failed pickups' })
 $codingConcurrency = Get-FactoryCodingConcurrency -Config $config
 $codingConcurrencySource = Get-FactoryCodingConcurrencySource -Config $config
 Add-DoctorCheck -Name "configJson" -Passed ($codingConcurrency -ge 1 -and $workerRuntime -in @("claude", "codex", "google")) -Detail "v$($config.version), coding concurrency $codingConcurrency/$($config.maxConcurrency) via $codingConcurrencySource, fixed test lane 1, orchestrator=$($runtimeSelection.orchestrator), runtime=$workerRuntime"

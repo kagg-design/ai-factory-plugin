@@ -325,6 +325,11 @@ function Get-FactoryStatusProject {
             aiActions = $summary.aiActions.Count; humanDecisions = $summary.humanDecisions.Count
             operatorItems = $operatorItems.Count; orchestratorItems = $orchestratorItems.Count
         }
+        # The text status's board intake lines, as data: ticket ids, no text.
+        $failures = Get-FactoryAutopilotFailures -ProjectData ([string]$Entry.projectData) -State $state
+        $intakeNotice = Get-FactoryAutopilotNotice -Config $config
+        $record.boardIntake = [ordered]@{ notice = $(if ($intakeNotice) { $intakeNotice } else { $null })
+            failedPickups = [ordered]@{ count = [int]$failures.count; claimed = [int]$failures.claimed; latestTicketIds = @($failures.latestTicketIds) } }
         $record.tasks = $tasks
         $record.operatorItems = $operatorItems
         $record.orchestratorItems = $orchestratorItems

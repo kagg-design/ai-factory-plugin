@@ -157,6 +157,13 @@ the public mirror policy. It checks the committed file list, modes and text
 without creating a bundle. Review new public paths in `maintenance/public-files.txt`.
 CI and the publication dry run still require Gitleaks.
 
+When `validationScripts` includes `tests/package-portability.tests.ps1`,
+candidate and installation validation also scan the public package before
+commit. The test copies only the reviewed public paths from the working
+tree so that it includes the applied repair. It uses the mirror's Gitleaks
+scan and records a skip in the test output if Gitleaks is unavailable.
+The controller's separate `--check-only` step does not run that scan.
+
 ### Publishing installed repairs
 
 To opt in, copy the complete owner policy to a separate file, set

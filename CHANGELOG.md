@@ -2,6 +2,54 @@
 
 ## Unreleased — 4.0.0
 
+- Add autopilot intake: a factory picks up new intake-board tickets for the
+  products it owns, routed by the product field or a valid `Repo:` header
+  (the header wins), without a manual add. Service Requests, Hold Off On and
+  audit-feed sections, tickets assigned to someone other than the factory
+  owner, and unknown, ambiguous or conflicting routes are not picked up and
+  get one visible `intake.*` event each. A pickup posts one
+  `PICKED UP (factory)` marker and writes one `intake.picked-up` event, also
+  across retries and restarts. Configure it per factory under `autopilot`;
+  it is off by default. Picked-up tasks follow the existing auto-GO contract.
+- Retire the Factory field for intake. The legacy poller no longer filters on
+  or claims Factory = Ready, a worker launch never claims the field for a
+  native task and refuses a ticket a legacy run still holds as Taken or
+  Question, and `Confirm-FactoryAsanaClaim`, `Reset-FactoryAsanaRun` and
+  `Test-FactoryAsanaRunCanRestart` are removed. Only runs the
+  legacy transport already holds in Taken or Question keep using it.
+  `--force` intake now also accepts a task without a `Repo:` header or
+  `defaultRepo`.
+- Breaking for Asana factories: the board poll stops for a factory with
+  `asana.enabled` until `autopilot.enabled` is set, and Factory = Ready starts
+  nothing. `factory status` and `factory doctor` show "No board intake" for
+  such a factory. Tickets that are Factory = Ready today must be added by hand.
+  Direct ROCK no longer projects a queued task as Ready; it writes only Taken,
+  Question, Done and Failed.
+- Harden autopilot pickup: the marker carries a short factory id and says
+  "claimed", the earliest marker wins a race, an unqueueable ticket ends with
+  one `intake.failed`, and a ticket added by hand is never picked up. Pickup
+  takes only tickets created in the current pickup period, so a re-enable
+  leaves the off-time backlog manual; the dry run lists every open ticket and
+  labels it. A `Repo:` header must match the owner when it is known, a header
+  for a factory without pickup is `intake.unrouted`, and `.pre-rebind-*`
+  snapshots no longer count as factories. New per-factory trust levers, off by
+  default: `autopilot.allowedCreators`, `autopilot.headerRouting` and
+  `autopilot.pickupStartMode`. `autopilot.createdAfter` needs an explicit
+  offset.
+- Make autopilot routing agree across factories: every factory judges a
+  `Repo:` header by the named factory's own slug and `headerRouting`, and a
+  header no factory accepts falls back to the product everywhere
+  (`header-owner-mismatch`, `header-routing-off` when no product route
+  applies). Each poll publishes the factory's slug in its state for its
+  siblings. A skipped, unrouted or conflict ticket is evaluated again when
+  routing settings or the ticket's sections, type, product, assignee or
+  header change, also after a section move. Failed pickups show in
+  `factory status`, `factory doctor` and `factory status --json`
+  (`boardIntake`) until the ticket is added by hand or closed, a foreign
+  header route is refused before the marker, an unreadable sibling factory
+  blocks pickup visibly, and the retired Factory field as a routing field is
+  a config error instead of a crash.
+
 - Fix Windows CI failures in PR cleanup, scheduler recovery and publication
   retries. Use disposable Claude clients throughout cleanup and reject flows,
   observe the one-shot failure before waking the scheduler, and recognize

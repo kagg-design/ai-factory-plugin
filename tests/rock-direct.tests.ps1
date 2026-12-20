@@ -479,10 +479,6 @@ try {
     Assert-Rock (@($attentionRecord.events | Where-Object kind -eq 'rock-runtime-error').Count -eq 1) 'Corrupt ROCK state prevented durable error notification.'
     Assert-Rock ((Get-Content -LiteralPath $memoryPath -Raw) -eq '{torn') 'Corrupt memory was silently replaced.'
     Write-FactoryJsonAtomic $memoryPath $validMemory
-    Reset-FactoryAsanaRun -Context $context -Fresh ([pscustomobject]@{gid='123';name='Explicit legacy re-Ready';notes='New legacy run'})
-    $legacyAgain = (Read-FactoryJson $context.statePath).tasks[0]
-    Assert-Rock ($null -eq $legacyAgain.rockId -and $null -eq $legacyAgain.rockDispatchId -and $legacyAgain.asanaMode) 'Legacy rollback inherited direct transport ownership.'
-    Assert-Rock ($legacyAgain.previousRuns[0].rockId -eq '100') 'Legacy rollback discarded the previous ROCK audit trail.'
     Write-Host 'Direct ROCK tests passed (memory, ownership, correlation, pause, native dispatch/answers, replay, escalation, bounded retries).' -ForegroundColor Green
 } finally {
     $env:CLAUDE_FACTORY_HOME = $oldFactoryHome
