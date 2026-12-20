@@ -2674,6 +2674,29 @@ function Get-FactoryUnexplainedConflictRecoveryFiles {
     })
 }
 
+function Get-FactoryLaterReworkConflicts {
+    param([string]$Worktree, $PreviousSeries, [string]$BaseCommit, [string[]]$RecordedPaths)
+
+    # Prepare aborts at the first conflict. Find that stop in the retained
+    # prefixes, then check the net task change against the same development
+    # base. Later edits can remove the first conflict from the final tree.
+    $foundStop = $false
+    foreach ($commit in $PreviousSeries.commits) {
+        if ($foundStop -and $commit -cne $PreviousSeries.head) { continue }
+        # Match the Git-quoted names in syncConflict and changedFiles.
+        $probe = Invoke-FactoryNativeProcess -Command git -Arguments @(
+            '-C', $Worktree, 'merge-tree', '--write-tree', '--name-only', '--no-messages',
+            '--merge-base', $PreviousSeries.baseCommit, $BaseCommit, $commit
+        ) -TimeoutSeconds 20
+        if ($probe.exitCode -eq 0) { continue }
+        $tree, $paths = ([string]$probe.stdout) -split "`r?`n"
+        if ($probe.exitCode -ne 1 -or $tree -cnotmatch '^[a-f0-9]{40}$') { return }
+        if ($foundStop) { return $paths }
+        if (-not ($paths | Where-Object { $RecordedPaths -ccontains $_ })) { return }
+        $foundStop = $true
+    }
+}
+
 function Assert-FactoryReworkConflictFiles {
     param($Task, $Series, [string[]]$DerivedFiles, $UnrecordedConflict, $Config)
 
@@ -2742,9 +2765,17 @@ function Assert-FactoryReworkConflictFiles {
     }
     $baseChanges = @(Get-FactoryConflictDiffPaths $worktree $previousSeries.baseCommit $baseCommit)
     $replacementChanges = @(Get-FactoryConflictDiffPaths $worktree $baseCommit $Series.head)
+    $laterConflicts = $null
     foreach ($path in $unexplainedFiles) {
-        if ($conflict.conflicts -cnotcontains $path -or
-            $baseChanges -cnotcontains $path -or $replacementChanges -ccontains $path) {
+        if ($baseChanges -cnotcontains $path -or $replacementChanges -ccontains $path) {
+            throw 'Conflict recovery dropped a task-changed file.'
+        }
+        if ($conflict.conflicts -ccontains $path) { continue }
+
+        if ($null -eq $laterConflicts) {
+            $laterConflicts = @(Get-FactoryLaterReworkConflicts $worktree $previousSeries $baseCommit $conflict.conflicts)
+        }
+        if ($laterConflicts -cnotcontains $path) {
             throw 'Conflict recovery dropped a task-changed file.'
         }
     }

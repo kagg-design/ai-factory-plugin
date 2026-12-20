@@ -19,7 +19,8 @@ try {
     foreach ($path in @('absorbed.txt', 'conflict.txt', 'lost.txt')) {
         Set-Content -LiteralPath (Join-Path $repository $path) -Value 'original'
     }
-    & git -C $repository add absorbed.txt conflict.txt lost.txt
+    Set-Content -LiteralPath (Join-Path $repository 'parallel.txt') -Value @('top', 'middle', 'bottom')
+    & git -C $repository add absorbed.txt conflict.txt lost.txt parallel.txt
     & git -C $repository commit -m 'initial base' | Out-Null
     $oldBase = (& git -C $repository rev-parse HEAD).Trim()
 
@@ -38,10 +39,17 @@ try {
     $withRunner = (& git -C $worktree rev-parse HEAD).Trim()
     $runnerPath = & git -C $worktree diff --name-only $retainedWithLostFile $withRunner
     Assert-AbsorbedChange ($runnerPath.StartsWith('"')) 'The fixture needs a Git-quoted path.'
+    Set-Content -LiteralPath (Join-Path $worktree 'conflict.txt') -Value 'development side'
+    & git -C $worktree commit -am 'task eventually agrees with development on the first file' | Out-Null
+    $withConvergedEdit = (& git -C $worktree rev-parse HEAD).Trim()
+    Set-Content -LiteralPath (Join-Path $worktree 'parallel.txt') -Value @('top', 'middle', 'task')
+    & git -C $worktree commit -am 'task edits the last line' | Out-Null
+    $withParallelEdit = (& git -C $worktree rev-parse HEAD).Trim()
 
     Set-Content -LiteralPath (Join-Path $repository 'absorbed.txt') -Value 'task content'
     Set-Content -LiteralPath (Join-Path $repository 'conflict.txt') -Value 'development side'
     Set-Content -LiteralPath (Join-Path $repository $runner) -Value 'development runner'
+    Set-Content -LiteralPath (Join-Path $repository 'parallel.txt') -Value @('development', 'middle', 'bottom')
     & git -C $repository add --all
     & git -C $repository commit -am 'develop absorbs one edit and conflicts on another' | Out-Null
     $newBase = (& git -C $repository rev-parse HEAD).Trim()
@@ -119,6 +127,26 @@ try {
     $resolved = @(Assert-FactoryReworkConflictFiles -Task $task -Series $replay -DerivedFiles $files)
     Assert-AbsorbedChange ($resolved.Count -eq 2 -and $resolved -ccontains 'conflict.txt' -and
         $resolved -ccontains $runnerPath) 'Both base-side resolutions must reach review, including the quoted filename.'
+
+    # Prepare stops on the first commit, before the runner is added.
+    $marker.conflicts = @('conflict.txt')
+    $resolved = @(Assert-FactoryReworkConflictFiles -Task $task -Series $replay -DerivedFiles $files)
+    Assert-AbsorbedChange ($resolved.Count -eq 2 -and $resolved -ccontains 'conflict.txt' -and
+        $resolved -ccontains $runnerPath) 'Review lost the conflict from a later commit.'
+
+    # The first stop is still valid when its file ultimately matches development.
+    $task.commit = $task.workerResult.commit = $marker.retainedCommit = $withConvergedEdit
+    $resolved = @(Assert-FactoryReworkConflictFiles -Task $task -Series $replay -DerivedFiles $files)
+    Assert-AbsorbedChange ($resolved.Count -eq 1 -and $resolved[0] -ceq $runnerPath) 'Only the later conflict needed a base-side resolution.'
+
+    # Both sides also edited parallel.txt, but their edits merge cleanly.
+    $task.commit = $task.workerResult.commit = $marker.retainedCommit = $withParallelEdit
+    $task.workerResult.changedFiles += 'parallel.txt'
+    $failure = try {
+        $null = Assert-FactoryReworkConflictFiles -Task $task -Series $replay -DerivedFiles $files
+        ''
+    } catch { $_.Exception.Message }
+    Assert-AbsorbedChange ($failure -match 'Conflict recovery dropped a task-changed file') "A cleanly mergeable edit was lost: $failure"
     Write-Output 'Conflict recovery distinguishes absorbed changes, recorded base-side resolutions and lost edits.'
 } finally {
     $resolvedRoot = [IO.Path]::GetFullPath($fixtureRoot)

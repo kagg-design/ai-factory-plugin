@@ -195,7 +195,7 @@ function Test-ConflictRecoveryAcrossBaseRename {
                 Save-ConflictTask $context $task
                 $rechecked = Reconcile-Conflict $repository $context
                 Assert-Conflict ($rechecked.status -eq 'awaiting-review' -and $rechecked.commit -ceq $head -and
-                    $rechecked.conflictRecoveryCheckVersion -ceq 'same-rework-conflicts-v6') "Previously rejected base rename was not recovered: $($rechecked.error)"
+                    $rechecked.conflictRecoveryCheckVersion -ceq 'same-rework-conflicts-v7') "Previously rejected base rename was not recovered: $($rechecked.error)"
             } else {
                 Assert-Conflict ($reconciled.status -eq 'failed' -and $reconciled.commit -ceq $retained -and
                     $reconciled.error -match 'dropped a task-changed file') "Rework that omitted the destination edit was not rejected as a dropped file: $($reconciled.error)"
@@ -438,7 +438,41 @@ try {
     Save-ConflictTask $context $task
     $lease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'conflict-task', '-Phase', 'review', '-OwnerPid', [string]$PID, '-NoHeartbeat')
     try {
-        $prepare = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot 'scripts/sync-task.ps1'), '-Repository', $repository, '-TaskId', 'conflict-task', '-Action', 'prepare', '-LeaseToken', [string]$lease.token)
+        $prepareArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot 'scripts/sync-task.ps1'), '-Repository', $repository, '-TaskId', 'conflict-task', '-Action', 'prepare', '-LeaseToken', [string]$lease.token)
+        # A second retained commit conflicts independently, after prepare has already stopped.
+        Set-Content -LiteralPath (Join-Path $worktree 'base-only.txt') -Value 'task version'
+        & git -C $worktree add base-only.txt
+        & git -C $worktree commit -m 'task also adds the development file' | Out-Null
+        $later = $task | ConvertTo-Json -Depth 30 | ConvertFrom-Json -DateKind String
+        $later.commit = $later.workerResult.commit = (& git -C $worktree rev-parse HEAD).Trim()
+        $later.workerResult.changedFiles = @('changed.txt', 'base-only.txt')
+        Save-ConflictTask $context $later
+        $prepare = Invoke-FactoryNativeProcess pwsh $prepareArgs
+        $later = (Read-FactoryJson $context.statePath).tasks[0]
+        Assert-Conflict ($prepare.exitCode -ne 0 -and ($later.syncConflict.conflicts -join ',') -ceq 'changed.txt') "Expected only the first conflict: $($prepare.output)"
+
+        # Reuse the resolved first pick and keep B2 for the entire second pick.
+        & git -C $worktree reset --hard $partialReplay | Out-Null
+        $pick = Invoke-FactoryNativeProcess git @('-C', $worktree, 'cherry-pick', $later.commit)
+        Assert-Conflict ($pick.exitCode -eq 1 -and (& git -C $worktree diff --name-only --diff-filter=U) -ceq 'base-only.txt') 'The second pick did not conflict as expected.'
+        & git -C $worktree cherry-pick --skip | Out-Null
+        $later.status = 'failed'
+        $later.backgroundSession.sessionId = 'later-conflict'
+        $later.reworkRequestedAt = Get-FactoryUtcTimestamp
+        $result = [pscustomobject]@{ taskId = $later.id; status = 'completed'; branch = $branch; worktree = $worktree; commit = $partialReplay; tests = @() }
+        $event = Publish-FactoryWorkerEvent $context $later $later.backgroundSession.sessionId $worktree ("FACTORY_RESULT`n" + ($result | ConvertTo-Json))
+        Set-FactoryProperty $later 'resultRecordedAt' $event.capturedAt
+        Set-FactoryProperty $later 'error' 'Worker commit series is invalid: Conflict recovery dropped a task-changed file.'
+        Set-FactoryProperty $later 'conflictRecoveryCheckedAt' (Get-FactoryUtcTimestamp)
+        Set-FactoryProperty $later 'conflictRecoveryCheckVersion' 'same-rework-conflicts-v6'
+        Save-ConflictTask $context $later
+        $rechecked = Reconcile-Conflict $repository $context
+        Assert-Conflict ($rechecked.status -eq 'awaiting-review' -and $rechecked.commit -ceq $partialReplay -and
+            ($rechecked.workerResult.conflictsResolvedToBase -join ',') -ceq 'base-only.txt') "Later conflict was not recovered for review: $($rechecked.error)"
+
+        & git -C $worktree reset --hard $oldCommit | Out-Null
+        Save-ConflictTask $context $task
+        $prepare = Invoke-FactoryNativeProcess pwsh $prepareArgs
         Assert-Conflict ($prepare.exitCode -ne 0 -and $prepare.output -match 'Conflicts: changed.txt') 'Sync did not produce a recorded conflict.'
     } finally {
         $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$lease.token)
@@ -588,7 +622,7 @@ try {
     Set-FactoryProperty $task 'conflictRecoveryCheckedAt' ([DateTime]::UtcNow.AddMinutes(-1).ToString('o'))
     Save-ConflictTask $context $task
     $task = Reconcile-Conflict $repository $context
-    Assert-Conflict ($task.status -eq 'awaiting-review' -and $task.commit -eq $revertHead -and $task.conflictRecoveryCheckVersion -ceq 'same-rework-conflicts-v6') "Old one-time recheck marker prevented recovery: $($task.error)"
+    Assert-Conflict ($task.status -eq 'awaiting-review' -and $task.commit -eq $revertHead -and $task.conflictRecoveryCheckVersion -ceq 'same-rework-conflicts-v7') "Old one-time recheck marker prevented recovery: $($task.error)"
 
     # The old series added a file. The replacement replays it and then moves
     # it; the new base-to-head diff contains only its destination path.

@@ -166,7 +166,7 @@ $reconcilePass = {
             }
         }
         $recordedSessionState = [string](Get-FactoryNestedValue -Target $task.backgroundSession -Name "state" -Default "")
-        $conflictRecoveryCheckVersion = 'same-rework-conflicts-v6'
+        $conflictRecoveryCheckVersion = 'same-rework-conflicts-v7'
         $conflictRecoveryFailure = [string](Get-FactoryNestedValue -Target $task -Name 'error')
         $previousConflictCheck = Get-FactoryNestedValue -Target $task -Name 'conflictRecoveryCheckedAt'
         $recoverFailedConflictResult = $before -eq 'failed' -and
