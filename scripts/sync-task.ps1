@@ -305,6 +305,11 @@ try {
         }
 
         if ($recoveryStatus) {
+            $recoveryBase = [string](Get-FactoryNestedValue $task.workerResult 'baseCommit')
+            if (-not $recoveryBase) {
+                $recoveryBase = (Get-FactoryTaskCommitSeries $worktree $head "$($config.remote)/$($config.developmentBranch)").baseCommit
+            }
+            Assert-FactoryPublicSnapshot $repositoryRoot $recoveryBase $head
             if ($recoveryStatus -eq 'approved') {
                 $plan = Get-FactoryNestedValue $task.review 'integrationPlan'
                 $planHash = Assert-FactoryIntegrationPlan -Plan $plan -TaskId $TaskId -Commit $commit
@@ -357,6 +362,7 @@ try {
         }
         $series = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $head -BaseRef $baseRef
         if ($series.baseCommit -cne $baseCommit) { throw "Sync candidate is not based on current '$baseRef'." }
+        Assert-FactoryPublicSnapshot $repositoryRoot $baseCommit $head
         if ($reworkRecoveryMode -eq 'append' -and -not (Test-FactoryReworkRetainsHistory -Task $task -Series $series)) {
             throw 'Rework recovery requires the retained task series followed by at least one appended commit.'
         }

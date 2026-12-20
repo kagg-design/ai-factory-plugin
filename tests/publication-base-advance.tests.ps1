@@ -95,7 +95,8 @@ function New-ReviewedTask([string]$Id, [switch]$BeforeGo, [switch]$Release, [swi
     $check = 'pwsh -NoProfile -File "' + (Join-Path $root 'probe.ps1') + '" ' + $Id
     Write-FactoryJsonAtomic $reviewPath @{
         commit=$sha; verdict='approved'; summary='Reviewed'; riskNotes=@()
-        humanCall=@{required=$true;reason='Fixture requires an operator decision.'}
+        humanCall=@{required=$true;reason='Fixture requires an operator decision.';categories=@('uncertain')
+            plan='Publish after the operator GO.';risks=@('Fixture publication risk.');rollback='Revert the fixture commit.'}
         integrationTestCommands=@("$check integration")
         releaseTestCommands=$(if ($Release) { ,@("$check release") } else { ,@() })
     }

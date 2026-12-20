@@ -1,6 +1,6 @@
 #requires -Version 7.6
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$Repository,[ValidateSet('list','confirm')][string]$Action='list',[string]$TaskId='',[string]$File='')
+param([Parameter(Mandatory=$true)][string]$Repository,[ValidateSet('list','confirm','reports','report')][string]$Action='list',[string]$TaskId='',[string]$File='')
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'factory-common.ps1')
 $context=& (Join-Path $PSScriptRoot 'project-context.ps1') -Repository $Repository | ConvertFrom-Json -DateKind String
@@ -9,6 +9,37 @@ if($Action -eq 'list'){
     $state=Read-FactoryJson $context.statePath
     if([bool]$state.paused){return}
     @($state.tasks | ForEach-Object { Get-FactoryPendingSourceCompletion $_ $config } | Where-Object {$null -ne $_}) | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10
+    return
+}
+if($Action -eq 'reports'){
+    $state=Read-FactoryJson $context.statePath
+    if([bool]$state.paused){return}
+    ConvertTo-Json -InputObject @($state.tasks | ForEach-Object { Get-FactoryPendingProductionReport $_ $config } | Where-Object {$null -ne $_}) -EscapeHandling EscapeHtml -Depth 10
+    return
+}
+if($Action -eq 'report'){
+    if(-not $TaskId -or -not $File){throw 'Use: factory source report TASK_ID --file TICKET_RECEIPT'}
+    $receipt=Read-FactoryJson ([IO.Path]::GetFullPath($File))
+    $mutex=Enter-FactoryMutex ([string]$context.projectKey)
+    try{
+        $state=Read-FactoryJson $context.statePath
+        if([bool]$state.paused){throw 'Factory is paused; the production report is deferred.'}
+        $task=Get-FactoryTask -State $state -TaskId $TaskId
+        $fingerprint=[string](Get-FactoryNestedValue $receipt 'fingerprint')
+        $previous=Get-FactoryNestedValue $task 'productionReport'
+        if($null -ne $previous -and [string]$previous.fingerprint -ceq $fingerprint){
+            @{taskId=$TaskId;alreadyConfirmed=$true}|ConvertTo-Json -EscapeHandling EscapeHtml;return
+        }
+        $pending=Get-FactoryPendingProductionReport $task $config
+        if($null -eq $pending -or $fingerprint -cne [string]$pending.fingerprint){throw 'The production report is absent or its task, commit or publication evidence changed.'}
+        $url=([string](Get-FactoryNestedValue $receipt 'url')).Trim().TrimEnd('/')
+        if(-not $url.Equals($pending.ticket.TrimEnd('/'),[StringComparison]::OrdinalIgnoreCase)){throw 'The receipt names a different ticket.'}
+        $text=[string](Get-FactoryNestedValue $receipt 'observedText')
+        if(-not $text.Contains($pending.marker) -or $text.Length -gt 16000){throw 'The receipt requires the freshly observed ticket comment containing the report marker.'}
+        Set-FactoryProperty $task 'productionReport' ([pscustomobject]@{fingerprint=$pending.fingerprint;marker=$pending.marker;ticket=$pending.ticket;reportedAt=Get-FactoryUtcTimestamp;report=$pending})
+        Write-FactoryJsonAtomic $context.statePath $state
+        @{taskId=$TaskId;confirmed=$true}|ConvertTo-Json -EscapeHandling EscapeHtml
+    }finally{Exit-FactoryMutex $mutex}
     return
 }
 if(-not $TaskId -or -not $File){throw 'Use: factory source confirm TASK_ID --file BROWSER_RECEIPT'}

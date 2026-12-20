@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "label": "MY CALL",
+  "rule": "An approved review sets humanCall.required=true when any category applies. When uncertain, it is high-risk.",
+  "categories": [
+    { "id": "access", "label": "access: sign-in and SSO, roles and permissions, access removal at offboarding" },
+    { "id": "security", "label": "secrets, credentials and security-sensitive configuration" },
+    { "id": "sensitive-data", "label": "money and sensitive data: billing, personnel data, which fields an API or page exposes" },
+    { "id": "irreversible-data", "label": "irreversible data changes: migrations that change or delete data, account deletion" },
+    { "id": "factory-plugin", "label": "changes to the Factory plugin itself" },
+    { "id": "uncertain", "label": "anything the reviewer is unsure about (uncertain = high-risk)" }
+  ],
+  "approvalFields": ["reason", "categories", "plan", "risks", "rollback"]
+}

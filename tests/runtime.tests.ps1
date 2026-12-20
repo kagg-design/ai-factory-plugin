@@ -1402,12 +1402,15 @@ try {
     Assert-True (-not [bool]$waitReadyAgain.signaled -and [bool]$waitReadyAgain.timedOut) "Factory wait repeated an acknowledged attention edge."
     $reviewedWaitState = Read-FactoryJson -Path $context.statePath
     $reviewedWaitTask = Get-FactoryTask -State $reviewedWaitState -TaskId "wait-for-worker-close"
+    $reviewedWaitCommit = "e" * 40
     $reviewedWaitTask.review = [pscustomobject]@{
-        verdict = "approved"; commit = "reviewed-wait-commit"; summary = "ready"
-        humanCall = [pscustomobject]@{ required = $false; reason = "" }
+        verdict = "approved"; commit = $reviewedWaitCommit; summary = "ready"
+        baseCommit = (& git -C $repository rev-parse HEAD).Trim()
+        humanCall = [pscustomobject]@{ required = $false; reason = ""; categories = @(); plan = ""; risks = @(); rollback = ""; policyVersion = 1 }
         integrationPlan = [pscustomobject]@{ planHash = "reviewed-wait-plan" }
     }
-    $reviewedWaitTask.commit = "reviewed-wait-commit"
+    $reviewedWaitTask.commit = $reviewedWaitCommit
+    Set-FactoryProperty -Target $reviewedWaitTask -Name "worktree" -Value $repository
     $reviewedWaitTask.approval = $null
     $reviewedWaitTask.updatedAt = Get-FactoryUtcTimestamp
     Write-FactoryTestState -Context $context -Value $reviewedWaitState
@@ -1855,7 +1858,7 @@ try {
     $approvalCliTask.commit = "abcdef1234567890abcdef1234567890abcdef12"
     $approvalCliTask.review = [pscustomobject]@{
         verdict = "approved"; commit = $approvalCliTask.commit; summary = "Approved"
-        humanCall = [pscustomobject]@{ required = $true; reason = "Changes a user prompt." }
+        humanCall = [pscustomobject]@{ required = $true; reason = "Changes sign-in behavior." }
         integrationPlan = [pscustomobject]@{ planHash = "approval-cli-plan" }
     }
     $approvalCliTask.approval = $null
@@ -1965,7 +1968,7 @@ try {
     Assert-True ($cliStatus.Contains("coding slots") -and $cliStatus.Contains("test lane free")) "Factory CLI status does not expose both coding capacity and the serialized test lane."
     Assert-True ($cliStatus.Contains("WAITING") -and $cliStatus.Contains("FINISHING") -and $cliStatus.Contains("closing-review-cli-task")) "Factory status presented an awaiting-review task with a live worker as actionable review."
     Assert-True (-not $cliStatus.Contains("/factory review closing-review-cli-task")) "Factory status offered review before the worker session closed."
-    Assert-True ($cliStatus.Contains("MY CALL") -and $cliStatus.Contains("approval-cli-task") -and $cliStatus.Contains("Changes a user prompt.")) "Factory status did not show the My Call decision and reason."
+    Assert-True ($cliStatus.Contains("MY CALL") -and $cliStatus.Contains("approval-cli-task") -and $cliStatus.Contains("Changes sign-in behavior.")) "Factory status did not show the My Call decision and reason."
 
     $previousDirectPreflightErrorAction = $ErrorActionPreference
     try {
@@ -2811,7 +2814,7 @@ try {
         verdict = "approved"
         summary = "The synchronized fixture is safe to publish."
         riskNotes = @("Synthetic README-only change.")
-        humanCall = [pscustomobject]@{ required = $true; reason = "Changes a user-facing workflow." }
+        humanCall = [pscustomobject]@{ required = $true; reason = "Unsure whether the change touches role permissions." }
         integrationTestCommands = @("git diff --check")
         releaseTestCommands = @("git diff --check")
     }
@@ -2830,7 +2833,7 @@ try {
     )
     Assert-True ($unexplainedCall.exitCode -ne 0 -and $unexplainedCall.output -match 'humanCall.reason') "My Call without a reason was accepted."
     $reviewInput.humanCall.required = $false
-    $reviewInput.humanCall.reason = "Changes a user-facing workflow."
+    $reviewInput.humanCall.reason = "Unsure whether the change touches role permissions."
     Write-FactoryJsonAtomic -Path $reviewPath -Value $reviewInput
     $contradictoryCall = Invoke-FactoryNativeProcess -Command "pwsh" -Arguments @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $pluginRoot 'scripts\record-review.ps1'),
@@ -2838,17 +2841,26 @@ try {
     )
     Assert-True ($contradictoryCall.exitCode -ne 0 -and $contradictoryCall.output -match 'must leave humanCall.reason empty') "A contradictory no-call review was accepted."
     $reviewInput.humanCall.required = $true
-    $reviewInput.humanCall.reason = "Changes a user-facing workflow."
+    $reviewInput.humanCall.reason = "Unsure whether the change touches role permissions."
+    Write-FactoryJsonAtomic -Path $reviewPath -Value $reviewInput
+    $unplannedCall = Invoke-FactoryNativeProcess -Command "pwsh" -Arguments @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $pluginRoot 'scripts\record-review.ps1'),
+        '-Repository', $repository, '-TaskId', 'test-task', '-ReviewPath', $reviewPath
+    )
+    Assert-True ($unplannedCall.exitCode -ne 0 -and $unplannedCall.output -match 'humanCall.categories') "My Call without categories, plan, risks and rollback was accepted."
+    foreach ($field in @(@('categories', @('uncertain')), @('plan', 'Publish after operator approval.'), @('risks', @('Workflow regression.')), @('rollback', 'Revert the task commit.'))) {
+        $reviewInput.humanCall | Add-Member -NotePropertyName $field[0] -NotePropertyValue $field[1]
+    }
     Write-FactoryJsonAtomic -Path $reviewPath -Value $reviewInput
     $recordedReview = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\record-review.ps1") -Repository $repository -TaskId "test-task" -ReviewPath $reviewPath) |
         ConvertFrom-Json -DateKind String
     Assert-Equal "approved" ([string]$recordedReview.verdict) "Formal review verdict was not recorded."
-    Assert-True ([bool]$recordedReview.humanCall.required -and [string]$recordedReview.humanCall.reason -match 'user-facing') "My Call classification was not returned by formal review."
+    Assert-True ([bool]$recordedReview.humanCall.required -and [string]$recordedReview.humanCall.reason -match 'role permissions') "My Call classification was not returned by formal review."
     Assert-Equal 64 ([string]$recordedReview.planHash).Length "Formal review plan was not hashed."
     Assert-True (-not (Test-Path -LiteralPath $reviewPath)) "Formal review input was not removed from private sessions."
     $myCallState = Read-FactoryJson -Path $context.statePath
     $myCallTask = Get-FactoryTask -State $myCallState -TaskId "test-task"
-    Assert-True ([bool]$myCallTask.review.humanCall.required) "My Call classification was not saved with the reviewed SHA."
+    Assert-True ([bool]$myCallTask.review.humanCall.required -and $myCallTask.review.humanCall.plan -and $myCallTask.review.humanCall.rollback -and @($myCallTask.review.humanCall.risks).Count -eq 1) "My Call classification was not saved with the reviewed SHA."
     $myCallConfig = Read-FactoryJson -Path $context.configPath
     $myCallConfig.orchestrator.autoGoApprovedReviews = $true
     $recordedMyCallEvent = @(Get-FactoryOperatorActionEvents -State $myCallState -Config $myCallConfig | Where-Object taskId -eq "test-task")[0]

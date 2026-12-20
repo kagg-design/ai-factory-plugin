@@ -163,7 +163,7 @@ default values and command arrays is `config.default.json`.
 | Keys | Default | Effect |
 | --- | --- | --- |
 | `nativeScheduler.enabled`, `startWithOrchestrator`, `intervalSeconds`, `maximumBackoffSeconds` | `true`, `true`, `15`, `300` | Native scheduler lifecycle and check/backoff timing. Idle checks use file metadata and a ROCK memory watcher; a full safety tick runs after five minutes without changes. |
-| `orchestrator.attentionBridge`, `attentionClaimTimeoutSeconds`, `autoGoApprovedReviews` | `true`, `300`, `false` | Attention delivery, stale claim recovery, and opt-in automatic GO for eligible reviews. |
+| `orchestrator.attentionBridge`, `attentionClaimTimeoutSeconds`, `autoGoApprovedReviews` | `true`, `300`, `false` | Attention delivery, stale claim recovery, and opt-in automatic GO for eligible reviews. `autoGoApprovedReviews` applies only to this project and only as a JSON `true`. It covers approved reviews with `humanCall.required=false`; `MY CALL` always waits. See [Automatic GO](#automatic-go). |
 | `allowedProviders` | `["claude","codex","google"]` | Non-empty array of permitted model providers for this project. A disallowed role or launch override fails before invoking that provider. |
 | `orchestrator.runtime`, `orchestrator.model` | empty, empty | Optional independent orchestrator runtime (`claude`, `codex`, `google`) and model. Explicit `factory start -Agent PROVIDER` selects that runtime for orchestrator and worker within the project policy. |
 | `googleWorker.files` | `[]` | Always include these exact text paths. Each is readable and writable. Supply files, PHP directories or both. |
@@ -610,6 +610,23 @@ integration checks. The pilot used a local-only Git remote and `node --test`.
 Do not enable push on a real project just to run a pilot. PR mode retains its
 normal automatic PR opening after an approved review. Review never issues
 `go` itself. The existing operator, auto-go and merge policies still apply.
+
+### Automatic GO
+
+Enable automatic GO for one owning project with this private override:
+
+```json
+{ "orchestrator": { "autoGoApprovedReviews": true } }
+```
+
+Leave it unset (default `false`) to keep human GO for every approval. A string
+such as `"true"` does not enable it. A `MY CALL` review, a legacy review
+without a classification and an operator-direct approval always wait for the
+operator. When an auto-GO task reaches production, Factory raises one
+`production-report` edge; see
+[FACTORY-OPERATIONS.md](FACTORY-OPERATIONS.md#automatic-go-for-low-risk-work).
+The `MY CALL` categories live in `resources/my-call-policy.json`, not in project
+config, so a project cannot weaken them.
 
 ### Asana, ROCK, and metrics
 

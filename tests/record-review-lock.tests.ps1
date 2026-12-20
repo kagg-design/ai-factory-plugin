@@ -131,7 +131,9 @@ if /I "%3"=="fetch" (
     Assert-ReviewLock ($reviewProcess.ExitCode -eq 0) "The review fixture failed: $stderr"
     $result = $stdout | ConvertFrom-Json -DateKind String
     Assert-ReviewLock ($result.verdict -eq 'approved' -and $result.planHash.Length -eq 64) 'The approved review plan was not recorded.'
-    $recorded = (Read-FactoryJson $context.statePath).tasks[0]
+    # The fixture's legacy low-risk humanCall is accepted, but never auto-GOs.
+    Assert-ReviewLock ([string]$result.notice -match 'will not auto-GO' -and $stderr -match 'NOTICE: Legacy low-risk humanCall') "The legacy low-risk review did not print its auto-GO notice: $stderr"
+    $recorded =(Read-FactoryJson $context.statePath).tasks[0]
     Assert-ReviewLock ($recorded.review.commit -ceq $commit -and
         $recorded.backgroundSession.lastSeenAt -ceq $seen) 'Recording the review lost the refreshed session observation.'
 

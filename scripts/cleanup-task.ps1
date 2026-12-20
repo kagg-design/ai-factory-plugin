@@ -401,6 +401,16 @@ try {
             throw "Task '$TaskId' cleanup ownership changed before final state could be recorded."
         }
         $completedApproval = Get-FactoryNestedValue -Target $task -Name "approval"
+        # Keep who approved which commit: the low-risk production report and
+        # the ROCK done event read it after the live approval is cleared.
+        $approvalRecord = if ($null -ne $completedApproval) {
+            [pscustomobject][ordered]@{
+                source = [string](Get-FactoryNestedValue -Target $completedApproval -Name "source" -Default "")
+                commit = [string](Get-FactoryNestedValue -Target $completedApproval -Name "commit" -Default "")
+                approvedAt = [string](Get-FactoryNestedValue -Target $completedApproval -Name "approvedAt" -Default "")
+            }
+        } else { $null }
+        Set-FactoryProperty -Target $task -Name "completedApproval" -Value $approvalRecord
         Set-FactoryProperty -Target $task -Name "approval" -Value $null
         Set-FactoryProperty -Target $task -Name "status" -Value "done"
         Set-FactoryProperty -Target $task -Name "error" -Value $null

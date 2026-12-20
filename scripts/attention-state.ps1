@@ -109,7 +109,7 @@ function Sync-FactoryAttentionState {
             $incidentEvents=@(Get-FactoryIncidentAttentionEvents $Context)
         }
         $sourceEvents = @(Get-FactorySourcePublicationIssue $Context $Config -State $State)
-        $currentEvents = @(Get-FactoryOperatorActionEvents -State $State -Config $Config -StatePath ([string](Get-FactoryNestedValue -Target $Context -Name 'statePath' -Default ''))) + $ciEvents + $rockEvents + $incidentEvents + $sourceEvents
+        $currentEvents = @(Get-FactoryOperatorActionEvents -State $State -Config $Config -StatePath ([string](Get-FactoryNestedValue -Target $Context -Name 'statePath' -Default '')) -RepositoryRoot ([string](Get-FactoryNestedValue -Target $Context -Name 'repositoryRoot' -Default ''))) + $ciEvents + $rockEvents + $incidentEvents + $sourceEvents
         $previousActive = @((Get-FactoryNestedValue -Target $attention -Name "activeKeys" -Default @()) | ForEach-Object { [string]$_ })
         $currentKeys = New-Object Collections.Generic.List[string]
         $sourceCompletionSeen = New-Object 'Collections.Generic.HashSet[string]'
@@ -124,7 +124,7 @@ function Sync-FactoryAttentionState {
         $notifiedThrough = [Math]::Max([long]$attention.waitAcknowledgedRevision, [long]$attention.orchestratorAcknowledgedRevision)
         $journal = New-Object Collections.Generic.List[object]
         foreach ($saved in @((Get-FactoryNestedValue -Target $attention -Name "events" -Default @()))) {
-            if ($saved.kind -eq 'source-completion') {
+            if ($saved.kind -in @('source-completion', 'production-report')) {
                 $key = [string]$saved.key
                 $null = $sourceCompletionSeen.Add($key)
                 if (-not $sourceCompletionJournal.Add($key)) { continue }
@@ -157,7 +157,7 @@ function Sync-FactoryAttentionState {
             $key = Get-FactoryAttentionEventKey -Event $event
             if (-not $currentScanKeys.Add($key)) { continue }
             $currentKeys.Add($key)
-            if ($event.kind -eq 'source-completion' -and -not $sourceCompletionSeen.Add($key)) { continue }
+            if ($event.kind -in @('source-completion', 'production-report') -and -not $sourceCompletionSeen.Add($key)) { continue }
             if ($event.kind -eq 'publication-ci') {
                 $null = $ciKeys.Add($key)
                 if (-not $ciSeen.Add($key)) { continue }

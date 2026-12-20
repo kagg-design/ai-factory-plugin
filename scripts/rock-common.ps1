@@ -195,6 +195,8 @@ function Sync-FactoryRockTaskEvents {
         foreach ($item in @($rock.orchestrators)) {
             if (-not (Test-FactoryRockBinding $item ([string]$task.id) ([string]$Context.repositoryRoot) -IncludeWatched)) { continue }
             $payload = [ordered]@{ kind = $kind; taskId = [string]$task.id; repository = [string]$Context.repositoryRoot; title = [string]$task.title; brief = [string](Get-FactoryNestedValue $task 'brief'); acceptanceCriteria = @((Get-FactoryNestedValue $task 'acceptanceCriteria' @())); workerResult = Get-FactoryNestedValue $task 'workerResult'; attempts = [int]$task.attempts; commit = [string]$task.commit; question = $question; error = Get-FactoryNestedValue $task 'error'; owner = Test-FactoryRockBinding $item ([string]$task.id) ([string]$Context.repositoryRoot) }
+            $productionReport = if ($kind -eq 'done') { Get-FactoryLowRiskProductionReport $task $Config } else { $null }
+            if ($null -ne $productionReport) { $payload.productionReport = $productionReport }
             $null = Add-FactoryRockEvent $rock ([string]$item.epicGid) "$($Context.projectKey)/$($task.id)/$kind/$identity" $payload
         }
     }

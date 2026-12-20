@@ -500,7 +500,8 @@ exactly once to the saved app-backed orchestrator through the Factory-managed
 shared app-server. The revision acknowledgement survives process restarts and
 prevents wake loops. Human input and GO decisions are not forwarded as AI work.
 Set private `orchestrator.autoGoApprovedReviews` to `true` only when explicit
-automatic approval is desired; the default is `false`.
+automatic approval is desired; the default is `false`. See
+[Automatic GO for low-risk work](#automatic-go-for-low-risk-work).
 An approved review must classify `humanCall.required` explicitly. My Call and
 legacy unclassified reviews remain human decisions regardless of this setting;
 only an explicit `required=false` review may generate `auto-go`.
@@ -816,6 +817,23 @@ approval are still required before integration.
 
 ## 10. Review and approval
 
+When the development base contains `maintenance/public_snapshot.py`, Factory
+checks the exact completed worker commit before moving to `awaiting-review`.
+Sync finalization and recording an approved review repeat the check. The
+checker reads the public file list, deny-list and file contents from that
+commit. A denial fails validation. Factory lists the affected paths, lines
+and policy rule numbers without quoting the matched text. Long reports
+keep the first findings. The standalone `--check-only` command stops at
+the first finding. Gitleaks still runs in CI.
+
+Factory runs the checker from the Git base using Python 3.11 or newer
+(`python` on Windows, `python3` elsewhere). A changed or removed checker,
+missing Python, a Git error or a ten-minute timeout blocks validation and
+leaves the worker result pending for reconciliation. Restore the checker
+from the base and submit any checker change through a Factory incident or
+manual review outside task publication. Repositories without the checker
+do not require Python.
+
 Run a code review first:
 
 ```text
@@ -826,11 +844,61 @@ The orchestrator checks the requirements, plan, transcript, exact diff,
 reported tests, and current commit SHA. It then records a formal private review
 containing the verdict, residual risks, trusted checks, current configured
 branch tips, and a hash of that immutable plan. An approved review also records
-whether the operator must decide (`humanCall.required`) and why. Authentication,
-billing, account or data deletion, new user prompts or questions, changes to
-user-visible product behavior, and uncertain severity require `MY CALL`.
-The native status and attention journal show the reason; `auto-go` never fires
-for My Call or a legacy review without an explicit classification.
+whether the operator must decide (`humanCall.required`) and why. The `MY CALL`
+list has one source, `resources/my-call-policy.json`, used by the reviewer
+prompt, validation and tests:
+
+- access: sign-in and SSO, roles and permissions, access removal at offboarding
+- secrets, credentials and security-sensitive configuration
+- money and sensitive data: billing, personnel data, which fields an API or page exposes
+- irreversible data changes: migrations that change or delete data, account deletion
+- changes to the Factory plugin itself
+- anything the reviewer is unsure about (uncertain = high-risk)
+
+The `factory-plugin` category covers Factory tasks. Incident repair
+`autoInstall` follows its own incident policy and stays outside this rule.
+
+A new `MY CALL` approval must carry `reason`, `categories`, `plan`, `risks`
+and `rollback`; `resources/review.schema.json` and the validator reject it
+otherwise. A low-risk approval leaves all of them empty. For the Factory plugin
+repository a low-risk classification is refused. `factory status` and
+`factory inspect` show the reason, plan, risks and rollback. Older records with
+only a reason still display. `auto-go` never fires for My Call or a legacy
+review without an explicit classification. A legacy low-risk
+`{"required": false, "reason": ""}` without `categories` is still accepted,
+but `record-review` prints a notice (also returned as `notice`) and the task
+waits for an operator GO. If git cannot read the review base while Factory
+checks whether the project is the plugin itself, it treats the project as the
+plugin: no auto-GO, and status keeps working.
+
+#### Automatic GO for low-risk work
+
+`orchestrator.autoGoApprovedReviews` is `false` by default. Set it to the JSON
+value `true` in the private config of the owning project to let the
+orchestrator run `factory go <id> --auto-go` for an approved review with
+`humanCall.required=false`. Other projects on the same machine are unaffected.
+This change does not enable it for any live factory; that is an operator
+decision.
+
+After an auto-GO task reaches production (`done`, development published and,
+when configured, production published), Factory raises one `production-report`
+edge for the orchestrator. `factory source reports` lists the structured report:
+task, ticket, what changed, commit, PR, merge commits, verification counts and
+a stable `marker`. Text is built from native state; local paths, secret-like
+values and internal hosts or URLs (localhost, private addresses, local-only
+domains, staging hosts) are redacted. Cleanup clears the live approval when it
+marks the task done and keeps its source and commit in `completedApproval`,
+which the report reads. The orchestrator posts the `text` to the exact ticket only
+if the marker is absent, then records the observed comment:
+
+```powershell
+factory source report 9000000000000001 --file receipt.json
+```
+
+The receipt holds `fingerprint`, ticket `url` and `observedText`. A repeated
+confirmation reports `alreadyConfirmed`; the edge never returns for the same
+fingerprint. ROCK-owned tickets receive the same report as `productionReport`
+in their ROCK done event, and legacy Asana-mode tasks keep their own comment.
 
 If the result is acceptable:
 
@@ -850,6 +918,12 @@ configured candidates sequentially, without force. When `productionBranch` is
 empty, it checks and pushes development only: no production fetch, candidate,
 check, audit, or push occurs. After verifying every configured remote it
 performs guarded cleanup.
+
+For repositories with a public mirror, every new development and release
+merge is checked before either direct push. Managed PRs check the GitHub
+test merge for the exact base and head and wait if its parents are stale.
+A development PR denial returns the findings to the worker for rework
+when a session is retained. A promotion denial blocks the task for inspection.
 
 For direct plans the original approval survives up to three clean advances
 per GO, including movement while checks run or a stale-ref push rejection.

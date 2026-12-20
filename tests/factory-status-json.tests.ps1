@@ -119,7 +119,11 @@ public static class StatusRuntime {
     $started = $self.StartTime.ToUniversalTime().ToString('o')
     $alive = @{ status = 'running'; pid = $PID; processStartTimeUtc = $started; heartbeatAt = [DateTime]::UtcNow.ToString('o') }
     $result = @{ commit = $commit; workerResult = [pscustomobject]@{ commit = $commit } }
-    $approved = { param([bool]$HumanCall) $result + @{ review = [pscustomobject]@{ commit = $commit; verdict = 'approved'; humanCall = [pscustomobject]@{ required = $HumanCall; reason = $(if ($HumanCall) { 'Billing change' } else { '' }) } } } }
+    $approved = { param([bool]$HumanCall)
+        $classification = if ($HumanCall) {
+            [pscustomobject]@{ required = $true; reason = 'Billing change'; categories = @('sensitive-data'); plan = 'Publish after approval.'; risks = @('Invoice totals.'); rollback = 'Revert the commit.' }
+        } else { [pscustomobject]@{ required = $false; reason = ''; categories = @(); plan = ''; risks = @(); rollback = ''; policyVersion = 1 } }
+        $result + @{ review = [pscustomobject]@{ commit = $commit; verdict = 'approved'; humanCall = $classification } } }
     $reviewer = [pscustomobject]@{ runtime = 'codex'; model = 'fixture-model' }
     $rockFile = Join-Path $fixtureRoot 'rock.json'
     $rockConfig = @{ rocks = [pscustomobject]@{ enabled = $true; configPath = $rockFile } }
@@ -158,6 +162,15 @@ public static class StatusRuntime {
         (New-JsonTask 'gate' 'approved' ($result + @{ mergeGate = [pscustomobject]@{ commit = $commit; requestedAt = [DateTime]::UtcNow.ToString('o') } })),
         (New-JsonTask 'autogo' 'awaiting-review' (& $approved $false))
     )
+    # Auto-GO also needs the review base, which identifies the owning project.
+    & git -C $gamma.repositoryRoot -c user.name=Fixture -c user.email=fixture@example.test -c commit.gpgsign=false commit --quiet --allow-empty -m base
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create the gamma review base.' }
+    $mutex = Enter-FactoryMutex -ProjectKey $gamma.projectKey
+    try {
+        $gammaState = Read-FactoryJson -Path $gamma.statePath
+        Set-FactoryProperty (Get-FactoryTask $gammaState 'autogo').review 'baseCommit' ((& git -C $gamma.repositoryRoot rev-parse HEAD).Trim())
+        Write-FactoryJsonAtomic -Path $gamma.statePath -Value $gammaState
+    } finally { Exit-FactoryMutex -Mutex $mutex }
     $orphanState = @{ version = 1; active = $false; paused = $false; scheduler = @{ status = 'stopped' }; tasks = @((New-JsonTask '801' 'queued' @{ rockId = '100' })) } | ConvertTo-Json -Depth 10
     $orphanKey = 'orphan-' + '0a1b2c3d'
     New-RawProject -RuntimeHome $runtime -Key $orphanKey -State $orphanState -Config ($rockConfig | ConvertTo-Json -Depth 5)

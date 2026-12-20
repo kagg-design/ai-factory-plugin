@@ -92,6 +92,26 @@
   orchestrator turns, which have no timestamps, are reported as unscoped. See
   `docs/dev/SESSION-INDEX.md`.
 
+- Define the final `MY CALL` list once in `resources/my-call-policy.json`:
+  access (sign-in and SSO, roles and permissions, offboarding), secrets and
+  security configuration, money and sensitive data (billing, personnel data, exposed
+  API or page fields), irreversible data changes (data-changing migrations,
+  account deletion), changes to the Factory plugin itself and uncertainty.
+  Earlier reviewer triggers outside these six no longer require it. A new
+  `MY CALL` approval must carry categories, a plan, risks and a rollback, shown in
+  `factory status` and `inspect`; older review records stay valid.
+- Enable automatic GO per owning project only with a JSON `true`
+  `orchestrator.autoGoApprovedReviews`; the default stays off and `MY CALL` is
+  never automatic. A low-risk auto-GO task in production raises one
+  `production-report` edge with a structured, redacted ticket report, confirmed
+  idempotently through `factory source report`. Cleanup keeps the approval
+  source and commit in `completedApproval`, so the report and the ROCK done
+  event still see the auto-GO after the live approval is cleared. Internal
+  hosts and URLs are redacted from the report. A legacy low-risk
+  `humanCall` without `categories` stays valid, but `record-review` prints a
+  notice that it will not auto-GO. A git failure while identifying the Factory
+  plugin repository treats the project as the plugin instead of failing status.
+
 - Add opt-in `factory init` profiles for generic, WordPress and Laravel
   projects, local handoff and team-owned PRs. Keep existing private
   configuration, legacy task modes and publication plan hashes unchanged.

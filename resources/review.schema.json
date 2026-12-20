@@ -27,11 +27,44 @@
       "required": ["required", "reason"],
       "properties": {
         "required": { "type": "boolean" },
-        "reason": { "type": "string" }
+        "reason": { "type": "string", "maxLength": 2000 },
+        "categories": {
+          "type": "array",
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": {
+            "$comment": "Keep in sync with resources/my-call-policy.json; tests compare them.",
+            "enum": ["access", "security", "sensitive-data", "irreversible-data", "factory-plugin", "uncertain"]
+          }
+        },
+        "plan": { "type": "string", "maxLength": 2000 },
+        "risks": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "rollback": { "type": "string", "maxLength": 2000 }
       },
       "if": { "properties": { "required": { "const": true } } },
-      "then": { "properties": { "reason": { "minLength": 1 } } },
-      "else": { "properties": { "reason": { "maxLength": 0 } } }
+      "then": {
+        "required": ["categories", "plan", "risks", "rollback"],
+        "properties": {
+          "reason": { "pattern": "\\S" },
+          "categories": { "minItems": 1 },
+          "plan": { "pattern": "\\S" },
+          "risks": { "minItems": 1 },
+          "rollback": { "pattern": "\\S" }
+        }
+      },
+      "else": {
+        "properties": {
+          "reason": { "maxLength": 0 },
+          "categories": { "maxItems": 0 },
+          "plan": { "maxLength": 0 },
+          "risks": { "maxItems": 0 },
+          "rollback": { "maxLength": 0 }
+        }
+      }
     },
     "integrationTestCommands": {
       "type": "array",

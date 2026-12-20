@@ -71,7 +71,7 @@ function Submit-ReplayReview {
     param([string]$Id, [string]$Commit)
     $reviewPath = Join-Path $context.sessionsPath "$(ConvertTo-FactoryTaskArtifactName -TaskId $Id).review.json"
     Write-FactoryJsonAtomic $reviewPath ([pscustomobject]@{ commit = $Commit; verdict = 'approved'; summary = 'Replay review.'; riskNotes = @()
-        humanCall = [pscustomobject]@{ required = $false; reason = '' }; integrationTestCommands = @('git diff --check'); releaseTestCommands = @() })
+        humanCall = [pscustomobject]@{ required = $false; reason = ''; categories = @(); plan = ''; risks = @(); rollback = '' }; integrationTestCommands = @('git diff --check'); releaseTestCommands = @() })
     $null = Invoke-ReplayStep 'record-review.ps1' @('-Repository', $repository, '-TaskId', $Id, '-ReviewPath', $reviewPath) -InheritedActor 'worker'
 }
 
@@ -156,6 +156,37 @@ try {
     $null = Invoke-ReplayStep 'factory.ps1' @('go', $idB, '--auto-go', '-Repository', $repository, '-ClaudeCommand', $fakeClaude) -InheritedActor 'worker' -Orchestrator -ExpectFailure 'Native scheduler is disabled'
     $null = Invoke-ReplayStep 'integrate-task.ps1' @('-Repository', $repository, '-TaskId', $idB, '-ClaudeCommand', $fakeClaude) -InheritedActor 'factory'
     Assert-Replay ([string](Get-ReplayTask $idB).status -eq 'done') "Task B was not integrated: $((Get-ReplayTask $idB).status) $((Get-ReplayTask $idB).error)"
+
+    # Cleanup cleared the live approval; the low-risk auto-GO task still raises
+    # exactly one production report, and the manual GO task none. The local
+    # fixtures are given a ticket because only Asana and GitHub sources report.
+    $doneB = Get-ReplayTask $idB
+    Assert-Replay ($null -eq $doneB.approval -and [string]$doneB.completedApproval.source -ceq 'auto-go' -and [string]$doneB.completedApproval.commit -ceq $commitB) 'Cleanup did not keep the auto-GO approval source and commit.'
+    foreach ($project in @(@($projectA, $idA), @($context, $idB))) {
+        $mutex = Enter-FactoryMutex -ProjectKey $project[0].projectKey
+        try {
+            $ticketState = Read-FactoryJson $project[0].statePath
+            $ticketTask = Get-FactoryTask -State $ticketState -TaskId $project[1]
+            $ticketUrl = "https://app.asana.com/0/0/$($project[1])"
+            Set-FactoryProperty $ticketTask 'url' $ticketUrl
+            Set-FactoryProperty $ticketTask 'source' ([pscustomobject]@{ adapter = 'asana'; id = [string]$project[1]; url = $ticketUrl })
+            Write-FactoryJsonAtomic $project[0].statePath $ticketState
+        } finally { Exit-FactoryMutex $mutex }
+    }
+    $reportsA = @((Invoke-ReplayStep 'source-completion.ps1' @('-Repository', $repositoryA, '-Action', 'reports') -InheritedActor 'orchestrator' -Orchestrator).stdout | ConvertFrom-Json -DateKind String)
+    Assert-Replay ($reportsA.Count -eq 0) "A manual GO task raised a low-risk production report: $($reportsA | ConvertTo-Json -Depth 5 -Compress)"
+    $reportsB = @((Invoke-ReplayStep 'source-completion.ps1' @('-Repository', $repository, '-Action', 'reports') -InheritedActor 'orchestrator' -Orchestrator).stdout | ConvertFrom-Json -DateKind String)
+    $edgesB = @(Get-FactoryOperatorActionEvents -State (Read-FactoryJson $context.statePath) -Config (Read-FactoryJson $context.configPath) | Where-Object kind -eq 'production-report')
+    Assert-Replay ($reportsB.Count -eq 1 -and [string]$reportsB[0].taskId -ceq $idB -and [string]$reportsB[0].commit -ceq $commitB -and
+        $edgesB.Count -eq 1 -and [string]$edgesB[0].identity -ceq [string]$reportsB[0].fingerprint) "The auto-GO task did not raise exactly one production report: $($reportsB | ConvertTo-Json -Depth 5 -Compress)"
+    $receiptPath = Join-Path $fixtureRoot 'production-report-receipt.json'
+    Write-FactoryJsonAtomic $receiptPath ([pscustomobject]@{ fingerprint = $reportsB[0].fingerprint; url = $reportsB[0].ticket; observedText = $reportsB[0].text })
+    foreach ($expected in @('confirmed', 'alreadyConfirmed')) {
+        $receipt = (Invoke-ReplayStep 'source-completion.ps1' @('-Repository', $repository, '-Action', 'report', '-TaskId', $idB, '-File', $receiptPath) -InheritedActor 'orchestrator' -Orchestrator).stdout | ConvertFrom-Json -DateKind String
+        Assert-Replay ([bool]$receipt.$expected) "The production report receipt was not $expected."
+    }
+    $remainingB = @((Invoke-ReplayStep 'source-completion.ps1' @('-Repository', $repository, '-Action', 'reports') -InheritedActor 'orchestrator' -Orchestrator).stdout | ConvertFrom-Json -DateKind String)
+    Assert-Replay ($remainingB.Count -eq 0 -and -not @(Get-FactoryOperatorActionEvents -State (Read-FactoryJson $context.statePath) -Config (Read-FactoryJson $context.configPath) | Where-Object kind -eq 'production-report').Count) 'A confirmed production report stayed pending.'
 
     foreach ($project in @($projectA, $context)) {
         $projectEvents = @(Read-FactoryEvents -ProjectData $project.projectData)

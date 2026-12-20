@@ -1,6 +1,7 @@
 #requires -Version 7.6
 Set-StrictMode -Version 2.0
 . (Join-Path $PSScriptRoot 'orchestrator-name.ps1')
+. (Join-Path $PSScriptRoot 'production-report.ps1')
 
 # Keep ownership across repeated dot-sourcing; nested acquisitions are counted.
 if (-not (Get-Variable -Name FactoryStateMutexOwnership -Scope Global -ErrorAction SilentlyContinue)) {
@@ -867,6 +868,139 @@ function Get-FactoryHumanCallReason {
     return "This review has no explicit My Call classification; the operator must decide before publication."
 }
 
+# resources/my-call-policy.json is the single source of the high-risk list.
+# The reviewer prompt, validation, docs checks and tests all read it.
+function Get-FactoryMyCallPolicy {
+    $path = Join-Path (Split-Path -Parent $PSScriptRoot) 'resources/my-call-policy.json'
+    return [IO.File]::ReadAllText($path, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json -DateKind String
+}
+
+function Get-FactoryHumanCallField {
+    param($HumanCall, [string]$Name, $Default)
+    # Read the raw JSON value; Get-FactoryNestedValue would unroll arrays.
+    $property = if ($null -ne $HumanCall) { $HumanCall.PSObject.Properties[$Name] } else { $null }
+    if ($null -eq $property -or $null -eq $property.Value) { return ,$Default }
+    return ,$property.Value
+}
+
+function Get-FactoryHumanCallText {
+    param($HumanCall, [string]$Name, [int]$MaximumLength = 2000)
+    $value = Get-FactoryHumanCallField $HumanCall $Name ''
+    if ($value -isnot [string]) { throw "humanCall.$Name must be a string." }
+    $value = $value.Trim()
+    if ($value.Length -gt $MaximumLength) { throw "humanCall.$Name exceeds $MaximumLength characters." }
+    return $value
+}
+
+function Get-FactoryHumanCallList {
+    param($HumanCall, [string]$Name)
+    $value = Get-FactoryHumanCallField $HumanCall $Name @()
+    if ($value -isnot [array] -or @($value | Where-Object { $_ -isnot [string] }).Count -or @($value).Count -gt 20) {
+        throw "humanCall.$Name must be an array of at most 20 strings."
+    }
+    return @($value | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+# Validates a new approved-review classification. Existing review records keep
+# their legacy {required, reason} shape and are read by Get-FactoryHumanCallReason.
+function ConvertTo-FactoryHumanCall {
+    param($HumanCall)
+    $required = Get-FactoryNestedValue -Target $HumanCall -Name 'required'
+    if ($required -isnot [bool]) { throw 'Approved review must explicitly set humanCall.required to true or false.' }
+    $reason = Get-FactoryHumanCallText $HumanCall 'reason'
+    $plan = Get-FactoryHumanCallText $HumanCall 'plan'
+    $rollback = Get-FactoryHumanCallText $HumanCall 'rollback'
+    $risks = @(Get-FactoryHumanCallList $HumanCall 'risks')
+    $categories = @(Get-FactoryHumanCallList $HumanCall 'categories' | Select-Object -Unique)
+    if ($required) {
+        if (-not $reason) { throw 'My Call review requires a non-empty humanCall.reason.' }
+        $known = @((Get-FactoryMyCallPolicy).categories | ForEach-Object { [string]$_.id })
+        if (-not $categories.Count) { throw 'My Call review requires humanCall.categories from resources/my-call-policy.json.' }
+        foreach ($category in $categories) {
+            if ($known -cnotcontains $category) { throw "Unknown My Call category '$category'." }
+        }
+        if (-not $plan) { throw 'My Call review requires a non-empty humanCall.plan.' }
+        if (-not $risks.Count) { throw 'My Call review requires at least one humanCall.risks entry.' }
+        if (-not $rollback) { throw 'My Call review requires a non-empty humanCall.rollback.' }
+    } elseif ($reason) {
+        throw 'An approved review with humanCall.required=false must leave humanCall.reason empty.'
+    } elseif ($categories.Count -or $plan -or $risks.Count -or $rollback) {
+        throw 'An approved review with humanCall.required=false must leave humanCall categories, plan, risks and rollback empty.'
+    }
+    # A low-risk answer counts as evaluated against the current list only when
+    # it explicitly returned the categories array. Legacy-shaped answers stay
+    # legacy-shaped and never qualify for auto-GO.
+    if (-not $required -and (Get-FactoryHumanCallField $HumanCall 'categories' $null) -isnot [array]) {
+        return [pscustomobject][ordered]@{ required = $false; reason = '' }
+    }
+    return [pscustomobject][ordered]@{
+        required = $required; reason = $reason; categories = @($categories)
+        plan = $plan; risks = @($risks); rollback = $rollback
+        policyVersion = [int](Get-FactoryMyCallPolicy).version
+    }
+}
+
+function Test-FactoryPluginManifestText {
+    param([string]$Text)
+    try { return [string]($Text | ConvertFrom-Json -DateKind String).name -ceq 'ai-factory-plugin' } catch { return $false }
+}
+
+# Decide from the project identity, never from the reviewed worker tree: the
+# running plugin root, the main checkout and the review base commit. A worker
+# commit can rename files only in its own tree. An unreadable base fails closed.
+function Test-FactoryPluginRepository {
+    param([Parameter(Mandatory = $true)][string]$RepositoryRoot, [string]$BaseCommit = '')
+    $root = [IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\', '/')
+    $pluginRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\', '/')
+    if ($root.Equals($pluginRoot, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $manifest = Join-Path $root 'MANIFEST.json'
+    if ((Test-Path -LiteralPath $manifest -PathType Leaf) -and
+        (Test-FactoryPluginManifestText ([IO.File]::ReadAllText($manifest)))) { return $true }
+    if (-not $BaseCommit) { return $false }
+    if ($BaseCommit -cnotmatch '^[0-9a-f]{40}$') { return $true }
+    # No '^{commit}' peel: a git.cmd shim on PATH would pass it through cmd.exe,
+    # which drops the caret and turns a known base into an unknown one.
+    # A git timeout or launch failure must not break status or attention for
+    # the project: fail closed and treat it as the plugin.
+    try {
+        $exists = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $root, 'cat-file', '-t', $BaseCommit) -TimeoutSeconds 30
+        if ($exists.exitCode -ne 0 -or ([string]$exists.stdout).Trim() -cne 'commit') { return $true }
+        $show = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $root, 'show', "$($BaseCommit):MANIFEST.json") -TimeoutSeconds 30
+        return $show.exitCode -eq 0 -and (Test-FactoryPluginManifestText ([string]$show.stdout))
+    } catch { return $true }
+}
+
+# Auto-GO is opt-in per owning project. Only a literal JSON true enables it.
+function Test-FactoryAutoGoEnabled {
+    param($Config)
+    $value = Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $Config -Name 'orchestrator') -Name 'autoGoApprovedReviews' -Default $false
+    return $value -is [bool] -and $value
+}
+
+# The single auto-GO gate for the attention edge, factory go --auto-go and the
+# Google consumer. Legacy or unevaluated classifications wait for a human.
+function Test-FactoryAutoGoEligible {
+    param($Config, $Task, [string]$RepositoryRoot = '')
+    if (-not (Test-FactoryAutoGoEnabled $Config)) { return $false }
+    $commit = [string](Get-FactoryNestedValue -Target $Task -Name 'commit' -Default '')
+    $review = Get-FactoryNestedValue -Target $Task -Name 'review'
+    if ($commit -cnotmatch '^[0-9a-f]{40}$' -or
+        [string](Get-FactoryNestedValue -Target $review -Name 'verdict' -Default '') -cne 'approved' -or
+        [string](Get-FactoryNestedValue -Target $review -Name 'commit' -Default '') -cne $commit -or
+        [string](Get-FactoryNestedValue -Target $review -Name 'mode' -Default 'ai') -ne 'ai' -or
+        (Get-FactoryHumanCallReason -Review $review)) { return $false }
+    $humanCall = Get-FactoryNestedValue -Target $review -Name 'humanCall'
+    $required = Get-FactoryNestedValue -Target $humanCall -Name 'required'
+    $version = Get-FactoryHumanCallField $humanCall 'policyVersion' $null
+    $categories = Get-FactoryHumanCallField $humanCall 'categories' $null
+    if ($required -isnot [bool] -or $required -or $version -isnot [ValueType] -or $version -is [bool] -or
+        [long]$version -ne [long](Get-FactoryMyCallPolicy).version -or $categories -isnot [array] -or @($categories).Count) { return $false }
+    $base = [string](Get-FactoryNestedValue -Target $review -Name 'baseCommit' -Default '')
+    $root = if ($RepositoryRoot) { $RepositoryRoot } else { [string](Get-FactoryNestedValue -Target $Task -Name 'worktree' -Default '') }
+    if ($base -cnotmatch '^[0-9a-f]{40}$' -or -not $root -or -not (Test-Path -LiteralPath $root -PathType Container)) { return $false }
+    return -not (Test-FactoryPluginRepository -RepositoryRoot $root -BaseCommit $base)
+}
+
 function Test-FactoryRecoverableFailedReworkLaunch {
     param([Parameter(Mandatory = $true)]$Task)
 
@@ -974,12 +1108,20 @@ function Get-FactoryOperatorActionEvents {
         [Parameter(Mandatory = $true)]$Config,
         [DateTime]$NowUtc = [DateTime]::UtcNow,
         $Context = $null,
-        [string]$StatePath = ''
+        [string]$StatePath = '',
+        # Lets the attention journal identify the owning project for auto-GO
+        # without passing a Context, which would add Claude health events.
+        [string]$RepositoryRoot = ''
     )
 
+    if (-not $RepositoryRoot) { $RepositoryRoot = [string](Get-FactoryNestedValue -Target $Context -Name 'repositoryRoot' -Default '') }
     $events = New-Object Collections.Generic.List[object]
     if (-not [bool](Get-FactoryNestedValue $State 'paused' $false)) {
         foreach ($sourceTask in @($State.tasks)) {
+            $productionReport = Get-FactoryPendingProductionReport $sourceTask $Config
+            if ($null -ne $productionReport) {
+                $events.Add([pscustomobject]@{kind='production-report';taskId=$productionReport.taskId;title=$productionReport.title;status='awaiting-production-report';identity=$productionReport.fingerprint;audience='orchestrator';aiActionable=$true;humanDecision=$false;includeInDefaultWait=$true;reason="A low-risk auto-GO task reached production. Through this orchestrator's existing authorized ticket access, look for $($productionReport.marker) on the exact ticket; post the report text from factory source reports only if it is absent. Then record the observed comment with factory source report TASK_ID --file RECEIPT. Add nothing else.";occurredAt=[string](Get-FactoryNestedValue $sourceTask 'updatedAt');command='factory source reports'})
+            }
             $completion = Get-FactoryPendingSourceCompletion $sourceTask $Config
             if ($null -ne $completion) {
                 $events.Add([pscustomobject]@{kind='source-completion';taskId=$completion.taskId;title=$completion.title;status='awaiting-source-completion';identity=$completion.fingerprint;audience='orchestrator';aiActionable=$true;humanDecision=$false;includeInDefaultWait=$true;reason='Native work is successfully done. Use this orchestrator existing authorized Asana access to complete the exact source, then record freshly observed completion with factory source confirm. Codex uses the browser; do not add a connector or API/token fallback. Do not enable Asana worker mode. No machine comment is required.';occurredAt=[string](Get-FactoryNestedValue $sourceTask 'updatedAt');command='factory source list'})
@@ -1116,7 +1258,7 @@ function Get-FactoryOperatorActionEvents {
             if (Test-FactoryTaskHasCurrentApprovedReview -Task $task) {
                 $humanCallReason = Get-FactoryHumanCallReason -Review (Get-FactoryNestedValue -Target $task -Name "review")
                 $myCall = [bool]$humanCallReason
-                $autoGo = -not $myCall -and [bool](Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $Config -Name "orchestrator") -Name "autoGoApprovedReviews" -Default $false)
+                $autoGo = -not $myCall -and (Test-FactoryAutoGoEligible -Config $Config -Task $task -RepositoryRoot $RepositoryRoot)
                 $credit = if ($hasReviewer) { "Reviewer $($review.runtime)/$($review.model) approved $($task.commit). " } else { '' }
                 $events.Add([pscustomobject][ordered]@{
                     kind = if ($myCall) { "my-call" } elseif ($autoGo) { "auto-go" } else { "awaiting-approval" }; taskId = $taskId; title = $title; status = $status
@@ -2084,6 +2226,127 @@ function Test-FactoryTaskRequiresFreshReview {
         }
     }
     return $false
+}
+
+function Get-FactoryPublicSnapshotChecker {
+    param([string]$Repository, [string]$Commit)
+
+    if ($Commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Public mirror requires an exact Git commit.' }
+    $read = Invoke-FactoryNativeProcess git @('-C', $Repository, '--no-replace-objects', 'ls-tree',
+        $Commit, '--', 'maintenance/public_snapshot.py') -TimeoutSeconds 20
+    if ($read.exitCode) { throw 'Git could not inspect maintenance/public_snapshot.py for the Public mirror check.' }
+    if (-not $read.stdout) { return '' }
+    if ($read.stdout -cnotmatch '^100644 blob ([0-9a-f]{40})\tmaintenance/public_snapshot\.py$') {
+        throw 'Restore maintenance/public_snapshot.py as a regular file before checking the Public mirror.'
+    }
+    return $Matches[1]
+}
+
+# Only a policy denial is a worker validation failure. All other failures
+# require operator attention and must leave the worker's result retryable.
+function Assert-FactoryPublicSnapshot {
+    param([string]$Repository, [string]$BaseCommit, [string]$Commit)
+
+    $trusted = Get-FactoryPublicSnapshotChecker $Repository $BaseCommit
+    $candidate = Get-FactoryPublicSnapshotChecker $Repository $Commit
+    if ($trusted -cne $candidate) {
+        throw 'Restore maintenance/public_snapshot.py from the base commit. Changes to the Public mirror checker require a Factory incident or manual review outside task publication.'
+    }
+    if (-not $trusted) { return }
+    $python = if ($IsWindows) { 'python' } else { 'python3' }
+    if (-not (Get-Command $python -CommandType Application -ErrorAction SilentlyContinue)) {
+        throw "Public mirror validation requires Python 3.11 or newer. Make '$python' available on PATH."
+    }
+    # Use the checker's --check-only entry point with the base script and
+    # candidate policy blobs. No checkout (including a PR merge) is required.
+    $loader = @'
+from pathlib import Path
+import re, runpy, subprocess, sys, tempfile, unicodedata
+
+oid, commit = sys.argv[1:]
+repo = Path.cwd()
+findings = []
+
+def git(*args):
+    return subprocess.check_output(["git", "--no-replace-objects", *args], stderr=subprocess.PIPE)
+
+def deny(reason):
+    print(reason, file=sys.stderr)
+    sys.exit(3)
+
+def collect(path, data, rules):
+    # The trusted checker decides whether the file passes. Expand only its
+    # failures, using its own compiled rules and never printing matched text.
+    try:
+        check_text(path, data, rules)
+        return
+    except UnicodeDecodeError:
+        findings.append(f"{path}:1 Invalid UTF-8.")
+        return
+    except ValueError as error:
+        first = str(error)
+    if first.startswith("Binary data or LFS pointer"):
+        findings.append(f"{path}:1 Binary data or LFS pointer.")
+        return
+    before = len(findings)
+    text = data.decode("utf-8-sig")
+    notice = mirror["NOTICES"].get(path)
+    if notice and text.splitlines().count(notice) == 1:
+        text = text.replace(notice, "", 1)
+    elif notice:
+        findings.append(f"{path}:1 Required copyright notice missing or duplicated.")
+    text = unicodedata.normalize("NFKC", text)
+    for number, line in enumerate(text.split("\n"), 1):
+        if any(unicodedata.category(c) in {"Cf", "Cc"} and c not in "\r\t" for c in line):
+            findings.append(f"{path}:{number} Unexpected control character.")
+        if path.endswith(".md") and mirror["DOC_ID"].search(line):
+            findings.append(f"{path}:{number} Review session or commit identifier.")
+        for host in re.findall(r"\bhttps?://([\w.-]+)", line.replace(r"\.", "."), re.I):
+            if host.lower() not in mirror["PUBLIC_HOSTS"]:
+                findings.append(f"{path}:{number} Unreviewed URL host.")
+    for rule, pattern in rules:
+        if pattern.search(path):
+            findings.append(f"Filename denied by policy line {rule}.")
+        for hit in pattern.finditer(text):
+            number = text.count("\n", 0, hit.start()) + 1
+            findings.append(f"{path}:{number} denied by policy line {rule}.")
+    if len(findings) == before:
+        findings.append(first)
+
+with tempfile.TemporaryDirectory(prefix="factory-mirror-") as directory:
+    checker = Path(directory) / "public_snapshot.py"
+    checker.write_bytes(git("cat-file", "blob", oid))
+    for name in ("public-files.txt", "publish-denylist.txt"):
+        path = "maintenance/" + name
+        if not git("ls-tree", commit, "--", path).startswith(b"100644 blob "):
+            deny(f"Missing or unsafe mirror policy file: {path}.")
+        (checker.parent / name).write_bytes(git("cat-file", "blob", commit + ":" + path))
+    mirror = runpy.run_path(str(checker))
+    build = mirror["build"]
+    try:
+        build(repo, commit, None, check_only=True)
+    except ValueError as error:
+        # A second pass only expands an existing denial. It can never turn
+        # a failure into success, even if the checker's diagnostics change.
+        first = str(error) if type(error) is ValueError else "Invalid public file encoding."
+        try:
+            check_text = mirror["check_text"]
+            build.__globals__["check_text"] = collect
+            build(repo, commit, None, check_only=True)
+        except (ValueError, KeyError):
+            deny(first)
+        deny("\n".join(findings) or first)
+'@
+    $check = Invoke-FactoryNativeProcess $python @('-I', '-B', '-c', $loader, $trusted, $Commit) `
+        -WorkingDirectory $Repository -TimeoutSeconds 600 -KillProcessTreeOnTimeout
+    if ($check.exitCode -eq 3) {
+        $detail = [string]$check.stderr
+        if ($detail.Length -gt 3500) { $detail = $detail.Substring(0, 3500) + '...' }
+        throw [IO.InvalidDataException]::new("Public mirror snapshot validation failed: $detail")
+    }
+    if ($check.exitCode) {
+        throw "Public mirror check could not run (exit $($check.exitCode)). Verify Python, Git and the committed maintenance policy files."
+    }
 }
 
 function Get-FactoryTaskCommitSeries {

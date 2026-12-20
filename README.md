@@ -651,11 +651,26 @@ Review the requirements, transcript, tests, and exact commit:
 
 Review records the verdict, risks, trusted integration/release commands, exact
 remote bases, and a hash of the immutable publication plan. For an approved
-review, the reviewer also records `humanCall.required` and a
-reason. Authentication, billing, account or data deletion, new user prompts or
-questions, user-visible product behavior, and uncertain severity calls require
-the operator's decision. `factory status` labels these `MY CALL` and shows the reason.
-An older approved review without this classification also waits for the operator.
+review, the reviewer also records `humanCall.required`. The `MY CALL` list
+lives in [`resources/my-call-policy.json`](resources/my-call-policy.json); the
+reviewer prompt, validation and tests read that file. Any of these requires the
+operator's decision:
+
+- access: sign-in and SSO, roles and permissions, access removal at offboarding
+- secrets, credentials and security-sensitive configuration
+- money and sensitive data: billing, personnel data, which fields an API or page exposes
+- irreversible data changes: migrations that change or delete data, account deletion
+- changes to the Factory plugin itself
+- anything the reviewer is unsure about (uncertain = high-risk)
+
+The `factory-plugin` category covers Factory tasks. Incident repair
+`autoInstall` follows its own incident policy and stays outside this rule.
+
+A `MY CALL` approval carries a reason, the matching category IDs, a plan, the
+risks and a rollback. `factory status` and `factory inspect` label it `MY CALL`
+and show all of them. It is never auto-GO'd. An older approved review without
+this classification also waits for the operator; older `MY CALL` records with
+only a reason still display.
 
 Approve the exact clean worker SHA and plan:
 
@@ -947,7 +962,11 @@ The private config may explicitly set
 `orchestrator.autoGoApprovedReviews=true`; it is `false` by default.
 This setting never turns a `MY CALL` review into an automatic `go`. Only an
 approved review explicitly marked `humanCall.required=false` can produce an
-`auto-go` event.
+`auto-go` event. Each owning project opts in through its own private config;
+only a JSON `true` counts. After such a task reaches production, Factory raises
+one `production-report` edge. The orchestrator posts the short report from
+`factory source reports` to the ticket once and records the observed comment
+with `factory source report TASK_ID --file RECEIPT`.
 
 Claude orchestrators receive attention through plugin-owned SessionStart/Stop
 async rewake hooks. AI edges request action; operator input and Asana questions

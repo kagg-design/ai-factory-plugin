@@ -458,3 +458,283 @@ try {
     }
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
+
+# Offline pre-publication checks use the private mirror policy when available.
+if (-not (Test-Path -LiteralPath (Join-Path $PluginRoot 'maintenance/public_snapshot.py'))) {
+    Write-Output 'Private mirror policy is absent in this distribution.'
+    return
+}
+. (Join-Path $PluginRoot 'scripts/worker-event.ps1')
+. (Join-Path $PSScriptRoot 'test-executable.ps1')
+
+function Assert-Mirror([bool]$Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+}
+function Invoke-MirrorGit([string]$Directory, [string[]]$Arguments) {
+    $run = Invoke-FactoryNativeProcess git (@('-C', $Directory) + $Arguments) -TimeoutSeconds 30
+    if ($run.exitCode) { throw $run.output }
+    return $run.stdout
+}
+function Invoke-MirrorScript([string]$Name, [string[]]$Arguments, [hashtable]$Environment = @{}) {
+    Invoke-FactoryNativeProcess pwsh (@('-NoProfile', '-File', (Join-Path $PluginRoot "scripts/$Name.ps1"),
+        '-Repository', $repository) + $Arguments) -Environment $Environment -TimeoutSeconds 90
+}
+function Save-MirrorTask($Task) {
+    $mutex = Enter-FactoryMutex $context.projectKey
+    try {
+        $state = Read-FactoryJson $context.statePath
+        $state.tasks = @($Task)
+        Write-FactoryJsonAtomic $context.statePath $state
+    } finally { Exit-FactoryMutex $mutex }
+}
+function New-MirrorRevision([string]$Directory) {
+    $null = Invoke-MirrorGit $Directory @('add', '-A')
+    $null = Invoke-MirrorGit $Directory @('update-index', '--chmod=+x', '--', 'factory')
+    $tree = Invoke-MirrorGit $Directory @('write-tree')
+    $parents = if ($Directory -ne $repository) { @('-p', $base) }
+    $tip = Invoke-MirrorGit $Directory (@('commit-tree', $tree, '-m', 'Fixture') + $parents)
+    $null = Invoke-MirrorGit $Directory @('update-ref', 'HEAD', $tip)
+    return $tip
+}
+function Submit-MirrorResult([string]$Status, [string]$Tip, [hashtable]$Environment = @{}, [switch]$WithPlan) {
+    $now = Get-FactoryUtcTimestamp
+    $task = [pscustomobject]@{
+        id=$id; title='Mirror fixture'; brief='Fixture'; sourceNotes=@(); url=''; source=$null
+        status=$Status; startMode='auto'; branch=$branch; worktree=$worker
+        commit=$null; workerResult=$null; review=$null; approval=$null; error=$null; attempts=1
+        createdAt=$now; updatedAt=$now; resultRecordedAt=$null
+        backgroundSession=[pscustomobject]@{ runtime='google'; id='offline'; sessionId='fixture'; state='working'
+            name='Offline fixture'; processId=0; processStartTimeUtc='2000-01-01T00:00:00.0000000Z' }
+    }
+    if ($WithPlan) {
+        $task.startMode = 'interactive'
+        $null = Publish-FactoryWorkerEvent $context $task 'fixture' $worker ('FACTORY_PLAN' + "`n" + (@{taskId=$id} | ConvertTo-Json))
+    }
+    Save-MirrorTask $task
+    $result = @{ taskId=$id; status='completed'; branch=$branch; worktree=$worker; commit=$Tip; tests=$checks }
+    $null = Publish-FactoryWorkerEvent $context $task 'fixture' $worker ("FACTORY_RESULT`n" + ($result | ConvertTo-Json -Depth 6))
+    Invoke-MirrorReconcile $Environment -WithPlan:$WithPlan
+}
+function Invoke-MirrorReconcile([hashtable]$Environment = @{}, [switch]$WithPlan) {
+    $run = Invoke-MirrorScript 'reconcile-worker-sessions' @() $Environment
+    Assert-Mirror ($run.exitCode -eq 0) $run.output
+    $summary = $run.stdout | ConvertFrom-Json
+    Assert-Mirror ($summary.googleSessionsSeen -eq 1 -and $summary.sessionsSeen -eq 1) "Unexpected worker count: $($run.output)"
+    if ($WithPlan) {
+        Assert-Mirror (($summary.transitions.to -join ',') -eq 'awaiting-input,awaiting-review') "Lost deferred transition: $($run.output)"
+    }
+    return (Read-FactoryJson $context.statePath).tasks[0]
+}
+
+function Set-MirrorPlan($Task, [string]$Mode, [string]$ReleaseBase = '') {
+    # Model a previously reviewed task, so the publication tests cannot be
+    # satisfied by the earlier worker or review checks.
+    $plan = [pscustomobject]@{
+        version=1; taskId=$id; taskCommit=$Task.commit; remote='origin'; developmentBranch='develop'; developmentBase=$base
+        productionBranch=''; productionBase=$ReleaseBase; productionMode='development-only'; allowUnrelatedDevelopCommitsToProduction=$false
+        integrationTestCommands=@('git diff --check'); releaseTestCommands=@(); autoPushDevelopment=$true; autoPromoteToProduction=$false
+        publicationMode=$Mode; developmentChecks=@(); productionChecks=@(); planHash=''
+    }
+    if ($ReleaseBase) {
+        $plan.productionBranch='release'; $plan.productionMode='merge-develop'; $plan.autoPromoteToProduction=$true
+        $plan.allowUnrelatedDevelopCommitsToProduction=$true; $plan.releaseTestCommands=@('git diff --check')
+    }
+    if ($Mode -eq 'pr') { $plan.version=2; $plan.integrationTestCommands=@(); $plan.releaseTestCommands=@() }
+    $plan.planHash = Get-FactoryIntegrationPlanHash $plan
+    $Task.status = 'approved'
+    Set-FactoryProperty $Task 'publicationMode' $Mode
+    $Task.review = [pscustomobject]@{ verdict='approved'; commit=$Task.commit; integrationPlan=$plan; summary='Fixture review' }
+    $Task.approval = [pscustomobject]@{ commit=$Task.commit; planHash=$plan.planHash }
+}
+function Test-MirrorDirect($Task, [string]$ReleaseBase = '') {
+    Set-MirrorPlan $Task 'direct' $ReleaseBase
+    Save-MirrorTask $Task
+    $run = Invoke-MirrorScript 'integrate-task' @('-TaskId',$id)
+    $saved = (Read-FactoryJson $context.statePath).tasks[0]
+    Assert-Mirror ($run.exitCode -ne 0 -and $saved.status -ne 'done' -and $saved.error -like "*$hit*") `
+        "Publication did not report the candidate denial: $($run.output) $($saved.error)"
+    Assert-Mirror ((Invoke-MirrorGit $bare @('rev-parse','develop')) -eq $base) 'Denied candidate reached development.'
+    if ($ReleaseBase) {
+        Assert-Mirror ($saved.production.stage -eq 'production' -and (Invoke-MirrorGit $bare @('rev-parse','release')) -eq $ReleaseBase) 'Release candidate was not checked before publication.'
+    } else {
+        Assert-Mirror ($saved.integration.stage -eq 'integration') 'Development merge was not checked.'
+    }
+}
+
+function Test-MirrorPr($Task, [string]$ReleaseBase = '') {
+    Set-MirrorPlan $Task 'pr' $ReleaseBase
+    $slug = 'example/pr-pilot'
+    Set-FactoryProperty $Task 'pr' ([pscustomobject]@{number=17; repository=$slug; status='open'; commit=$Task.commit; url='fixture'})
+    $number = 17
+    $target = 'develop'
+    $parent = $base
+    $sourceBranch = $branch
+    if ($ReleaseBase) {
+        $number = 18
+        $target = 'release'
+        $parent = $ReleaseBase
+        $sourceBranch = "factory-promote/$id"
+        $Task.status = 'production'
+        Set-FactoryProperty $Task 'integration' ([pscustomobject]@{status='published'; taskCommit=$Task.commit; mergeCommit=$Task.commit})
+        Set-FactoryProperty $Task 'production' ([pscustomobject]@{status='pr-open'; prNumber=$number; sourceCommit=$Task.commit; prUrl='fixture'})
+    }
+    Save-MirrorTask $Task
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakePrGh.cs') -OutputAssembly (Join-Path $fixture 'gh.exe')
+    $pullPath = Join-Path $fixture 'pull.json'
+    $offline = @{
+        PATH="$fixture$([IO.Path]::PathSeparator)$env:PATH"; FACTORY_TEST_PR_GH_STATE=$pullPath
+        FACTORY_TEST_PR_PROMOTION_STATE=$pullPath; FACTORY_TEST_PR_GH_RESPONSE='{}'
+        FACTORY_TEST_PR_CHECKS='[{"name":"CI","bucket":"pass","event":"pull_request"}]'
+    }
+    $fetchHead = Join-Path $repository '.git/FETCH_HEAD'
+    [IO.File]::WriteAllText($fetchHead, 'operator fetch')
+    $tree = Invoke-MirrorGit $repository @('rev-parse',"$bad^{tree}")
+    foreach ($stale in $true, $false) {
+        $first = if ($stale) { $Task.commit } else { $parent }
+        $second = if ($stale) { $parent } else { $Task.commit }
+        $merge = Invoke-MirrorGit $repository @('commit-tree',$tree,'-p',$first,'-p',$second,'-m','Test merge')
+        $null = Invoke-MirrorGit $bare @('update-ref',"refs/pull/$number/merge",$merge)
+        Write-FactoryJsonAtomic $pullPath @{
+            number=$number; state='open'; merged=$false; mergeable=$true; mergeable_state='clean'; draft=$false; merge_commit_sha=$merge
+            head=@{sha=$Task.commit; ref=$sourceBranch; repo=@{full_name=$slug}}
+            base=@{ref=$target; repo=@{full_name=$slug}}
+        }
+        $run = Invoke-MirrorScript 'integrate-pr-task' @('-TaskId',$id) $offline
+        Assert-Mirror ($run.exitCode -eq 0) $run.output
+        Assert-Mirror ([IO.File]::ReadAllText($fetchHead) -ceq 'operator fetch') 'Checking a PR disturbed FETCH_HEAD.'
+        $saved = (Read-FactoryJson $context.statePath).tasks[0]
+        if ($stale) {
+            Assert-Mirror (($run.stdout | ConvertFrom-Json).status -eq 'pr-waiting' -and $saved.status -eq $Task.status) "Stale PR test merge was used: $($run.output)"
+        } elseif ($ReleaseBase) {
+            Assert-Mirror ($saved.status -eq 'blocked' -and $saved.error.Contains($hit)) "Promotion did not block: $($run.output)"
+        } else {
+            Assert-Mirror ($saved.status -eq 'queued' -and $saved.pendingInstructions.Contains($hit)) "Development denial did not reach rework: $($run.output)"
+        }
+    }
+}
+
+function Test-MirrorFixture([switch]$Release) {
+    $fixture = [IO.Directory]::CreateTempSubdirectory('mirror-').FullName
+    $repository = Join-Path $fixture 'repo'
+    $bare = Join-Path $fixture 'remote.git'
+    $savedHome = $env:CLAUDE_FACTORY_HOME
+    $env:CLAUDE_FACTORY_HOME = Join-Path $fixture 'private'
+    $id = 'snapshot'
+    $branch = "factory-worker/$id"
+    $checks = @(@{ command='git diff --check'; status='passed'; summary='Fixture' })
+    try {
+        $null = Invoke-MirrorGit $fixture @('init', '-b', 'develop', $repository)
+        $null = Invoke-MirrorGit $repository @('config', 'user.name', 'Fixture')
+        $null = Invoke-MirrorGit $repository @('config', 'user.email', 'test@example.invalid')
+        $null = Invoke-MirrorGit $repository @('config', 'core.autocrlf', 'false')
+        $null = Invoke-MirrorGit $repository @('config', 'core.filemode', 'false')
+        $maintenance = [IO.Directory]::CreateDirectory((Join-Path $repository 'maintenance')).FullName
+        foreach ($name in 'public_snapshot.py','publish-denylist.txt') {
+            Copy-Item -LiteralPath (Join-Path $PluginRoot "maintenance/$name") -Destination $maintenance
+        }
+        [IO.File]::WriteAllText((Join-Path $maintenance 'public-files.txt'), "README.md`nLICENSE`nMANIFEST.json`nfactory`n")
+        foreach ($name in 'README.md','LICENSE') {
+            $notice = Get-Content -LiteralPath (Join-Path $PluginRoot $name) | Where-Object { $_ -like 'Copyright (c)*' }
+            [IO.File]::WriteAllText((Join-Path $repository $name), "$notice`n")
+        }
+        [IO.File]::WriteAllText((Join-Path $repository 'factory'), "#!/bin/sh`n")
+        [IO.File]::WriteAllText((Join-Path $repository 'MANIFEST.json'), '{}')
+        $base = New-MirrorRevision $repository
+        $null = Invoke-MirrorGit $fixture @('init', '--bare', $bare)
+        [IO.File]::WriteAllText((Join-Path $bare 'objects/info/alternates'), ((Join-Path $repository '.git/objects').Replace('\','/') + "`n"))
+        $null = Invoke-MirrorGit $bare @('update-ref', 'refs/heads/develop', $base)
+        $null = Invoke-MirrorGit $repository @('remote', 'add', 'origin', $bare)
+        $null = Invoke-MirrorGit $repository @('update-ref', 'refs/remotes/origin/develop', $base)
+        $init = Invoke-MirrorScript 'project-context' @('-Initialize')
+        Assert-Mirror ($init.exitCode -eq 0) $init.output
+        $context = $init.stdout | ConvertFrom-Json -DateKind String
+        $config = Read-FactoryJson $context.configPath
+        $config.ciMonitoring.enabled = $false
+        $config.autoPushDevelopment = $true
+        $config.integrationTestCommands = @('git diff --check')
+        Write-FactoryJsonAtomic $context.configPath $config
+        $worker = Join-Path $context.worktreeRoot "worker-$id"
+        $null = Invoke-MirrorGit $repository @('worktree','add','-b',$branch,$worker,$base)
+        $readme = Join-Path $worker 'README.md'
+        $notice = [IO.File]::ReadAllText($readme)
+        $denied = 'H' + 'R'
+        $privateAddress = 'user' + '@inside.invalid'
+        [IO.File]::WriteAllText($readme, "$notice$denied`n$denied`n$privateAddress`n")
+        $bad = New-MirrorRevision $worker
+        $hit = 'README.md:2 denied by policy line 22'
+        if ($Release) {
+            # Development and the worker are clean. Only the release merge contains the finding.
+            $null = Invoke-MirrorGit $bare @('update-ref','refs/heads/release',$bad)
+            $null = Invoke-MirrorGit $repository @('update-ref','refs/remotes/origin/release',$bad)
+            [IO.File]::WriteAllText($readme, $notice)
+            [IO.File]::AppendAllText((Join-Path $worker 'factory'), "# safe`n")
+            $good = New-MirrorRevision $worker
+            $safe = Submit-MirrorResult 'running' $good -WithPlan
+            Assert-Mirror ($safe.status -eq 'awaiting-review' -and $safe.commit -eq $good) "Safe result failed: $($safe.error)"
+            Test-MirrorDirect $safe $bad
+            Test-MirrorPr $safe $bad
+            return
+        }
+        $task = Submit-MirrorResult 'running' $bad
+        Assert-Mirror ($task.status -eq 'failed' -and $task.error.Contains($hit) -and $task.resultRecordedAt -and -not $task.commit -and
+            $task.error.Contains('README.md:3 denied by policy line 22') -and $task.error.Contains('README.md:4 denied by policy line 38') -and
+            -not $task.error.Contains('inside.invalid')) `
+            "Denied result entered $($task.status): $($task.error)"
+
+        $task.status = 'awaiting-review'
+        $task.error = $null
+        $task.commit = $bad
+        $task.workerResult = [pscustomobject]@{taskId=$id; status='completed'; commit=$bad; baseCommit=$base; tests=$checks}
+        Save-MirrorTask $task
+        $review = Join-Path $context.sessionsPath 'review.json'
+        Write-FactoryJsonAtomic $review @{commit=$bad; verdict='approved'; summary='Fixture'
+            humanCall=@{required=$true; reason='Fixture'; categories=@('factory-plugin'); plan='Local test'; risks=@('Regression'); rollback='Revert'}}
+        $run = Invoke-MirrorScript 'record-review' @('-TaskId',$id,'-ReviewPath',$review)
+        Assert-Mirror ($run.exitCode -ne 0 -and $run.output -match 'README.md:2' -and -not (Read-FactoryJson $context.statePath).tasks[0].review) "Review missed denial: $($run.output)"
+        $report = Join-Path $context.sessionsPath 'checks.json'
+        Write-FactoryJsonAtomic $report @{tests=$checks}
+        $lease = Invoke-MirrorScript 'test-lease' @('-Action','acquire','-TaskId',$id,'-Phase','verify','-OwnerPid',"$PID")
+        Assert-Mirror ($lease.exitCode -eq 0) $lease.output
+        $token = ($lease.stdout | ConvertFrom-Json).token
+        try {
+            $run = Invoke-MirrorScript 'sync-task' @('-Action','finalize','-TaskId',$id,'-TestsPath',$report,'-LeaseToken',$token)
+            Assert-Mirror ($run.exitCode -ne 0 -and $run.output -match 'README.md:2' -and (Test-Path -LiteralPath $report)) "Sync missed denial: $($run.output)"
+        } finally { $null = Invoke-MirrorScript 'test-lease' @('-Action','release','-Token',$token) }
+        Test-MirrorDirect $task
+        Test-MirrorPr $task
+
+        # Uncommitted operator edits must never supply executable code or policy.
+        [IO.File]::WriteAllText((Join-Path $maintenance 'public_snapshot.py'), 'raise SystemExit(90)')
+        [IO.File]::WriteAllText((Join-Path $maintenance 'publish-denylist.txt'), 'safe')
+        [IO.File]::WriteAllText($readme, "${notice}safe`n")
+        $good = New-MirrorRevision $worker
+        $minimalPath = @($PSHOME, (Split-Path (Get-Command git).Source), [Environment]::SystemDirectory) -join [IO.Path]::PathSeparator
+        $pending = Submit-MirrorResult 'running' $good @{PATH=$minimalPath}
+        Assert-Mirror ($pending.status -eq 'blocked' -and -not $pending.resultRecordedAt -and $pending.error -match 'Python') "Missing interpreter consumed the event: $($pending.error)"
+        $recovered = Invoke-MirrorReconcile
+        Assert-Mirror ($recovered.status -eq 'awaiting-review' -and $recovered.commit -eq $good -and $recovered.resultRecordedAt) 'The pending event did not recover when Python returned.'
+        foreach ($status in 'awaiting-review','held') {
+            $accepted = Submit-MirrorResult $status $good
+            Assert-Mirror ($accepted.status -eq 'awaiting-review' -and $accepted.commit -eq $good -and $accepted.resultRecordedAt) `
+                "Lost $status result when the session closed: $($accepted.error)"
+        }
+        [IO.File]::AppendAllText((Join-Path $worker 'maintenance/public-files.txt'), "absent.md`n")
+        $unlisted = Submit-MirrorResult 'running' (New-MirrorRevision $worker)
+        Assert-Mirror ($unlisted.status -eq 'failed' -and $unlisted.error -match '1 missing') 'Candidate policy file was ignored.'
+        [IO.File]::WriteAllText((Join-Path $worker 'maintenance/public-files.txt'), [IO.File]::ReadAllText((Join-Path $maintenance 'public-files.txt')))
+        $checker = Join-Path $worker 'maintenance/public_snapshot.py'
+        [IO.File]::WriteAllText($checker, 'raise SystemExit(0)')
+        $changed = Submit-MirrorResult 'awaiting-review' (New-MirrorRevision $worker)
+        Assert-Mirror ($changed.status -eq 'blocked' -and -not $changed.resultRecordedAt -and $changed.error -match 'maintenance/public_snapshot.py') 'Changed checker consumed a worker result.'
+        $again = Invoke-MirrorReconcile
+        Assert-Mirror ($again.status -eq 'blocked' -and -not $again.resultRecordedAt) 'An infrastructure failure was not retryable.'
+        $null = Invoke-MirrorGit $worker @('rm','--','maintenance/public_snapshot.py')
+        $removed = Submit-MirrorResult 'running' (New-MirrorRevision $worker)
+        Assert-Mirror ($removed.status -eq 'blocked' -and -not $removed.resultRecordedAt -and $removed.error -match 'maintenance/public_snapshot.py') 'Removing the checker bypassed validation.'
+    } finally {
+        $env:CLAUDE_FACTORY_HOME = $savedHome
+        Write-Host "Mirror fixture: $fixture"
+    }
+}
+Test-MirrorFixture
+Test-MirrorFixture -Release

@@ -20,7 +20,7 @@ function Test-FactoryGoogleInstruction {
 function Get-FactoryGoogleWorkerAction {
     param($State, $Task, $Config)
     if ($State.active -and -not $State.paused -and $Task -and $Task.status -eq 'awaiting-review' -and
-        $Config.orchestrator.autoGoApprovedReviews -is [bool] -and $Config.orchestrator.autoGoApprovedReviews -and
+        (Test-FactoryAutoGoEligible -Config $Config -Task $Task) -and
         $Config.orchestrator.attentionBridge -and (Get-FactoryRuntimeSelection $Config).orchestrator -eq 'google' -and
         -not $Task.approval -and (Test-FactoryTaskHasCurrentApprovedReview $Task) -and
         (Test-FactoryReviewWorkerClosed $Task) -and -not (Get-FactoryHumanCallReason $Task.review)) {

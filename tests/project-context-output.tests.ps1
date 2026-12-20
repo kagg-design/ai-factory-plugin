@@ -36,7 +36,7 @@ try {
     $resources = Join-Path $root 'plugin/resources'
     $repository = Join-Path $root 'repository'
     New-Item -ItemType Directory -Path $scripts, $resources, $repository -Force | Out-Null
-    foreach ($name in @('project-context.ps1', 'factory-common.ps1', 'asana-common.ps1', 'orchestrator-name.ps1', 'factory-events.ps1')) {
+    foreach ($name in @('project-context.ps1', 'factory-common.ps1', 'asana-common.ps1', 'orchestrator-name.ps1', 'factory-events.ps1', 'production-report.ps1')) {
         Copy-Item -LiteralPath (Join-Path $PluginRoot "scripts/$name") -Destination (Join-Path $scripts $name)
     }
     Copy-Item -LiteralPath (Join-Path $PluginRoot 'config.default.json') -Destination (Join-Path $root 'plugin/config.default.json')

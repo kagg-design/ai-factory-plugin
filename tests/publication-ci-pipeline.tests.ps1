@@ -23,7 +23,7 @@ function Invoke-CiScript { param([string]$Name, [string[]]$Arguments = @())
     if ($run.exitCode -ne 0) { throw "$Name failed: $($run.output)" }
     return $run.stdout | ConvertFrom-Json -DateKind String
 }
-function New-CiApprovedTask { param([string]$Id, [string[]]$Checks = @('git diff --check'), [switch]$MyCall, [switch]$AutoGo)
+function New-CiApprovedTask { param([string]$Id, [string[]]$Checks = @('git diff --check'), [switch]$MyCall, [switch]$FactoryPluginCall, [switch]$AutoGo)
     $branch = "factory-worker/$Id"
     $worktree = Join-Path $context.worktreeRoot $Id
     $development = (Read-FactoryJson $context.configPath).developmentBranch
@@ -50,8 +50,14 @@ function New-CiApprovedTask { param([string]$Id, [string[]]$Checks = @('git diff
     } finally { Exit-FactoryMutex $mutex }
     $reviewPath = Join-Path $context.sessionsPath "$Id.review.json"
     $reviewInput = [pscustomobject]@{ commit = $sha; verdict = 'approved'; summary = 'Synthetic reviewed change'
-        riskNotes = @(); humanCall = [pscustomobject]@{ required = [bool]$MyCall; reason = if ($MyCall) { 'Changes user-visible behavior.' } else { '' } }
+        riskNotes = @(); humanCall = [pscustomobject]@{ required = [bool]$MyCall; reason = if ($MyCall) { 'Changes billing behavior.' } else { '' } }
         integrationTestCommands = $Checks; releaseTestCommands = @() }
+    if ($FactoryPluginCall) {
+        # A Factory plugin checkout is always MY CALL: record it as such, then GO by hand.
+        $reviewInput.humanCall = [pscustomobject]@{ required = $true; reason = 'Changes the Factory plugin itself.'
+            categories = @('factory-plugin'); plan = 'Publish after operator approval.'
+            risks = @('Factory runtime regression.'); rollback = 'Revert the task commit.' }
+    } elseif (-not $MyCall) { $reviewInput.humanCall | Add-Member -NotePropertyName categories -NotePropertyValue @() }
     if ($MyCall) {
         $reviewInput.PSObject.Properties.Remove('humanCall')
         Write-FactoryJsonAtomic $reviewPath $reviewInput
@@ -63,7 +69,10 @@ function New-CiApprovedTask { param([string]$Id, [string[]]$Checks = @('git diff
         $unexplained = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File',
             (Join-Path $PluginRoot 'scripts/record-review.ps1'), '-Repository', $repository, '-TaskId', $Id, '-ReviewPath', $reviewPath)
         Assert-PipelineCi ($unexplained.exitCode -ne 0 -and $unexplained.output -match 'humanCall.reason') 'My Call without a reason was accepted.'
-        $reviewInput.humanCall.reason = 'Changes user-visible behavior.'
+        $reviewInput.humanCall.reason = 'Changes billing behavior.'
+        foreach ($field in @(@('categories', @('sensitive-data')), @('plan', 'Publish after operator approval.'), @('risks', @('Behavior regression.')), @('rollback', 'Revert the task commit.'))) {
+            $reviewInput.humanCall | Add-Member -NotePropertyName $field[0] -NotePropertyValue $field[1]
+        }
     }
     Write-FactoryJsonAtomic $reviewPath $reviewInput
     $null = Invoke-CiScript 'record-review.ps1' @('-TaskId', $Id, '-ReviewPath', $reviewPath)
@@ -80,6 +89,8 @@ function New-CiApprovedTask { param([string]$Id, [string[]]$Checks = @('git diff
         $reviewedTask.review | Add-Member -NotePropertyName humanCall -NotePropertyValue ([pscustomobject]@{ required = $false; reason = 'Conflicting risk note.' })
         $conflictingEvent = @(Get-FactoryOperatorActionEvents -State $reviewedState -Config $autoGoConfig | Where-Object taskId -eq $Id)[0]
         Assert-PipelineCi ($conflictingEvent.kind -eq 'my-call') 'A contradictory no-call classification produced automatic GO.'
+    } elseif ($FactoryPluginCall) {
+        Assert-PipelineCi ($approvalEvent.kind -eq 'my-call' -and $approvalEvent.humanDecision -and -not $approvalEvent.aiActionable) 'A Factory plugin MY CALL produced automatic GO.'
     } else {
         Assert-PipelineCi ($approvalEvent.kind -eq 'auto-go' -and $approvalEvent.aiActionable) 'Explicit ordinary review did not permit configured auto-go.'
     }
@@ -245,7 +256,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $repository 'factory.ps1'), '# Factory source fixture')
     $config.developmentBranch = 'main'
     Write-FactoryJsonAtomic $context.configPath $config
-    $task = New-CiApprovedTask 'unpublished-main' @("if ((git rev-parse refs/heads/main) -eq '$base') { git update-ref refs/heads/main $installed $base }")
+    $task = New-CiApprovedTask 'unpublished-main' -FactoryPluginCall @("if ((git rev-parse refs/heads/main) -eq '$base') { git update-ref refs/heads/main $installed $base }")
     $approved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
     $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
     $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
@@ -282,7 +293,7 @@ try {
 
     $localFile = Join-Path $repository 'local-only.txt'
     [IO.File]::WriteAllText($localFile, 'preserve me')
-    $task = New-CiApprovedTask 'source-dirty'
+    $task = New-CiApprovedTask 'source-dirty' -FactoryPluginCall
     $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
     $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
     Assert-PipelineCi ($result.status -eq 'done' -and $saved.integration.status -eq 'published' -and

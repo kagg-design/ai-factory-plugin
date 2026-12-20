@@ -41,14 +41,17 @@ $summary = ([string](Get-FactoryNestedValue -Target $reviewInput -Name "summary"
 $reviewCommit = ([string](Get-FactoryNestedValue -Target $reviewInput -Name "commit" -Default "")).ToLowerInvariant()
 $riskNotes = @((Get-FactoryNestedValue -Target $reviewInput -Name "riskNotes" -Default @()) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
 $humanCallInput = Get-FactoryNestedValue -Target $reviewInput -Name "humanCall"
-$humanCallRequired = $false
-$humanCallReason = ""
+$humanCall = $null
 if ($Mode -eq "operator-direct") {
     $verdict = "approved"
     $summary = "Independent AI code review was skipped by explicit operator request."
     $riskNotes = @("The operator approved the validated worker result directly; no independent AI code review was performed.")
-    $humanCallRequired = $true
-    $humanCallReason = "The operator made this decision directly."
+    $humanCall = [pscustomobject][ordered]@{
+        required = $true; reason = "The operator made this decision directly."; categories = @('uncertain')
+        plan = "Publish the validated worker commit through the recorded integration plan."
+        risks = @("No independent AI code review was performed.")
+        rollback = "Revert the published task commits on each target branch."
+    }
 }
 if ($verdict -notin @("approved", "changes-required", "blocked")) {
     throw "Review verdict must be approved, changes-required, or blocked."
@@ -56,18 +59,14 @@ if ($verdict -notin @("approved", "changes-required", "blocked")) {
 if (-not $summary) { throw "Review summary is required." }
 if ($reviewCommit -notmatch '^[0-9a-f]{40}$') { throw "Review commit must be a full 40-character Git SHA." }
 if ($verdict -eq "approved" -and $Mode -ne "operator-direct") {
-    $required = Get-FactoryNestedValue -Target $humanCallInput -Name "required"
-    if ($required -isnot [bool]) {
-        throw "Approved review must explicitly set humanCall.required to true or false."
-    }
-    $humanCallRequired = $required
-    $humanCallReason = ([string](Get-FactoryNestedValue -Target $humanCallInput -Name "reason" -Default "")).Trim()
-    if ($humanCallRequired -and -not $humanCallReason) {
-        throw "My Call review requires a non-empty humanCall.reason."
-    }
-    if (-not $humanCallRequired -and $humanCallReason) {
-        throw "An approved review with humanCall.required=false must leave humanCall.reason empty."
-    }
+    $humanCall = ConvertTo-FactoryHumanCall $humanCallInput
+}
+# A legacy low-risk answer stays valid but was not evaluated against the
+# current MY CALL list, so it never auto-GOs. Say so instead of waiting silently.
+$reviewNotice = ''
+if ($null -ne $humanCall -and -not $humanCall.required -and $null -eq $humanCall.PSObject.Properties['categories']) {
+    $reviewNotice = 'Legacy low-risk humanCall without categories: this review will not auto-GO and waits for an operator GO. Return categories, plan, risks and rollback (empty for low risk) to qualify.'
+    [Console]::Error.WriteLine("NOTICE: $reviewNotice")
 }
 
 $config = Read-FactoryJson -Path ([string]$context.configPath)
@@ -183,6 +182,11 @@ try {
         $reportedBase = [string](Get-FactoryNestedValue -Target $task.workerResult -Name 'baseCommit' -Default '')
         if ($reportedBase -and $reportedBase -cne $series.baseCommit) {
             throw "Worker result base differs from the reviewed task series."
+        }
+        Assert-FactoryPublicSnapshot $context.repositoryRoot $developmentBase $reviewCommit
+        if ($null -ne $humanCall -and -not $humanCall.required -and
+            (Test-FactoryPluginRepository -RepositoryRoot ([string]$context.repositoryRoot) -BaseCommit $series.baseCommit)) {
+            throw "Changes to the Factory plugin itself are MY CALL. Set humanCall.required=true with category factory-plugin, plan, risks and rollback."
         }
 
         if ($profile) {
@@ -300,7 +304,7 @@ try {
         commits = if ($null -ne $series) { @($series.commits) } else { @() }
         summary = $summary
         riskNotes = @($riskNotes)
-        humanCall = if ($verdict -eq "approved") { [pscustomobject]@{ required = $humanCallRequired; reason = $humanCallReason } } else { $null }
+        humanCall = if ($verdict -eq "approved") { $humanCall } else { $null }
         reviewedAt = $now
         mode = $Mode
         integrationPlan = $integrationPlan
@@ -332,11 +336,12 @@ try {
         commit = $reviewCommit
         summary = $summary
         riskNotes = @($riskNotes)
-        humanCall = if ($verdict -eq "approved") { [pscustomobject]@{ required = $humanCallRequired; reason = $humanCallReason } } else { $null }
+        humanCall = if ($verdict -eq "approved") { $humanCall } else { $null }
         planHash = if ($null -ne $integrationPlan) { [string]$integrationPlan.planHash } else { $null }
         integrationTestCommands = if ($null -ne $integrationPlan) { @($integrationPlan.integrationTestCommands) } else { @() }
         releaseTestCommands = if ($null -ne $integrationPlan) { @($integrationPlan.releaseTestCommands) } else { @() }
     }
+    if ($reviewNotice) { $reviewOutput.notice = $reviewNotice }
     if ($ReviewerSnapshot) { $reviewOutput.reviewer = $selectedReviewer }
 } finally {
     Exit-FactoryMutex -Mutex $mutex

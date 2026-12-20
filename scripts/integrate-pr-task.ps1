@@ -380,6 +380,36 @@ function Get-PrGate {
     return [pscustomobject]@{ status='ready'; reason='' }
 }
 
+function Get-PrPublicSnapshot {
+    param($Pull, [string]$Head, [string]$BaseCommit)
+    try {
+        if (Get-FactoryPublicSnapshotChecker $context.repositoryRoot $BaseCommit) {
+            $number = [int]$Pull.number
+            $merge = [string]$Pull.merge_commit_sha
+            $wait = [pscustomobject]@{status='waiting'; reason="Waiting for PR #$number test merge of the reviewed base and head."}
+            if ($merge -cnotmatch '^[0-9a-f]{40}$') { return $wait }
+            # Keep the operator's FETCH_HEAD intact. A refreshed test merge
+            # must match both reviewed parents and the SHA reported by the API.
+            $ref = "refs/factory/public-snapshot/$([Guid]::NewGuid().ToString('N'))"
+            try {
+                $null = Invoke-PrGit @('fetch','--no-write-fetch-head','--no-tags','--no-recurse-submodules',
+                    $remote, "refs/pull/$number/merge:$ref")
+                $parents = Invoke-PrGit @('--no-replace-objects','rev-list','--parents','-1',$ref)
+                if ($parents -cne "$merge $BaseCommit $Head") { return $wait }
+                Assert-FactoryPublicSnapshot $context.repositoryRoot $BaseCommit $merge
+                if ((Get-PrRemoteBranchSha $remote $Pull.base.ref) -cne $BaseCommit) { return $wait }
+            } finally {
+                $null = Invoke-PrGit @('update-ref','-d',$ref)
+            }
+        }
+    } catch [IO.InvalidDataException] {
+        return [pscustomobject]@{status='denied'; reason=$_.Exception.Message}
+    } catch {
+        return [pscustomobject]@{status='snapshot-error'; reason="Public mirror validation pending: $($_.Exception.Message)"}
+    }
+    return [pscustomobject]@{ status='ready'; reason='' }
+}
+
 function Invoke-PrSecurityGate {
     $security = Invoke-FactorySecurityCheck -Config (Read-FactoryJson -Path ([string]$context.configPath)) `
         -Repository ([string]$context.repositoryRoot) -Worktree ([string]$task.worktree)
@@ -549,10 +579,17 @@ if ([string]$task.status -in @('approved', 'integrating')) {
             }
         }
         $gate = Get-PrGate $pull $slug $commit @($plan.developmentChecks)
+        if ($gate.status -eq 'ready') { $gate = Get-PrPublicSnapshot $pull $commit $currentBase }
         if ($gate.status -ne 'ready' -and [string]$task.status -eq 'integrating') {
             Set-PrTaskState -ExpectedStatus 'integrating' -Status 'approved'
         }
         if ($gate.status -eq 'failed') { (Request-PrRework $gate.reason -CiFailure) | ConvertTo-Json -Depth 8; return }
+        if ($gate.status -eq 'denied') { (Request-PrRework $gate.reason) | ConvertTo-Json -Depth 8; return }
+        if ($gate.status -eq 'snapshot-error') {
+            Set-PrTaskState -ExpectedStatus 'approved' -Status 'blocked' -ErrorText $gate.reason
+            [ordered]@{taskId=$TaskId;status='blocked';reason=$gate.reason;url=[string]$pr.url} | ConvertTo-Json -Depth 8
+            return
+        }
         if ($gate.status -ne 'ready') { [ordered]@{taskId=$TaskId;status="pr-$($gate.status)";reason=$gate.reason;url=[string]$pr.url} | ConvertTo-Json -Depth 8; return }
         if ($PrAction -eq 'observe') { [ordered]@{taskId=$TaskId;status='pr-ready';url=[string]$pr.url} | ConvertTo-Json -Depth 8; return }
         $security = Invoke-PrSecurityGate
@@ -665,8 +702,10 @@ if (-not [bool]$promotion.merged) {
         return
     }
     $gate = Get-PrGate $promotion $slug $source @($plan.productionChecks)
-    if ($gate.status -eq 'failed') {
-        Set-PrTaskState -ExpectedStatus 'production' -Status 'blocked' -ErrorText "Production PR CI failed: $($gate.reason). Development was already merged; inspect the promotion PR."
+    if ($gate.status -eq 'ready') { $gate = Get-PrPublicSnapshot $promotion $source $currentProductionBase }
+    if ($gate.status -in @('failed','denied','snapshot-error')) {
+        $reason = if ($gate.status -eq 'failed') { "Production PR CI failed: $($gate.reason)." } else { $gate.reason }
+        Set-PrTaskState -ExpectedStatus 'production' -Status 'blocked' -ErrorText "$reason Development was already merged; inspect the promotion PR."
         [ordered]@{taskId=$TaskId;status='blocked';reason=$gate.reason;url=[string]$production.prUrl} | ConvertTo-Json -Depth 8
         return
     }

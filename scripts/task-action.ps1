@@ -117,9 +117,7 @@ try {
                 throw "Formal review does not match task commit '$($task.commit)'. Run review again."
             }
             if ($AutoGo) {
-                $autoGoEnabled = [bool](Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $config -Name "orchestrator") -Name "autoGoApprovedReviews" -Default $false)
-                if (-not $autoGoEnabled -or (Get-FactoryHumanCallReason -Review $review) -or
-                    [string](Get-FactoryNestedValue -Target $review -Name "mode" -Default "ai") -eq "operator-direct") {
+                if (-not (Test-FactoryAutoGoEligible -Config $config -Task $task -RepositoryRoot ([string]$context.repositoryRoot))) {
                     throw "Automatic go requires the configured auto-go policy and an approved review without My Call."
                 }
             }

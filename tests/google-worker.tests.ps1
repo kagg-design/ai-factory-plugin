@@ -95,10 +95,17 @@ if ($plan.action -ne 'plan') { throw 'Interactive Google start failed.' }
     if ($proposal.files[0].content -cne 'new') { throw 'Invalid Google worker proposal.' }
 }
 
+# Auto-GO needs an evaluated classification and a readable non-plugin base.
+$goFixture = Join-Path ([IO.Path]::GetTempPath()) ('factory-google-go-' + [Guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $goFixture -Force
+& git -C $goFixture init -q
+& git -C $goFixture -c user.name=Fixture -c user.email=fixture@example.test -c commit.gpgsign=false commit -q --allow-empty -m base
+$goBase = (& git -C $goFixture rev-parse HEAD).Trim()
 $state = [pscustomobject]@{active=$true;paused=$false}
 $task = [pscustomobject]@{
-    status='awaiting-review';startMode='auto';attempts=1;approval=$null;commit=('a'*40)
-    review=[pscustomobject]@{verdict='approved';commit=('a'*40);humanCall=[pscustomobject]@{required=$false;reason=''}}
+    status='awaiting-review';startMode='auto';attempts=1;approval=$null;commit=('a'*40);worktree=$goFixture
+    review=[pscustomobject]@{verdict='approved';commit=('a'*40);baseCommit=$goBase
+        humanCall=[pscustomobject]@{required=$false;reason='';categories=@();plan='';risks=@();rollback='';policyVersion=1}}
     backgroundSession=[pscustomobject]@{id='google';state='done'}
 }
 $event = [pscustomobject]@{kind='auto-go';aiActionable=$true;humanDecision=$false;reason='test'}
@@ -121,4 +128,8 @@ Assert-GoDecision 'operator'
 $state.paused = $false
 $event.humanDecision = $true
 Assert-GoDecision 'operator'
+$event.humanDecision = $false
+$task.review.humanCall = [pscustomobject]@{required=$false;reason=''}
+Assert-GoDecision 'operator'
+Remove-Item -LiteralPath $goFixture -Recurse -Force
 Write-Output 'Google worker, strict provider selection, proposal boundaries and auto-go gates passed.'

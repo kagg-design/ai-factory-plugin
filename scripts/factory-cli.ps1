@@ -212,6 +212,21 @@ function Invoke-CliReconcile {
     }
 }
 
+# Legacy My Call records carry only a reason; show the rest when recorded.
+function Get-CliMyCallLines {
+    param($Review)
+    $humanCall = Get-CliProperty -InputObject $Review -Name 'humanCall'
+    $categories = @(Get-CliProperty -InputObject $humanCall -Name 'categories' -Default @() | Where-Object { $_ })
+    if ($categories.Count) { "My Call categories: $(ConvertTo-CliLine -Value ($categories -join ', '))" }
+    $plan = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $humanCall -Name 'plan')
+    if ($plan) { "My Call plan: $plan" }
+    foreach ($risk in @(Get-CliProperty -InputObject $humanCall -Name 'risks' -Default @() | Where-Object { $_ })) {
+        "My Call risk: $(ConvertTo-CliLine -Value $risk)"
+    }
+    $rollback = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $humanCall -Name 'rollback')
+    if ($rollback) { "My Call rollback: $rollback" }
+}
+
 function Get-CliTaskReason {
     param($Task)
     if (Test-FactoryTaskMergeGatePending -Task $Task) { return 'Waiting for the operator: confirm in the terminal or comment /merge on Asana.' }
@@ -591,6 +606,11 @@ function Add-CliTaskTree {
     }
     $reason = Get-CliTaskReason -Task $Task
     if ($reason) { $details.Add("Reason: $(Get-CliShortSummary -Value $reason -MaximumLength 260)") }
+    if ($reason -like 'My Call:*') {
+        foreach ($line in @(Get-CliMyCallLines -Review (Get-CliProperty -InputObject $Task -Name 'review'))) {
+            $details.Add((Get-CliShortSummary -Value $line -MaximumLength 260))
+        }
+    }
     $commit = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $Task -Name "commit")
     if ($commit) { $details.Add("Commit: $commit") }
     $pr = Get-CliProperty -InputObject $Task -Name 'pr'
@@ -1058,7 +1078,10 @@ function Write-CliInspect {
     if ($reviewSummary) { Add-CliInspectLine -Lines $lines -Text "Review summary: $reviewSummary" }
     if ($reviewVerdict -eq "approved") {
         $humanCallReason = Get-FactoryHumanCallReason -Review $review
-        if ($humanCallReason) { Add-CliInspectLine -Lines $lines -Text "My Call: $humanCallReason" }
+        if ($humanCallReason) {
+            Add-CliInspectLine -Lines $lines -Text "My Call: $humanCallReason"
+            foreach ($line in @(Get-CliMyCallLines -Review $review)) { Add-CliInspectLine -Lines $lines -Text $line }
+        }
         else { Add-CliInspectLine -Lines $lines -Text "My Call: not required for this review" }
     }
     foreach ($risk in @(Get-CliProperty -InputObject $review -Name "riskNotes" -Default @())) {
@@ -2254,7 +2277,7 @@ function Write-CliHelp {
             ) | Write-Output
         }
         'source' {
-            @('factory source list','factory source confirm TASK_ID --file READBACK_RECEIPT','Native done Asana add tasks emit a source-completion edge. Complete the exact card through existing authorized access, read back completed=true and confirm its fingerprint. ROCK sources remain coordinator-owned; local worker communication stays unchanged.') | Write-Output
+            @('factory source list','factory source confirm TASK_ID --file READBACK_RECEIPT','factory source reports','factory source report TASK_ID --file TICKET_RECEIPT','Native done Asana add tasks emit a source-completion edge. Complete the exact card through existing authorized access, read back completed=true and confirm its fingerprint. ROCK sources remain coordinator-owned; local worker communication stays unchanged.','A low-risk auto-GO task in production emits one production-report edge. Post its text once (skip if the marker is already on the ticket), then record the observed comment: fingerprint, url and observedText.') | Write-Output
         }
         'incident' {
             @('factory incident configure --file REVIEWED_POLICY','factory incident report --file EVIDENCE','factory incident list|status [ID]','factory incident acknowledge "ALERT_KEY"','factory incident run [ID]','factory incident retry ID','factory incident review ID --file REVIEW_RECEIPT','factory incident resolve ID --file INSTALLED_RECEIPT','factory incident supersede ID --file MIGRATION_RECEIPT','factory incident reject ID --file REJECTION_RECEIPT','Acknowledgement records only that the operator saw the exact alert. It does not review, resolve, approve, or restart anything.','Review receipt: version=1, exact attemptId and patchHash, verdict approved|changes-required|needs-human, bounded summary, restartScope and restartReason.','Event-driven Factory repair and durable origin review. With autoInstall enabled, unanimous approval installs a validated candidate on clean Factory main. Conflicts or exhausted rework require human attention.','Optional autoPush defaults to false. Enable it only to publish verified repairs on Factory source main after installation or manual resolve.')|Write-Output
@@ -2799,15 +2822,15 @@ if($normalizedCommand -eq 'incident'){
     exit 0
 }
 if ($normalizedCommand -eq 'source') {
-    if ($anyDestructiveOptionsUsed -or $startOptionsUsed) { throw 'Use: factory source list|confirm' }
+    if ($anyDestructiveOptionsUsed -or $startOptionsUsed) { throw 'Use: factory source list|confirm|reports|report' }
     $sourceAction = if ($Target) { $Target.ToLowerInvariant() } else { 'list' }
     $sourceArgs = @{Repository=[string]$context.repositoryRoot;Action=$sourceAction}
     $sourceValues = @($remainingValues)
-    if ($sourceAction -eq 'list') { if ($sourceValues.Count -or $File) { throw 'Use: factory source list' } }
-    elseif ($sourceAction -eq 'confirm') {
+    if ($sourceAction -in @('list','reports')) { if ($sourceValues.Count -or $File) { throw "Use: factory source $sourceAction" } }
+    elseif ($sourceAction -in @('confirm','report')) {
         if ($sourceValues.Count -eq 1 -and $File) { $sourceArgs.TaskId=$sourceValues[0];$sourceArgs.File=$File }
         elseif ($sourceValues.Count -eq 3 -and $sourceValues[1] -ceq '--file' -and -not $File) { $sourceArgs.TaskId=$sourceValues[0];$sourceArgs.File=$sourceValues[2] }
-        else { throw 'Use: factory source confirm TASK_ID --file BROWSER_RECEIPT' }
+        else { throw "Use: factory source $sourceAction TASK_ID --file RECEIPT" }
     } else { throw 'Unknown source completion action.' }
     & (Join-Path $PSScriptRoot 'source-completion.ps1') @sourceArgs
     exit 0
@@ -3086,8 +3109,13 @@ switch ($normalizedCommand) {
         Write-Output "$($review.reviewer.runtime)/$($review.reviewer.model) $($review.verdict) $($review.commit)"
         Write-Output (ConvertTo-CliLine $review.summary)
         foreach ($risk in @($review.riskNotes)) { Write-Output "Risk: $(ConvertTo-CliLine $risk)" }
+        $reviewNotice = ConvertTo-CliLine (Get-CliProperty -InputObject $review -Name 'notice')
+        if ($reviewNotice) { Write-Output "Notice: $reviewNotice" }
         if ($review.verdict -eq 'approved') {
-            if ($review.humanCall.required) { Write-Output "MY CALL: $(ConvertTo-CliLine $review.humanCall.reason)" }
+            if ($review.humanCall.required) {
+                Write-Output "MY CALL: $(ConvertTo-CliLine $review.humanCall.reason)"
+                foreach ($line in @(Get-CliMyCallLines -Review $review)) { Write-Output $line }
+            }
             $delivery = Get-FactoryPublicationMode $config (Get-FactoryTask $state $Target)
             if ($delivery -eq 'local') { Write-Output "Local branch retained. Inspect with factory inspect $Target" }
             elseif ($delivery -eq 'pr-only') {

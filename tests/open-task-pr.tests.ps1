@@ -110,9 +110,12 @@ try {
         base = @{ ref = 'develop'; repo = @{ full_name = 'example/pr-pilot' } }
     } | ConvertTo-Json -Compress -Depth 8)
     $reviewPath = Join-Path $context.sessionsPath 'pr-pilot-review.json'
+    $lowRiskCall = [pscustomobject]@{
+        required = $false; reason = ''; categories = @(); plan = ''; risks = @(); rollback = ''
+    }
     Write-FactoryJsonAtomic $reviewPath ([pscustomobject]@{
         commit=$commit;verdict='approved';summary='Reviewed exact worker change.';riskNotes=@()
-        humanCall=[pscustomobject]@{required=$false;reason=''}
+        humanCall=$lowRiskCall
     })
     $recordedReview = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File',
         (Join-Path $PluginRoot 'scripts/record-review.ps1'), '-Repository', $repository, '-TaskId', $taskId,
@@ -122,6 +125,10 @@ try {
     Assert-PrPilot ($reviewResult.pr.number -eq 17 -and (Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $taskId).review.integrationPlan.version -eq 2) 'Review did not pin PR mode and open the PR.'
     Assert-PrPilot (@((Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $taskId).review.integrationPlan.taskCommits).Count -eq 2) 'PR review did not pin both task commits.'
     $reviewedTask = Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $taskId
+    $policyVersion = Get-FactoryHumanCallField $reviewedTask.review.humanCall 'policyVersion' $null
+    $categories = Get-FactoryHumanCallField $reviewedTask.review.humanCall 'categories' $null
+    Assert-PrPilot ($policyVersion -eq (Get-FactoryMyCallPolicy).version -and $categories -is [array] -and
+        $categories.Count -eq 0) 'PR review did not record the current low-risk classification.'
     Assert-PrPilot (@($reviewedTask.review.integrationPlan.integrationTestCommands).Count -eq 0 -and
         @($reviewedTask.review.integrationPlan.releaseTestCommands).Count -eq 0) 'PR mode retained local integration or release suites.'
     $openArguments = @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/open-task-pr.ps1'),
@@ -150,7 +157,7 @@ try {
     $competingReviewPath = Join-Path $context.sessionsPath 'pr-pilot-competing-review.json'
     Write-FactoryJsonAtomic $competingReviewPath ([pscustomobject]@{
         commit=$commit;verdict='approved';summary='Reviewed exact worker change.';riskNotes=@()
-        humanCall=[pscustomobject]@{required=$false;reason=''}
+        humanCall=$lowRiskCall
     })
     $competingGitTrace = Join-Path $fixture 'competing-git-trace.json'
     $env:GIT_TRACE2_EVENT = $competingGitTrace
@@ -220,7 +227,7 @@ try {
     } finally { Exit-FactoryMutex $mutex }
     Write-FactoryJsonAtomic $reviewPath ([pscustomobject]@{
         commit=$commit;verdict='approved';summary='Reviewed the synced worker change.';riskNotes=@()
-        humanCall=[pscustomobject]@{required=$false;reason=''}
+        humanCall=$lowRiskCall
     })
     $syncReview = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File',
         (Join-Path $PluginRoot 'scripts/record-review.ps1'), '-Repository', $repository, '-TaskId', $taskId,

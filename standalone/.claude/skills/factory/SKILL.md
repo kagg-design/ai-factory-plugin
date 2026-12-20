@@ -671,7 +671,8 @@ Choose `Next:` from the actual task data:
   `/factory sync <id>` primary and explain why.
 - `awaiting-review` with a closed/terminal session, `review.commit` equal to the
   current task commit, an `approved` verdict, and no approval: label it `MY CALL`
-  when `review.humanCall.required` is true or missing, show its reason, and make
+  when `review.humanCall.required` is true or missing, show its reason, plan,
+  risks and rollback, and make
   `/factory go <id>` primary. Otherwise label it `GO`. These are human decisions,
   not review work for the orchestrator; only an explicit `auto-go` event permits
   the orchestrator to run `factory go <id> --auto-go` automatically. The flag
@@ -947,19 +948,53 @@ Write the decision as temporary JSON inside `sessionsPath`:
   "verdict": "approved",
   "summary": "Concise review conclusion.",
   "riskNotes": ["A concrete residual risk, or an empty list."],
-  "humanCall": {"required": true, "reason": "This changes user-visible product behavior."},
+  "humanCall": {
+    "required": true,
+    "reason": "This changes which fields the billing API returns.",
+    "categories": ["sensitive-data"],
+    "plan": "Publish the reviewed commit through the recorded plan after the operator's go.",
+    "risks": ["Clients may start receiving the invoice address field."],
+    "rollback": "Revert the task commits on development and production."
+  },
   "integrationTestCommands": ["trusted project check"],
   "releaseTestCommands": ["trusted project check"]
 }
 ```
 
+A low-risk approval returns every field, empty:
+
+```json
+"humanCall": {
+  "required": false,
+  "reason": "",
+  "categories": [],
+  "plan": "",
+  "risks": [],
+  "rollback": ""
+}
+```
+
+Only this full shape counts as evaluated against the current list. A legacy
+`{"required": false, "reason": ""}` is still accepted, but `record-review`
+prints a notice and the task waits for an operator GO even when auto-GO is on.
+
 The other valid verdicts are `changes-required` and `blocked`; their command
 arrays and `humanCall` may be omitted. For an approved review, always set
-`humanCall.required` explicitly. Use `true` with a concrete reason for changes
-to authentication, billing, account or data deletion, new prompts or questions
-for users, user-visible product behavior, and close or uncertain severity calls.
-When uncertain, choose `true`. Use `false` with an empty reason only when none
-of these apply. `changes-required` retains the existing automatic rework path;
+`humanCall.required` explicitly. The `MY CALL` categories come from
+`resources/my-call-policy.json` (category ID in brackets):
+
+- access: sign-in and SSO, roles and permissions, access removal at offboarding (`access`)
+- secrets, credentials and security-sensitive configuration (`security`)
+- money and sensitive data: billing, personnel data, which fields an API or page exposes (`sensitive-data`)
+- irreversible data changes: migrations that change or delete data, account deletion (`irreversible-data`)
+- changes to the Factory plugin itself (`factory-plugin`)
+- anything the reviewer is unsure about (uncertain = high-risk) (`uncertain`)
+
+When any applies, use `true` with a concrete reason, every matching category
+ID, the publication plan, the concrete risks and the rollback steps. When
+uncertain, choose `true` with `uncertain`. Use `false` and leave reason,
+categories, plan, risks and rollback empty only when none apply. The validator
+rejects a `false` classification for the Factory plugin repository. `changes-required` retains the existing automatic rework path;
 do not turn a needed fix into My Call. Persist the review through the bundled validator:
 
 ```pwsh
@@ -1368,7 +1403,16 @@ once through the Factory-managed shared app-server to the saved orchestrator;
 the acknowledgement survives restarts. Human input and GO remain human-owned
 unless private `orchestrator.autoGoApprovedReviews` is explicitly true.
 An approved review marked My Call, or one lacking an explicit classification,
-always remains human-owned even when that setting is true.
+always remains human-owned even when that setting is true. Each owning project
+opts in separately; only a JSON `true` enables it.
+
+A `production-report` edge means a low-risk auto-GO task reached production.
+Run `factory source reports`, look for the report's `marker` on the exact
+ticket through existing authorized access, and post its `text` only if the
+marker is absent. Save a receipt with `fingerprint`, ticket `url` and the
+freshly observed comment as `observedText`, then run `factory source report
+TASK_ID --file RECEIPT`. Never add paths, secrets or other text. ROCK-owned
+tickets get the same structured report in their ROCK done event instead.
 
 ### Conversational `rock <Asana URL>` onboarding
 

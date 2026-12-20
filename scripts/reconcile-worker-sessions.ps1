@@ -113,8 +113,18 @@ $codexSessionsSeen = 0
 $googleSessionsSeen = 0
 $stalledWorkers = New-Object Collections.Generic.List[object]
 $codexCorrections = [Collections.Generic.List[object]]::new()
+$snapshotChecks = @{}
 $settledTaskStates = @("local-ready", "pr-checks", "pr-ready", "pr-failed", "awaiting-review", "approved", "integrating", "production", "cleaning", "held", "rejected", "blocked", "failed", "done")
-try {
+function Add-ReconcileTransition($Task, [string]$Before) {
+    if ($Task.status -eq $Before) { return }
+    Set-FactoryProperty $Task 'updatedAt' (Get-FactoryUtcTimestamp)
+    $changes.Add([pscustomobject]@{taskId=$Task.id; from=$Before; to=$Task.status})
+}
+
+# Run in the caller's scope so session counts, transitions and deferred
+# actions belong to this reconciliation, including when a second pass runs.
+$reconcilePass = {
+    param([bool]$snapshotPass)
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
     $state = Read-FactoryJson -Path $context.statePath
 
@@ -122,6 +132,9 @@ try {
         $before = [string]$task.status
         $taskId = [string]$task.id
         if ($WorkerStopTaskId -and $taskId -cne $WorkerStopTaskId) { continue }
+        if ($snapshotPass -and (-not $snapshotChecks.ContainsKey($taskId) -or
+            $snapshotChecks[$taskId].status -cne $before -or
+            $snapshotChecks[$taskId].session -cne [string](Get-FactoryNestedValue (Get-FactoryNestedValue $task 'backgroundSession') 'sessionId'))) { continue }
         $invalidateReview = $false
         try {
         $taskCommit = [string](Get-FactoryNestedValue -Target $task -Name 'commit' -Default '')
@@ -170,7 +183,9 @@ try {
         # state, its final event has been consumed. Retained session metadata is
         # useful for inspection, but reopening its transcript cannot produce a
         # valid transition and used to force a state rewrite on every status.
-        if ($recordedSessionState -in @("stopped", "done", "failed") -and $before -in $settledTaskStates -and $before -ne "blocked" -and -not $recoverFailedConflictResult) { continue }
+        $pendingSnapshot = Get-FactoryNestedValue $task.backgroundSession 'pendingPublicSnapshot'
+        if ($recordedSessionState -in @("stopped", "done", "failed") -and $before -in $settledTaskStates -and
+            $before -ne "blocked" -and -not $recoverFailedConflictResult -and $pendingSnapshot -cne $before) { continue }
         if (-not (Test-FactoryTaskHasRecordedSession -Task $task)) {
             if ($before -in @("starting", "planning")) {
                 $launchStartedAt = Get-FactoryNestedValue -Target $task -Name "launchStartedAt"
@@ -237,7 +252,7 @@ try {
         $waitingForTool = Test-FactoryToolInterruptionWait $task
         if ($sessionRuntime -eq 'google') {
             $sessionRow = Get-FactoryGoogleSessionSnapshot $task.backgroundSession
-            $googleSessionsSeen++
+            if (-not $snapshotPass) { $googleSessionsSeen++ }
         } elseif (-not (Test-FactoryProviderAllowed $config $sessionRuntime)) {
             # A tightened policy must not contact a historical provider.
             continue
@@ -247,7 +262,7 @@ try {
                 Set-FactoryProperty $task.backgroundSession 'nameWarning' ([string]$sessionRow.nameWarning)
                 $metadataChanged = $true
             }
-            $codexSessionsSeen++
+            if (-not $snapshotPass) { $codexSessionsSeen++ }
         } elseif (-not $WorkerStopTaskId) {
             if ($null -eq $claudeListing) {
                 $claudeListing = Get-ReconcileClaudeListing
@@ -719,6 +734,44 @@ try {
                             }
                         }
                         if (-not $validationError -and -not $sizeCorrection -and $null -ne $series) {
+                            $problem = ''
+                            if (-not $snapshotPass) {
+                                try {
+                                    $required = Get-FactoryPublicSnapshotChecker $context.repositoryRoot $series.baseCommit
+                                } catch { $problem = $_.Exception.Message }
+                                if (-not $problem -and $required) {
+                                    $snapshotChecks[$taskId] = @{
+                                        base=$series.baseCommit; commit=$resolvedCommit; session=$expectedEventSessionId
+                                        status=$task.status; denial=''; problem=''
+                                    }
+                                    # A terminal session may already be awaiting review or held.
+                                    # Its result is still pending, even if this process stops here.
+                                    Set-FactoryProperty $task.backgroundSession 'pendingPublicSnapshot' $task.status
+                                    $metadataChanged = $true
+                                    Add-ReconcileTransition $task $before
+                                    continue
+                                }
+                            } else {
+                                $check = $snapshotChecks[$taskId]
+                                if ($check.commit -cne $resolvedCommit -or $check.base -cne $series.baseCommit -or
+                                    $check.session -cne $expectedEventSessionId) { continue }
+                                $validationError = $check.denial
+                                $problem = $check.problem
+                            }
+                            if ($problem) {
+                                # Blocked tasks raise attention and are revisited on the next
+                                # reconciliation. Do not consume the event or discard its SHA.
+                                Set-FactoryProperty $task 'status' 'blocked'
+                                Set-FactoryProperty $task 'error' "Public mirror validation pending: $problem"
+                                Set-FactoryProperty $task 'updatedAt' (Get-FactoryUtcTimestamp)
+                                $metadataChanged = $true
+                                if ($before -ne 'blocked') {
+                                    $changes.Add([pscustomobject]@{taskId=$taskId; from=$before; to='blocked'; reason=$task.error})
+                                }
+                                continue
+                            }
+                        }
+                        if (-not $validationError -and -not $sizeCorrection -and $null -ne $series) {
                             $reportedFilesPresent = $null -ne $result.PSObject.Properties["changedFiles"]
                             $reportedFiles = if ($reportedFilesPresent) {
                                 @(Get-FactoryNestedValue -Target $result -Name "changedFiles" -Default @() | ForEach-Object { [string]$_ })
@@ -756,6 +809,10 @@ try {
             # Read the event metadata before replacing the accepted result. A
             # malformed follow-up must leave the prior publication evidence intact.
             $eventWarning = ""
+            if ($pendingSnapshot) {
+                $task.backgroundSession.PSObject.Properties.Remove('pendingPublicSnapshot')
+                $metadataChanged = $true
+            }
             if (-not $validationError -and $resultStatus -eq "completed" -and $followupAfterResult) {
                 $followupText = if ($latestKind -eq "invalid-marker") {
                     "Invalid $([string]$latestEvent.payload.marker) follow-up: $([string]$latestEvent.payload.error)"
@@ -980,16 +1037,7 @@ try {
             })
         }
 
-        $after = [string]$task.status
-        if ($after -ne $before) {
-            $timestamp = Get-FactoryUtcTimestamp
-            Set-FactoryProperty -Target $task -Name "updatedAt" -Value $timestamp
-            $changes.Add([pscustomobject]@{
-                taskId = $taskId
-                from = $before
-                to = $after
-            })
-        }
+        Add-ReconcileTransition $task $before
         if ($invalidateReview) {
             Set-FactoryProperty -Target $task -Name "review" -Value $null
             Set-FactoryProperty -Target $task -Name "approval" -Value $null
@@ -1010,6 +1058,26 @@ try {
     if ($changes.Count -gt 0 -or $metadataChanged) {
         Set-FactoryProperty -Target $state -Name "updatedAt" -Value (Get-FactoryUtcTimestamp)
         Write-FactoryJsonAtomic -Path $context.statePath -Value $state
+    }
+    Exit-FactoryMutex -Mutex $mutex
+    $mutex = $null
+}
+
+try {
+    . $reconcilePass $false
+    if ($snapshotChecks.Count) {
+        # Never hold the state mutex while Python scans an entire tree. Re-read
+        # state and revalidate the session, event, clean HEAD and series afterward.
+        foreach ($check in $snapshotChecks.Values) {
+            try {
+                Assert-FactoryPublicSnapshot $context.repositoryRoot $check.base $check.commit
+            } catch [IO.InvalidDataException] {
+                $check.denial = $_.Exception.Message
+            } catch {
+                $check.problem = $_.Exception.Message
+            }
+        }
+        . $reconcilePass $true
     }
 
     # Share this request's Agent View snapshot with in-process status only.

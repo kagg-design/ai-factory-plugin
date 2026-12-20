@@ -39,7 +39,8 @@ try {
     Assert-GooglePilot ($evidence.payload.Contains('Updated fixture README') -and -not $evidence.payload.Contains($Root)) 'Review lacks the exact diff or contains private routing metadata.'
     $good = [ordered]@{
         commit = $commit; verdict = 'approved'; summary = 'Synthetic independent review.'; riskNotes = @()
-        humanCall = @{ required = $true; reason = 'A human decision is required.' }
+        humanCall = @{ required = $true; reason = 'A human decision is required.'; categories = @('uncertain')
+            plan = 'Publish after operator approval.'; risks = @('Synthetic risk.'); rollback = 'Revert the task commit.' }
         integrationTestCommands = @('unsafe-model-command'); releaseTestCommands = @('unsafe-release-command')
     }
     $json = $good | ConvertTo-Json -Compress

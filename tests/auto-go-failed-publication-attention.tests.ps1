@@ -16,6 +16,7 @@ $env:CLAUDE_FACTORY_HOME = Join-Path $fixture 'runtime'
 try {
     $null = New-Item -ItemType Directory -Path $repository -Force
     & git -C $repository init -q
+    & git -C $repository -c user.name=Fixture -c user.email=fixture@example.test -c commit.gpgsign=false commit -q --allow-empty -m base
     if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the auto-go attention fixture.' }
     $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PluginRoot 'scripts/project-context.ps1') -Repository $repository -Initialize) | ConvertFrom-Json -DateKind String
     $state = Read-FactoryJson $context.statePath
@@ -26,11 +27,12 @@ try {
     $freshPlanHash = '2' * 64
     $task = [pscustomobject]@{
         id = 'failed-publication'; title = 'Failed publication'; status = 'awaiting-review'
-        publicationMode = 'direct'; commit = $commit; updatedAt = Get-FactoryUtcTimestamp
+        publicationMode = 'direct'; commit = $commit; updatedAt = Get-FactoryUtcTimestamp; worktree = $repository
         workerResult = [pscustomobject]@{ commit = $commit; tests = @([pscustomobject]@{ status = 'passed' }) }
         review = [pscustomobject]@{
             verdict = 'approved'; commit = $commit; summary = 'Approved'; runtime = 'claude'; model = 'fixture'
-            humanCall = [pscustomobject]@{ required = $false; reason = '' }
+            baseCommit = (& git -C $repository rev-parse HEAD).Trim()
+            humanCall = [pscustomobject]@{ required = $false; reason = ''; categories = @(); plan = ''; risks = @(); rollback = ''; policyVersion = 1 }
             integrationPlan = [pscustomobject]@{ planHash = $firstPlanHash }
         }
         approval = $null; integration = $null; production = $null
