@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkStatusDocument, conversationProblems, findSequenceGaps, gapsWithin, projectDataPath, statusFingerprint } from '../server/contracts.js';
+import { checkStatusDocument, conversationProblems, findSequenceGaps, gapsWithin, projectDataPath, statusFingerprint, summarizeTasks } from '../server/contracts.js';
 import { event, fixture } from './fixtures.js';
 
 test('sequence gaps, a missing start and reordering are all reported', () => {
@@ -43,4 +43,21 @@ test('every session that is not fully returned is a problem entry', () => {
     assert.deepEqual(conversationProblems({ indexed: false, sessions: [], missing: [], unscoped: [] }).map((problem) => problem.kind), ['not-indexed']);
     const listedOnly = conversationProblems({ indexed: true, sessions: [], missing: [{ sessionId: 's9', role: 'worker', attempt: 1, reason: 'Transcript file is missing.' }], unscoped: [] });
     assert.deepEqual(listedOnly.map((problem) => [problem.kind, problem.sessionId]), [['missing', 's9']], 'a missing entry without a session row is still shown');
+});
+
+test('task summaries replay each task from its events, newest activity first', () => {
+    const at = (time) => ({ ts: `2026-12-17T15:${time}:00Z` });
+    const summaries = summarizeTasks([
+        event(1, 'T-1', 'task.queued', { toStatus: 'queued', ...at('00') }),
+        event(2, 'T-2', 'task.running', { toStatus: 'running', ...at('01') }),
+        event(3, 'T-1', 'task.done', { toStatus: 'done', ...at('05') }),
+        event(null, 'T-2', 'worker-session.started', at('06')),
+        event(4, 'T-3', 'task.removed', { toStatus: null, ...at('03') }),
+        event(5, '-bad', 'task.running', { toStatus: 'running', ...at('09') }),
+    ]);
+    assert.deepEqual(summaries.map((entry) => [entry.taskId, entry.status, entry.lastType, entry.count]),
+        [['T-2', 'running', 'worker-session.started', 2], ['T-1', 'done', 'task.done', 2], ['T-3', 'removed', 'task.removed', 1]]);
+    assert.equal(summaries[1].firstAt, '2026-12-17T15:00:00Z');
+    assert.equal(summaries[1].lastSeq, 3);
+    assert.equal(summarizeTasks([event(1, 'A'), event(2, 'B'), event(3, 'C')], 2).length, 2, 'the list is bounded');
 });

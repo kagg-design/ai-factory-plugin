@@ -6,10 +6,10 @@ factory commands report, holds no factory lock, writes no factory state and is
 not needed by any factory or scheduler. Stopping it, or a crash, changes
 nothing for them.
 
-This first version is the skeleton: the service, its read API and live stream,
-and a phone-first shell with a factory list, a factory detail stub and the
-gap and error banners. The full overview, conversation and metrics screens,
-answers, GO and the inbox are separate work. Access from a phone is not part
+It has the service, its read API and live stream, the factories overview and
+the factory screen with its tasks by state, and the gap, error and
+disconnection banners. The conversation and metrics screens, answers, GO and
+the inbox are separate work. Access from a phone is not part
 of it either: the service accepts direct requests from this machine only.
 
 ## Requirements
@@ -115,7 +115,10 @@ bridge never opens those files for this. The service then runs:
   in any case 60 seconds after the last read, which keeps the scheduler
   health and ages current. A change seen during the wait is not lost: the
   read runs once the 20 seconds have passed;
-- `Read-FactoryEvents` for a factory whose event log files changed.
+- `Read-FactoryEvents` for a factory whose event log files changed. These
+  reads do not wait for a status read that is due in the same round, so a new
+  event reaches an open page within one probe interval plus the read itself
+  (about 2 to 3 seconds), also while the status read is held back.
 
 With no page open, nothing is polled: an API request reads the status when
 the cached one is older than 60 seconds. `CLAUDE_FACTORY_CONSOLE_PROBE_MS`,
@@ -185,8 +188,8 @@ All routes answer JSON with `Cache-Control: no-store`. Errors have the form
 | Route | Answer |
 | --- | --- |
 | `GET /api/health` | `ok`, `instanceId`, `pid`, `port`, `host`, `startedAt`, `version`. |
-| `GET /api/factories` | `{ fetchedAt, stale, error, document }`: the status document of every factory, or `null` with an error. |
-| `GET /api/factories/<projectId>` | `{ status, project, events }`. `events` has `complete`, `passes`, `gaps`, `error`, `count`, `lastSeq`, `readAt`, `replayedStatuses` and the 50 most recent events. 404 when the factory is not in the status document. |
+| `GET /api/factories` | `{ fetchedAt, stale, error, document, lastEvents }`: the status document of every factory, or `null` with an error. `lastEvents` maps the `projectId` of each factory whose event log the service has already read to its newest event, or `null` for an empty log; this request reads no event log itself. |
+| `GET /api/factories/<projectId>` | `{ status, project, events, history }`. `events` has `complete`, `passes`, `gaps`, `error`, `count`, `lastSeq`, `readAt`, `replayedStatuses` and the 50 most recent events. `history` has one entry per task of the event log, newest activity first, at most 100: `taskId`, `status` (replayed from its `task.*` events, `removed` after `task.removed`), `lastType`, `firstAt`, `lastAt`, `lastSeq`, `count`. 404 when the factory is not in the status document. |
 | `GET /api/factories/<projectId>/tasks/<taskId>/events` | `events`, `complete`, `passes`, `error`, `replayedStatus`, `projectComplete`, `projectGaps`, `gapsInTaskRange`. |
 | `GET /api/factories/<projectId>/tasks/<taskId>/conversation?offset=0&limit=100` | `{ conversation, problems, reconcile, error }`. `conversation` is the `factory sessions` document; `limit` is 1-1000 and `offset` 0-2147483647. 404 when the task is not in the status document. |
 | `GET /api/stream` | The event stream, below. |
@@ -206,8 +209,8 @@ actions are not part of this version.
 | Event | Data |
 | --- | --- |
 | `hello` | `instanceId` of this service run and `lastId`. Sent on every connection, without an ID. |
-| `status` | The `/api/factories` snapshot, when anything but ages and heartbeat times changed, or the error changed. |
-| `events` | `{ projectId, events, readState, baseline }`: the events that are new since the last read of that factory's log, and its read state. The first read of a log is a `baseline` with no events. |
+| `status` | The `/api/factories` snapshot without `lastEvents`, when anything but ages and heartbeat times changed, or the error changed. |
+| `events` | `{ projectId, events, readState, baseline, lastEvent }`: the events that are new since the last read of that factory's log, its read state and its newest event (`null` for an empty log). The first read of a log is a `baseline` with no events. |
 | `resync` | The client must reload `/api/factories`. |
 
 Every `status` and `events` message has the ID `<instanceId>-<n>`, and the
@@ -264,13 +267,47 @@ artifact differ, the app wins. The theme follows the system unless chosen in
 the header, and is set before the first paint.
 
 - **Header**: the name, the live connection state and the theme switch.
-- **Factory list**: one card per factory with `running` or `idle`, paused,
-  active workers and capacity, the operator's waiting items and AI actions, and
-  the scheduler health when it is not healthy. A factory that cannot be read is
-  a red card with its error.
-- **Factory detail** (stub): status, freshness, the event log read state and
-  the unfinished tasks. A task opens its events and one page of its
-  conversation.
+- **Overview** (`#/`): one card per factory with `running` or `idle`, paused,
+  the scheduler health and phrase, active workers and capacity, the count of
+  items waiting for the operator with their types (`counts.operatorItems` and
+  `operatorItems[].type` of the status document), AI actions and the newest
+  event of its log (`lastEvents` of `/api/factories`, then `lastEvent` of each
+  `events` message; the overview reads no factory on its own). A factory
+  that cannot be read is a red card with its error. A card opens the factory
+  screen.
+- **Factory screen** (`#/factory/<projectId>`): status, freshness, the event
+  log read state and the tasks in groups: waiting for you (with what each
+  waits on), running (with stage), in progress with an AI action or CI (with
+  its reason), queued, parked (`held`, `rejected`) and the recent done,
+  removed and failed tasks, newest first. A task whose owner is the operator
+  waits for you, one whose owner is `orchestrator` or `ci` is an AI action
+  (blocked, a review without reviewer, PR checks), and a failed task the
+  operator does not own is finished. The finished group keeps every task the
+  status document still lists and the 10 newest from the event log. Done
+  tasks are not in the status document, so they come from `history`. A task
+  event newer than the status document wins: a task the status read has not
+  caught up with is shown from its events and marked so, and a task finished
+  since moves to the finished group. Each task
+  shows its age and the time since its last change, and links to its
+  questions (`#/inbox?task=<projectId>/<taskId>`) and its conversation
+  (`#/factory/<projectId>/task/<taskId>/conversation`). Expanded, it shows its
+  event history with the gaps of the log inside its range.
+- **Live**: every `events` message for the open factory refetches its screen
+  and its open task, each one request at a time, so an older answer never
+  overwrites a newer one. When the browser gives up on the stream, the page
+  opens it again after 3 seconds, doubling up to 30, and reloads the snapshot.
+  While the stream is down a banner says the page may be out of date and when
+  the last update arrived; the header shows Reconnecting.
+- **Routes**: each screen is a module in `console/ui/src/screens` that
+  exports `route = { name, pattern, component }`, collected by `main.jsx`, so
+  a new screen adds a file and edits no other screen's line. Patterns are
+  literal segments and `:name` parameters; literal segments win. Two screens
+  with one pattern, or with patterns that differ only in parameter names
+  (`/factory/:a` and `/factory/:b`), make `buildTable` throw when the page
+  loads, so the console shows nothing until one is renamed; the build does
+  not check it. A hash no screen has shows a short notice. `paths` in
+  `console/ui/src/routes.js` builds the links, also to the inbox,
+  conversation and metrics screens before they exist.
 - **Gap banner** (`GapBanner.jsx`): every unknown schema, stale status,
   incomplete event read, `seq` gap and session problem is listed, never
   collapsed into a number.
@@ -335,7 +372,12 @@ The build fails while the lock file holds any host but the npm registry.
   event logs with gaps, reordering and incomplete reads; session pages with
   missing, rejected, unreadable, unscoped, partial-line and unindexed cases;
   the read bridge against a real log with a missing segment and a partial line;
-  server-sent delivery, change-driven polling, reconnect replay and resync.
+  server-sent delivery, change-driven polling, reconnect replay and resync;
+  a new task event reaching a subscriber within 5 seconds at the shipped
+  intervals while the status read is held back; event reads that do not wait
+  for a slow status read; task summaries from the event log; the task groups
+  and the waiting-for-operator counts against `test/fixtures/status-v1.json`;
+  and the route table.
 - `tests/console.tests.ps1` (run by `tests/run-tests.ps1`): start, stop and
   status idempotency, the loopback listener, the token kept out of status,
   dead and reused PIDs, a corrupt record, an abandoned lock, a busy port,

@@ -23,6 +23,22 @@ test('all factories come from factory status --json schema v1', () => withConsol
     assert.equal(sources.calls.filter(([name]) => name === 'status').length, 1, 'a fresh status is served from memory');
 }));
 
+test('the overview carries the newest event of each factory log already read, without reading one', async () => {
+    const events = { [EXAMPLE_DATA]: { complete: true, passes: 1, events: [
+        event(1, 'T-42', 'task.queued', { toStatus: 'queued' }), event(2, 'T-43', 'task.running', { toStatus: 'running' }),
+    ] } };
+    const sources = fakeSources({ events });
+    await withConsole({ sources }, async ({ url }) => {
+        assert.deepEqual((await getJson(url('/api/factories'))).body.lastEvents, {}, 'no log was read yet');
+        assert.equal(sources.calls.filter(([name]) => name === 'events').length, 0, 'the overview reads no event log');
+        await getJson(url('/api/factories/example-0a1b2c3d'));
+        const { body } = await getJson(url('/api/factories'));
+        assert.deepEqual(Object.keys(body.lastEvents), ['example-0a1b2c3d']);
+        assert.equal(body.lastEvents['example-0a1b2c3d'].seq, 2);
+        assert.equal(body.lastEvents['example-0a1b2c3d'].taskId, 'T-43');
+    });
+});
+
 test('an unknown status schema version is a visible error and its data is not used', async () => {
     const status = { ...fixture('status-v1.json'), schemaVersion: 2 };
     await withConsole({ sources: fakeSources({ status }) }, async ({ url }) => {
@@ -62,6 +78,7 @@ test('one factory shows its event log read state, gaps and replayed statuses', a
         assert.deepEqual(body.events.gaps, [{ kind: 'missing', afterSeq: 2, beforeSeq: 5, missing: 2 }]);
         assert.equal(body.events.lastSeq, 6);
         assert.deepEqual(body.events.replayedStatuses, { 'T-42': 'awaiting-review', 'T-43': 'running' });
+        assert.deepEqual(body.history.map((entry) => [entry.taskId, entry.status]), [['T-43', 'running'], ['T-42', 'awaiting-review']]);
         assert.equal((await getJson(url('/api/factories/nope-00000000'))).status, 404);
     });
 });

@@ -1,0 +1,61 @@
+// Hash routes. A screen registers itself as one module in ./screens that exports
+// `route = { name, pattern, component }`; main.jsx collects them, so adding a
+// screen never edits another screen's line. A pattern is literal segments and
+// `:name` parameters: '/factory/:projectId/task/:taskId/conversation'.
+
+export function compileRoute({ name, pattern, component }) {
+    if (typeof name !== 'string' || !name || typeof pattern !== 'string' || !pattern.startsWith('/')) {
+        throw new Error(`A route needs a name and a pattern that starts with '/': ${JSON.stringify({ name, pattern })}.`);
+    }
+    const segments = pattern.split('/').filter(Boolean);
+    return { name, pattern, component, segments, literals: segments.filter((segment) => !segment.startsWith(':')).length };
+}
+
+// Literal segments win over parameters, so '/factory/:id' never takes '/factory/x/task/y/conversation'.
+// Two patterns that differ only in parameter names ('/factory/:a', '/factory/:b') match the
+// same hashes, so they are the same route.
+export function buildTable(routes) {
+    const table = routes.map(compileRoute).sort((a, b) => b.literals - a.literals || a.segments.length - b.segments.length);
+    const seen = new Map();
+    for (const route of table) {
+        const shape = '/' + route.segments.map((segment) => (segment.startsWith(':') ? ':' : segment)).join('/');
+        if (seen.has(shape)) throw new Error(`Two screens register the route '${route.pattern}'${seen.get(shape) === route.pattern ? '' : ` (also '${seen.get(shape)}')`}.`);
+        seen.set(shape, route.pattern);
+    }
+    return table;
+}
+
+function decode(segment) {
+    try { return decodeURIComponent(segment); } catch { return null; }
+}
+
+// { route, params, query } for a location hash, or null when no screen has it.
+export function matchRoute(table, hash) {
+    const text = String(hash ?? '').replace(/^#/, '') || '/';
+    const mark = text.indexOf('?');
+    const pathPart = mark < 0 ? text : text.slice(0, mark);
+    const query = Object.fromEntries(new URLSearchParams(mark < 0 ? '' : text.slice(mark + 1)));
+    const parts = pathPart.split('/').filter(Boolean).map(decode);
+    if (parts.some((part) => part === null || part === '')) return null;
+    for (const route of table) {
+        if (route.segments.length !== parts.length) continue;
+        const params = {};
+        const matched = route.segments.every((segment, index) => {
+            if (segment.startsWith(':')) { params[segment.slice(1)] = parts[index]; return true; }
+            return segment === parts[index];
+        });
+        if (matched) return { route, params, query };
+    }
+    return null;
+}
+
+const id = (value) => encodeURIComponent(String(value));
+
+// The links every screen may use, also to screens other tasks register.
+export const paths = {
+    overview: () => '#/',
+    factory: (projectId) => `#/factory/${id(projectId)}`,
+    conversation: (projectId, taskId) => `#/factory/${id(projectId)}/task/${id(taskId)}/conversation`,
+    inbox: (projectId, taskId) => (projectId && taskId ? `#/inbox?task=${id(projectId)}/${id(taskId)}` : '#/inbox'),
+    metrics: () => '#/metrics',
+};

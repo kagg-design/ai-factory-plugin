@@ -1,0 +1,10 @@
+import { useEventsVersion } from '../live.js';
+import FactoryDetail from '../pages/FactoryDetail.jsx';
+import { paths } from '../routes.js';
+
+function Factory({ live, params, navigate }) {
+    const eventsVersion = useEventsVersion(live, params.projectId);
+    return <FactoryDetail key={params.projectId} projectId={params.projectId} status={live.status} readState={live.readStates[params.projectId]} eventsVersion={eventsVersion} onBack={() => navigate(paths.overview())} />;
+}
+
+export const route = { name: 'factory', pattern: '/factory/:projectId', component: Factory };

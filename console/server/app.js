@@ -58,7 +58,7 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
         if (parts[0] === 'health' && parts.length === 1) return send(response, 200, { ok: true, instanceId, pid: process.pid, port, host, startedAt, version });
         if (parts[0] === 'stream' && parts.length === 1) return hub.subscribe(request, response);
         if (parts[0] !== 'factories') return notFound(response);
-        if (parts.length === 1) return send(response, 200, await readModel.getStatus());
+        if (parts.length === 1) return send(response, 200, await readModel.getOverview());
         const [, projectId, section, taskId, leaf] = parts;
         if (parts.length === 2) {
             const factory = await readModel.getFactory(projectId);

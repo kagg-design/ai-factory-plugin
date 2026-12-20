@@ -33,6 +33,45 @@ test('a changed state file triggers a status read no sooner than the minimum int
     assert.throws(() => resolveConfig([], { CLAUDE_FACTORY_CONSOLE_STATUS_MIN_MS: '10' }), /at least 250 ms/);
 });
 
+test('new events are read while a slow status read is still running', async () => {
+    const sources = fakeSources({ probe: probeWith('s0') });
+    const model = new ReadModel({ sources, statusFloorMs: 60_000, statusChangeMinMs: 0, now: () => 0 });
+    await model.tick();
+    const readStatus = sources.readStatus;
+    let finish;
+    sources.readStatus = async () => { await new Promise((resolve) => { finish = resolve; }); return readStatus(); };
+    sources.state.probe = { projects: { 'example-0a1b2c3d': { state: 's1', events: 'e2' } }, homes: {} };
+    const eventReads = () => sources.calls.filter(([name, , taskId]) => name === 'events' && taskId === '').length;
+    const before = eventReads();
+    const tick = model.tick();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(eventReads(), before + 1, 'the changed log was read before the status read finished');
+    assert.ok(finish, 'the status read is in flight');
+    finish();
+    await tick;
+});
+
+test('a status read that fails during the event reads is not an unhandled rejection', async () => {
+    const sources = fakeSources({ probe: probeWith('s0') });
+    const model = new ReadModel({ sources, statusFloorMs: 60_000, statusChangeMinMs: 0, now: () => 0 });
+    await model.tick();
+    const readEvents = sources.readEvents;
+    sources.readEvents = async (options) => { await new Promise((resolve) => setTimeout(resolve, 30)); return readEvents(options); };
+    sources.state.probe = { projects: { 'example-0a1b2c3d': { state: 's1', events: 'e2' } }, homes: {} };
+    sources.state.status = { schemaVersion: 1, generatedAt: '2026-12-17T15:30:00Z', machine: {}, projects: [] };
+    model.on('status', () => { throw new Error('listener failed'); });
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+        await assert.rejects(model.tick(), /listener failed/, 'the failure still reaches the tick');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    } finally {
+        process.off('unhandledRejection', onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
+
 test('concurrent conversation reads share one reconciliation', async () => {
     const sources = fakeSources();
     let finish;

@@ -5,7 +5,7 @@
 import { EventEmitter } from 'node:events';
 import {
     checkStatusDocument, conversationProblems, findSequenceGaps, gapsWithin,
-    isTaskId, lastSequence, projectDataPath, statusFingerprint,
+    isTaskId, lastSequence, projectDataPath, statusFingerprint, summarizeTasks,
 } from './contracts.js';
 
 const sourceError = (kind, error) => ({ kind, message: String(error?.message ?? error) });
@@ -65,6 +65,18 @@ export class ReadModel extends EventEmitter {
         return this.refreshStatus();
     }
 
+    // The status snapshot and the newest event of every factory whose log was read,
+    // so the overview shows it without one factory read per card.
+    async getOverview() {
+        const snapshot = await this.getStatus();
+        const lastEvents = {};
+        for (const project of snapshot.document?.projects ?? []) {
+            const entry = this.projects.get(project?.projectId);
+            if (entry) lastEvents[project.projectId] = entry.events.at(-1) ?? null;
+        }
+        return { ...snapshot, lastEvents };
+    }
+
     async findProject(projectId) {
         const snapshot = await this.getStatus();
         const project = (snapshot.document?.projects ?? []).find((entry) => entry?.projectId === projectId) ?? null;
@@ -96,7 +108,7 @@ export class ReadModel extends EventEmitter {
         const state = readState(entry);
         const stable = (value) => JSON.stringify({ ...value, readAt: null });
         if (added.length || !previous || stable(readState(previous)) !== stable(state)) {
-            this.emit('events', { projectId: project.projectId, events: added, readState: state, baseline: !previous });
+            this.emit('events', { projectId: project.projectId, events: added, readState: state, baseline: !previous, lastEvent: entry.events.at(-1) ?? null });
         }
         return entry;
     }
@@ -113,6 +125,7 @@ export class ReadModel extends EventEmitter {
             status: { fetchedAt: snapshot.fetchedAt, stale: snapshot.stale, error: snapshot.error },
             project,
             events: { ...readState(entry), replayedStatuses: entry.replayedStatuses, recent: entry.events.slice(-50) },
+            history: summarizeTasks(entry.events),
         };
     }
 
@@ -212,11 +225,22 @@ export class ReadModel extends EventEmitter {
         if (!before || !probe || JSON.stringify(before.homes) !== JSON.stringify(probe.homes) ||
             targets.some((target) => stateChanged(target.projectId))) this.statusDirty = true;
         const sinceRead = this.status.fetchedAt === null ? Infinity : this.now() - this.status.fetchedAt;
-        if (sinceRead >= this.statusFloorMs || (this.statusDirty && sinceRead >= this.statusChangeMinMs)) await this.refreshStatus();
+        const statusDue = sinceRead >= this.statusFloorMs || (this.statusDirty && sinceRead >= this.statusChangeMinMs);
+        // A status read can take seconds of pwsh time; new events do not wait behind it.
+        const statusRead = statusDue ? this.refreshStatus() : null;
+        // Awaited only after the event reads; a rejection before then is not unhandled,
+        // and still reaches the tick's own catch through the await below.
+        statusRead?.catch(() => {});
+        const eventsChanged = (project) => !this.projects.has(project.projectId) || !before || !probe ||
+            before.projects?.[project.projectId]?.events !== probe.projects?.[project.projectId]?.events;
         for (const project of this.status.document?.projects ?? []) {
-            const eventsChanged = !this.projects.has(project.projectId) || !before || !probe ||
-                before.projects?.[project.projectId]?.events !== probe.projects?.[project.projectId]?.events;
-            if (eventsChanged) await this.readProjectEvents(project);
+            if (eventsChanged(project)) await this.readProjectEvents(project);
+        }
+        if (!statusRead) return;
+        await statusRead;
+        // A factory the status read just found gets its first event read now.
+        for (const project of this.status.document?.projects ?? []) {
+            if (!this.projects.has(project.projectId)) await this.readProjectEvents(project);
         }
     }
 

@@ -124,3 +124,29 @@ export function conversationProblems(conversation) {
     }
     return problems;
 }
+
+// One entry per task in an event log, newest activity first: the status the
+// task.* events replay to (`removed` for task.removed), the last event and
+// when the task was first and last seen. The status document lists unfinished
+// tasks only, so this is where finished tasks and a task the status read has
+// not caught up with come from.
+export function summarizeTasks(events, limit = 100) {
+    const tasks = new Map();
+    for (const event of events ?? []) {
+        if (!isTaskId(event?.taskId)) continue;
+        const at = Date.parse(event.ts);
+        const entry = tasks.get(event.taskId) ?? { taskId: event.taskId, status: null, lastType: null, firstAt: null, lastAt: null, lastSeq: null, count: 0 };
+        entry.count++;
+        if (typeof event.type === 'string' && event.type.startsWith('task.')) {
+            entry.status = event.type === 'task.removed' ? 'removed' : (event.toStatus ?? entry.status);
+        }
+        if (Number.isInteger(event.seq)) entry.lastSeq = Math.max(entry.lastSeq ?? event.seq, event.seq);
+        if (!Number.isNaN(at)) {
+            if (entry.firstAt === null || at < Date.parse(entry.firstAt)) entry.firstAt = event.ts;
+            if (entry.lastAt === null || at >= Date.parse(entry.lastAt)) { entry.lastAt = event.ts; entry.lastType = event.type ?? null; }
+        }
+        tasks.set(event.taskId, entry);
+    }
+    const time = (entry) => (entry.lastAt === null ? -Infinity : Date.parse(entry.lastAt));
+    return [...tasks.values()].sort((a, b) => time(b) - time(a) || (b.lastSeq ?? -1) - (a.lastSeq ?? -1)).slice(0, limit);
+}

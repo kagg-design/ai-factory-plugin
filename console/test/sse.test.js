@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
+import { PROBE_INTERVAL_MS, STATUS_CHANGE_MIN_MS } from '../server/config.js';
 import { SseHub } from '../server/sse.js';
 import { event, fakeSources, startConsole } from './helpers.js';
 
@@ -14,6 +15,7 @@ function readStream(port, { lastEventId, count = 1, timeoutMs = 5000 } = {}) {
         const request = http.get({ host: '127.0.0.1', port, path: '/api/stream', headers }, (response) => {
             let buffer = '';
             response.setEncoding('utf8');
+            response.on('end', () => { clearTimeout(timer); resolve(messages); });
             response.on('data', (chunk) => {
                 buffer += chunk;
                 let end;
@@ -56,7 +58,9 @@ test('status changes and new events reach a subscriber without a reload', async 
         const initial = await first;
         const status = initial.find((message) => message.type === 'status');
         assert.equal(status.data.document.projects[0].state, 'running');
-        assert.ok(initial.some((message) => message.type === 'events' && message.data.baseline), 'the first read of a log is a baseline');
+        const baseline = initial.find((message) => message.type === 'events' && message.data.baseline);
+        assert.ok(baseline, 'the first read of a log is a baseline');
+        assert.equal(baseline.data.lastEvent.seq, 1, 'a baseline still names the newest event');
 
         const next = readStream(consoleApp.port, { lastEventId: initial.at(-1).id, count: 2 });
         await wait(100);
@@ -69,9 +73,39 @@ test('status changes and new events reach a subscriber without a reload', async 
         const eventPush = pushed.find((message) => message.type === 'events');
         assert.deepEqual(eventPush.data.events.map((item) => item.seq), [2]);
         assert.equal(eventPush.data.readState.lastSeq, 2);
+        assert.equal(eventPush.data.lastEvent.seq, 2);
         assert.ok(pushed.every((message) => message.type === 'hello' || /^run1-\d+$/.test(message.id)));
     } finally {
         await consoleApp.close();
+    }
+});
+
+test('a new task event reaches a subscriber within the status throttle window', { timeout: 15_000 }, async () => {
+    const events = { [EXAMPLE_DATA]: { complete: true, passes: 1, events: [event(1, 'T-42', 'task.queued', { toStatus: 'queued' })] } };
+    const probe = (n) => ({ projects: { 'example-0a1b2c3d': { state: `s${n}`, events: `e${n}` } }, homes: { 'C:\\FactoryRuntime': 'a' } });
+    const sources = fakeSources({ events, probe: probe(1) });
+    // The shipped intervals: a probe every 2 s, a change-driven status read at most every 20 s.
+    const consoleApp = await startConsole({ sources, readModelOptions: { probeIntervalMs: PROBE_INTERVAL_MS, statusChangeMinMs: STATUS_CHANGE_MIN_MS, statusFloorMs: 60_000 } });
+    // A page that stays open keeps polling on its timer; a new connection would start an immediate tick.
+    let open = null;
+    try {
+        open = readStream(consoleApp.port, { count: 99, timeoutMs: 8_000 }).catch(() => null);
+        const initial = await readStream(consoleApp.port, { count: 4 });
+        await wait(300);
+        const statusReads = sources.calls.filter(([name]) => name === 'status').length;
+        const next = readStream(consoleApp.port, { lastEventId: initial.at(-1).id, count: 1, timeoutMs: 5_000 });
+        const written = Date.now();
+        events[EXAMPLE_DATA].events.push(event(2, 'T-44', 'task.queued', { toStatus: 'queued' }));
+        sources.state.probe = probe(2);
+        const pushed = (await next).find((message) => message.type === 'events');
+        const elapsed = Date.now() - written;
+        assert.deepEqual(pushed.data.events.map((item) => item.taskId), ['T-44']);
+        assert.ok(elapsed <= 5_000, `the event arrived after ${elapsed} ms`);
+        assert.equal(sources.calls.filter(([name]) => name === 'status').length, statusReads, 'the status throttle still holds the status read back');
+        assert.ok(STATUS_CHANGE_MIN_MS > elapsed);
+    } finally {
+        await consoleApp.close();
+        await open;
     }
 });
 

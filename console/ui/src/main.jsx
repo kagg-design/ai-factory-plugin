@@ -1,43 +1,57 @@
-import { StrictMode, useEffect, useState } from 'react';
+import { StrictMode, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { Card, SecondaryButton } from './components/base.jsx';
+import GapBanner from './components/GapBanner.jsx';
 import Header from './components/Header.jsx';
 import { useLiveConsole } from './live.js';
-import FactoryDetail from './pages/FactoryDetail.jsx';
-import FactoryList from './pages/FactoryList.jsx';
+import { buildTable, matchRoute, paths } from './routes.js';
 import './styles/app.css';
 
-// Routes live in the hash (#/factory/<id>), so the service serves one page for every path.
-function useRoute() {
-    const read = () => {
-        const match = /^#\/factory\/([^/]+)$/.exec(window.location.hash);
-        return match ? { projectId: decodeURIComponent(match[1]) } : { projectId: null };
-    };
-    const [route, setRoute] = useState(read);
+// Every screen is a module in ./screens exporting `route`; see routes.js.
+const TABLE = buildTable(Object.values(import.meta.glob('./screens/*.jsx', { eager: true })).map((module) => module.route).filter(Boolean));
+
+function useHash() {
+    const [hash, setHash] = useState(() => window.location.hash);
     useEffect(() => {
-        const update = () => setRoute(read());
+        const update = () => setHash(window.location.hash);
         window.addEventListener('hashchange', update);
         return () => window.removeEventListener('hashchange', update);
     }, []);
-    return route;
+    return hash;
+}
+
+const navigate = (hash) => { window.location.hash = hash; };
+
+// While the stream is down the page keeps what it last received, and says so.
+function StaleNotice({ connection, lastMessageAt }) {
+    if (connection === 'live' || lastMessageAt === null) return null;
+    return (
+        <GapBanner tone="caution" title="Not live: the page may be out of date" testId="stream-stale">
+            The live stream is disconnected; the last update arrived at {new Date(lastMessageAt).toLocaleTimeString()}. Reconnecting...
+        </GapBanner>
+    );
+}
+
+function Unknown() {
+    return (
+        <Card className="space-y-3 p-4" data-testid="unknown-route">
+            <p className="text-sm text-muted-foreground">This screen is not part of this console version.</p>
+            <SecondaryButton onClick={() => navigate(paths.overview())}>Factories</SecondaryButton>
+        </Card>
+    );
 }
 
 function App() {
     const live = useLiveConsole();
-    const route = useRoute();
-    const [eventsVersion, setEventsVersion] = useState(0);
-    const { onEvents } = live;
-    useEffect(() => onEvents((change) => {
-        if (change.projectId === route.projectId) setEventsVersion((value) => value + 1);
-    }), [onEvents, route.projectId]);
-    const go = (projectId) => { window.location.hash = projectId ? `#/factory/${encodeURIComponent(projectId)}` : '#/'; };
-
+    const hash = useHash();
+    const match = useMemo(() => matchRoute(TABLE, hash), [hash]);
+    const Screen = match?.route.component ?? Unknown;
     return (
         <div className="flex min-h-screen flex-col bg-app-background">
-            <Header connection={live.connection} onHome={() => go(null)} />
-            <main className="mx-auto w-full max-w-3xl flex-1 px-4 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-6">
-                {route.projectId
-                    ? <FactoryDetail projectId={route.projectId} status={live.status} readState={live.readStates[route.projectId]} eventsVersion={eventsVersion} onBack={() => go(null)} />
-                    : <FactoryList status={live.status} loadError={live.loadError} readStates={live.readStates} onOpen={go} />}
+            <Header connection={live.connection} onHome={() => navigate(paths.overview())} />
+            <main className="mx-auto w-full max-w-3xl flex-1 space-y-4 px-4 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-6">
+                <StaleNotice connection={live.connection} lastMessageAt={live.lastMessageAt} />
+                <Screen key={match?.route.name ?? 'unknown'} live={live} params={match?.params ?? {}} query={match?.query ?? {}} navigate={navigate} />
             </main>
         </div>
     );
