@@ -31,9 +31,31 @@ try {
     $ownsTick = $tickMutex.WaitOne(0)
     if (-not $ownsTick) { throw 'Could not hold the fixture tick mutex.' }
 
-    $started = & pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start -IntervalSeconds 2 @schedulerArguments |
-        ConvertFrom-Json -DateKind String
-    if ($LASTEXITCODE -ne 0 -or -not $started.started) { throw 'The fixture scheduler did not start.' }
+    # Keep state.json exclusively open past the normal six read attempts.
+    # Start the delay at context initialization, independent of pwsh launch time.
+    $ownerPath = Join-Path $context.projectData 'factory-lock-owner.json'
+    $ledgerHandle = [IO.File]::Open($context.statePath, 'Open', 'Read', 'None')
+    $release = $null
+    try {
+        $release = Start-ThreadJob -ArgumentList $ledgerHandle, $ownerPath -ScriptBlock {
+            param($Handle, $OwnerPath)
+            try {
+                $deadline = [DateTime]::UtcNow.AddSeconds(30)
+                while (-not [IO.File]::Exists($OwnerPath)) {
+                    if ([DateTime]::UtcNow -ge $deadline) { throw 'Scheduler did not enter context initialization.' }
+                    Start-Sleep -Milliseconds 10
+                }
+                Start-Sleep -Milliseconds 650
+            } finally { $Handle.Dispose() }
+        }
+        $started = & pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start -IntervalSeconds 2 @schedulerArguments |
+            ConvertFrom-Json -DateKind String
+        if ($LASTEXITCODE -ne 0 -or -not $started.started) { throw 'The fixture scheduler did not start under state file contention.' }
+        Receive-Job $release -Wait -ErrorAction Stop
+    } finally {
+        $ledgerHandle.Dispose()
+        if ($null -ne $release) { Remove-Job $release -Force }
+    }
     $stdoutPath = $started.scheduler.stdoutPath
     $stderrPath = $started.scheduler.stderrPath
 

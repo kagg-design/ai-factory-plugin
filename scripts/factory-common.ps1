@@ -352,6 +352,34 @@ function Read-FactoryJson {
     }
 }
 
+function Read-FactoryStateJson {
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$WaitIfBusy)
+
+    if (-not $WaitIfBusy) { return Read-FactoryJson -Path $Path }
+
+    # Scheduler startup has no resident loop to retry a skipped read. Keep
+    # the normal JSON retries, then back off only for this file's busy signal.
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $delay = 50
+    $options = @{}
+    while ($true) {
+        try { return Read-FactoryJson -Path $fullPath @options }
+        catch {
+            if ($_.Exception.Data['FactoryJsonBusyPath'] -cne $fullPath) { throw }
+            $remaining = 3000 - [int]$clock.ElapsedMilliseconds
+            if ($remaining -le 0) {
+                $timeout = [TimeoutException]::new("Factory state file '$fullPath' remained busy for 3 seconds.", $_.Exception)
+                $timeout.Data['FactoryJsonBusyPath'] = $fullPath
+                throw $timeout
+            }
+            Start-Sleep -Milliseconds ([Math]::Min($delay, $remaining))
+            $delay = [Math]::Min(250, $delay * 2)
+            $options.RetryCount = 1
+        }
+    }
+}
+
 function Compact-FactoryLegacyDependencyErrors {
     param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][string]$StatePath)
 

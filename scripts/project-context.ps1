@@ -1,7 +1,8 @@
 #requires -Version 7.6
 param(
     [string]$Repository = ".",
-    [switch]$Initialize
+    [switch]$Initialize,
+    [switch]$WaitForBusyState
 )
 
 $ErrorActionPreference = "Stop"
@@ -88,7 +89,7 @@ if ($Initialize) {
             $state = Read-FactoryJson -Path (Join-Path $pluginRoot "resources\state.template.json")
             Write-FactoryJsonAtomic -Path $statePath -Value $state
         } else {
-            $state = Read-FactoryJson -Path $statePath
+            $state = Read-FactoryStateJson -Path $statePath -WaitIfBusy:$WaitForBusyState
             $stateBefore = $state | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 100 -Compress
             $stateDefaults = Read-FactoryJson -Path (Join-Path $pluginRoot "resources\state.template.json")
             Add-MissingFactoryProperties -Target $state -Defaults $stateDefaults
