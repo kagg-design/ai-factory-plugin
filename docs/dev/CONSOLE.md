@@ -9,8 +9,9 @@ nothing for them.
 It has the service, its read API and live stream, the factories overview,
 the factory screen with its tasks by state, the metrics page, and the gap,
 error and disconnection banners. The conversation screens, answers, GO and
-the inbox are separate work. Access from a phone is not part
-of it either: the service accepts direct requests from this machine only.
+the inbox are separate work. The service accepts direct requests from this
+machine, and, when the owner sets it up, requests from their own phone
+through `tailscale serve`: see [CONSOLE-PHONE.md](CONSOLE-PHONE.md).
 
 ## Requirements
 
@@ -29,6 +30,7 @@ factory console stop [--json]
 factory console status [--json]
 factory console install [--port N]
 factory console uninstall
+factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]
 ```
 
 | Command | Behavior |
@@ -38,6 +40,7 @@ factory console uninstall
 | `status` | `running` or `stopped`, the PID, the port, the URL, the start time and whether autostart is installed. `--json` prints the same as one document. |
 | `install` | Registers the logon task below; run it again to change the port. |
 | `uninstall` | Removes the logon task. A running console keeps running until `stop`. |
+| `tailscale` | Phone access: the owner login, the ts.net name and the path secret, and the `tailscale serve` command to run ([CONSOLE-PHONE.md](CONSOLE-PHONE.md)). |
 
 The default port is **47800**. `CLAUDE_FACTORY_CONSOLE_PORT` changes the
 default, and `--port` overrides both. The port must be 1024 to 65535. The
@@ -50,11 +53,17 @@ address.
 { "schemaVersion": 1, "state": "running", "pid": 4242, "port": 47800,
   "url": "http://127.0.0.1:47800/", "startedAt": "2026-12-19T20:10:55.9338454Z",
   "healthy": true, "stale": false, "logPath": "...\\console\\console.log",
+  "tailscale": { "configured": true, "invalid": false, "ownerLogin": "you@example.test",
+    "host": "<machine>.<tailnet>.ts.net", "url": "https://<machine>.<tailnet>.ts.net/",
+    "live": { "configured": true, "blocked": null, "serving": true, "funnel": false } },
   "autostart": { "installed": true, "taskName": "AI Factory Console", "state": "Ready" } }
 ```
 
 `healthy` is `false` while the process runs but does not answer. `stale` is
 `true` when a record names a process that is gone or is another program.
+`tailscale.live` is what the running console reports; `blocked` names why
+proxied requests are refused, or is `null` when phone access works. The text
+status prints `Tailscale:`, `Funnel:` and `Phone access:` lines.
 
 ### Files
 
@@ -66,6 +75,7 @@ overrides the directory):
 | --- | --- |
 | `console.json` | PID, process start time, port, instance ID and the shutdown token of the running service. |
 | `console.log` | The service log, rotated at 1 MiB to `console.log.1`. Startup failures are written here too. |
+| `tailscale.json` | Phone access: owner login, ts.net name and path secret. Readable by the current Windows account only; kept across restarts. |
 
 A PID counts only while a `node` process with the recorded start time runs,
 so a reused PID is never taken for the console and never ended. `start` and
@@ -94,7 +104,8 @@ browser ──HTTP/SSE──▶ console/server (Node, 127.0.0.1 only)
 | `scripts/console-bridge.ps1` | The read bridge: one JSON request per line on stdin, one answer per line on stdout. The console runs two, one for metrics. |
 | `console/server/main.js` | Entry point. |
 | `console/server/app.js` | HTTP routes, static files, security headers. |
-| `console/server/identity.js` | The request identity hook. |
+| `console/server/identity.js` | The request identity hook and the direct loopback resolver. |
+| `console/server/tailscale.js`, `tailscale-state.js`, `tailscale-proof.js` | Phone access: the resolver, the Tailscale state monitor and the per-connection proof. |
 | `console/server/read-model.js` | Caches, change polling and the `status` and `events` notifications. |
 | `console/server/contracts.js` | Schema check, sequence gaps and session problems. |
 | `console/server/sources.js` | The child processes and the bridge client. |
@@ -197,7 +208,7 @@ All routes answer JSON with `Cache-Control: no-store`. Errors have the form
 
 | Route | Answer |
 | --- | --- |
-| `GET /api/health` | `ok`, `instanceId`, `pid`, `port`, `host`, `startedAt`, `version`. |
+| `GET /api/health` | `ok`, `instanceId`, `pid`, `port`, `host`, `startedAt`, `version`, `tailscale` (phone access state, never the secret). |
 | `GET /api/factories` | `{ fetchedAt, stale, error, document, lastEvents }`: the status document of every factory, or `null` with an error. `lastEvents` maps the `projectId` of each factory whose event log the service has already read to its newest event, or `null` for an empty log; this request reads no event log itself. |
 | `GET /api/factories/<projectId>` | `{ status, project, events, history }`. `events` has `complete`, `passes`, `gaps`, `error`, `count`, `lastSeq`, `readAt`, `replayedStatuses` and the 50 most recent events. `history` has one entry per task of the event log, newest activity first, at most 100: `taskId`, `status` (replayed from its `task.*` events, `removed` after `task.removed`), `lastType`, `firstAt`, `lastAt`, `lastSeq`, `count`. 404 when the factory is not in the status document. |
 | `GET /api/factories/<projectId>/tasks/<taskId>/events` | `events`, `complete`, `passes`, `error`, `replayedStatus`, `projectComplete`, `projectGaps`, `gapsInTaskRange`. |
@@ -260,18 +271,21 @@ seconds keeps the connection open.
 - **Loopback is not authentication.** Any local account or process on this
   machine can reach `127.0.0.1:<port>` and read factory status and transcript
   text through the API. Only the shutdown route needs the token.
-- **Hook for phone access.** The phone access task adds a resolver before the
-  loopback resolver that accepts a proxied request only when its
-  `Tailscale-User-Login` header equals the configured owner, and keeps direct
-  `127.0.0.1` requests. Because a local process could send the same header,
-  that task also needs a per-start secret or an equivalent proof that the
-  request came through the configured proxy, plus its own `Origin` check for
-  the proxied host name. The console contains no Cloudflare, Funnel or DNS
+- **Phone access.** With `tailscale.json` present, a resolver before the
+  loopback one accepts a request proxied by `tailscale serve` only with the
+  path secret, a `Tailscale-User-Login` equal to the configured owner, the
+  ts.net `Host` and `Origin`, no Funnel, a requester other than this machine,
+  and a TCP connection owned by the Tailscale service process; everything
+  else with a Tailscale header is refused. The checks, their cost and their
+  limits are in [CONSOLE-PHONE.md](CONSOLE-PHONE.md). That identity has no
+  more rights than the local one: the shutdown route accepts local requests
+  only. The console never enables Funnel and contains no Cloudflare or DNS
   code.
 - Pages are served with a strict Content Security Policy (`'self'` only), no
   framing and no referrer. The page loads nothing from other hosts: no fonts,
   no scripts and no telemetry. The service makes no network call other than
-  answering local requests.
+  answering local requests; with phone access it also runs `tailscale`,
+  `sc.exe` and `netstat.exe` as described there.
 - The shutdown token is random per start, kept in `console.json` and passed to
   the service in its environment, never on its command line.
 
@@ -392,7 +406,10 @@ The build fails while the lock file holds any host but the npm registry.
 
 - `console/test/*.test.js` (`npm test`, Node's built-in runner): the
   `127.0.0.1`-only bind, Host, cross-site `Origin`/`Sec-Fetch-Site` and proxy
-  refusals and the identity hook; task IDs that could bind as a parameter and
+  refusals and the identity hook; phone access (a missing, foreign or forged
+  login, a wrong `Host`, a cross-site `Origin`, Funnel, a request from this
+  machine, the owner with proof, and direct loopback unchanged), the serve
+  configuration reader and the per-connection proof; task IDs that could bind as a parameter and
   unknown tasks, which start no child process; the minimum interval between
   change-driven status reads, one shared reconciliation per factory and a
   child killed on timeout; the API
@@ -415,7 +432,8 @@ The build fails while the lock file holds any host but the npm registry.
 - `tests/console.tests.ps1` (run by `tests/run-tests.ps1`): start, stop and
   status idempotency, the loopback listener, the token kept out of status,
   dead and reused PIDs, a corrupt record, an abandoned lock, a busy port,
-  argument errors, the logon task with the Task Scheduler mocked, and the Node
+  argument errors, `factory console tailscale` and the phone access status,
+  the logon task with the Task Scheduler mocked, and the Node
   tests.
 
 ## Troubleshooting
@@ -430,6 +448,7 @@ The build fails while the lock file holds any host but the npm registry.
 | Event gaps or an incomplete read | The factory lost events or a segment is missing; see [FACTORY-EVENT-LOG.md](FACTORY-EVENT-LOG.md). The console only reports them. |
 | Sessions are missing or rejected | See [SESSION-INDEX.md](SESSION-INDEX.md); the reasons are those of `factory sessions`. |
 | `Request refused (cross-site)` or `(origin)` | The page was opened from a link on another site, or another page called the API. Open `http://127.0.0.1:<port>/` from the address bar or a bookmark. |
+| The phone gets `Request refused (...)` | See the table in [CONSOLE-PHONE.md](CONSOLE-PHONE.md#troubleshooting). |
 | A task's conversation answers 404 | Only tasks in the status document (unfinished tasks) have a conversation route; read a finished task with `factory sessions <task-id>`. |
 | The page is not live | The header shows Reconnecting while the stream is down; the browser retries every 3 seconds and replays what it missed. |
 | The console does not start at logon | `factory console status` shows whether autostart is installed; Task Scheduler shows the last run result of AI Factory Console. |

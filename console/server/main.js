@@ -4,10 +4,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createConsoleApp } from './app.js';
-import { resolveConfig, STATIC_DIR } from './config.js';
+import { loadTailscaleConfig, resolveConfig, STATIC_DIR } from './config.js';
+import { directLoopbackResolver } from './identity.js';
 import { ReadModel } from './read-model.js';
 import { createCliSources } from './sources.js';
 import { SseHub } from './sse.js';
+import { createPhoneAccess } from './tailscale.js';
 
 const LOG_LIMIT = 1024 * 1024;
 
@@ -41,11 +43,26 @@ async function main() {
     readModel.on('status', (snapshot) => hub.publish('status', snapshot));
     readModel.on('events', (change) => hub.publish('events', change));
 
+    // Phone access: an invalid tailscale.json leaves it off, reported in /api/health.
+    let phone = null;
+    let phoneState = () => ({ configured: false });
+    try {
+        const tailscale = loadTailscaleConfig(config.tailscaleFile);
+        if (tailscale) {
+            phone = createPhoneAccess({ config: tailscale, port: config.port, log });
+            phoneState = phone.state;
+        }
+    } catch (error) {
+        log(`phone access is off: ${error.message}`);
+        phoneState = () => ({ configured: true, blocked: 'configuration', error: 'tailscale-json' });
+    }
+
     let stopping = false;
     async function stop(reason) {
         if (stopping) return;
         stopping = true;
         log(`console stopping (${reason})`);
+        phone?.close();
         await readModel.close();
         sources.close();
         await app.close();
@@ -55,10 +72,16 @@ async function main() {
     const app = createConsoleApp({
         port: config.port, readModel, hub, staticDir: STATIC_DIR, token: config.token,
         instanceId: config.instanceId, version: readVersion(config.pluginRoot), log,
+        identityResolvers: phone ? [phone.resolver, directLoopbackResolver] : undefined,
+        onConnection: phone?.onConnection, tailscaleState: phoneState,
         onShutdown: () => setImmediate(() => stop('shutdown request')),
     });
     await app.listen();
     log(`console listening on http://127.0.0.1:${config.port}/ (pid ${process.pid}, instance ${config.instanceId})`);
+    if (phone) {
+        phone.start();
+        log(`phone access configured for ${phoneState().ownerLogin} at https://${phoneState().host}/`);
+    }
     for (const signal of ['SIGINT', 'SIGTERM', 'SIGBREAK']) process.on(signal, () => stop(signal));
 }
 

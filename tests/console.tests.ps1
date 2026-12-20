@@ -16,7 +16,7 @@ function Get-FreePort {
 }
 
 $saved = @{}
-foreach ($name in @('CLAUDE_FACTORY_CONSOLE_HOME', 'CLAUDE_FACTORY_HOME', 'CLAUDE_FACTORY_CONSOLE_PORT', 'CLAUDE_FACTORY_CONSOLE_TASK_NAME')) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+foreach ($name in @('CLAUDE_FACTORY_CONSOLE_HOME', 'CLAUDE_FACTORY_HOME', 'CLAUDE_FACTORY_CONSOLE_PORT', 'CLAUDE_FACTORY_CONSOLE_TASK_NAME', 'CLAUDE_FACTORY_TAILSCALE')) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
 $root = Join-Path ([IO.Path]::GetTempPath()) "factory-console-$([Guid]::NewGuid().ToString('N'))"
 $env:CLAUDE_FACTORY_HOME = Join-Path $root 'runtime'
 $env:CLAUDE_FACTORY_CONSOLE_HOME = Join-Path $root 'console'
@@ -90,7 +90,58 @@ try {
         Assert-Console ((Get-FactoryConsoleStatus).state -eq 'stopped') 'a failed start leaves the console stopped'
     } finally { $blocker.Stop() }
 
-    foreach ($bad in @(@('restart'), @('status', '--port', '5000'), @('start', '--port', '80'), @('start', '--bogus'))) {
+    # Phone access: tailscale.json, the printed serve command and the status, with no Tailscale installed.
+    Assert-Console ((@(Invoke-FactoryConsoleCommand -Action status) -join "`n") -match 'Tailscale: not configured') 'status says phone access is not configured'
+    $set = Invoke-FactoryConsoleCommand -Action tailscale -Options @('set', ' owner@example.test ', 'Laptop.Tail1234.ts.net.') -PluginRoot $PluginRoot
+    $phone = Get-Content -LiteralPath $paths.tailscale -Raw | ConvertFrom-Json
+    Assert-Console ($phone.ownerLogin -ceq 'owner@example.test' -and $phone.host -ceq 'laptop.tail1234.ts.net' -and $phone.pathSecret -cmatch '^[0-9a-f]{64}$') 'set writes the trimmed owner, the lower-case host and a secret'
+    $serve = "tailscale serve --bg --https=443 http://127.0.0.1:$($env:CLAUDE_FACTORY_CONSOLE_PORT)/$($phone.pathSecret)"
+    Assert-Console (($set -join "`n").Contains($serve)) "set prints the serve command: $($set -join ' ')"
+    Assert-Console ((@(Invoke-FactoryConsoleCommand -Action tailscale -Options @('command')) -join "`n").Contains($serve)) 'command prints the same serve command'
+    if ($IsWindows) {
+        $rules = @((Get-Acl -LiteralPath $paths.tailscale).Access)
+        Assert-Console ($rules.Count -eq 1 -and $rules[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]) -eq [Security.Principal.WindowsIdentity]::GetCurrent().User) 'only the current user can read tailscale.json'
+    }
+    $savedTailscale = $env:CLAUDE_FACTORY_TAILSCALE
+    $env:CLAUDE_FACTORY_TAILSCALE = Join-Path $root 'missing-tailscale.exe'
+    try {
+        $phoneStart = Start-FactoryConsole -PluginRoot $PluginRoot
+        $phoneText = @(Invoke-FactoryConsoleCommand -Action status) -join "`n"
+        Assert-Console ($phoneText -match 'Funnel: unknown' -and $phoneText -match 'Phone access: refused \(serve-state-unknown\)') "an unknown Tailscale state refuses phone access: $phoneText"
+        Assert-Console (-not ((Invoke-FactoryConsoleCommand -Action status -Options @('--json')) -match $phone.pathSecret)) 'the secret stays out of status output'
+        $forged = try { Invoke-WebRequest -Uri "http://127.0.0.1:$($phoneStart.status.port)/$($phone.pathSecret)/api/health" -Headers @{ Host = 'laptop.tail1234.ts.net'; 'Tailscale-User-Login' = 'owner@example.test'; 'X-Forwarded-For' = '100.64.0.7' } -NoProxy -SkipHttpErrorCheck -TimeoutSec 5 } catch { $null }
+        Assert-Console ($null -ne $forged -and $forged.StatusCode -eq 403) 'a proxied request from a local process is refused'
+        Assert-Console ((Invoke-RestMethod -Uri "http://127.0.0.1:$($phoneStart.status.port)/api/health" -NoProxy -TimeoutSec 5).ok) 'direct loopback still works'
+        Assert-Console ((Invoke-FactoryConsoleTailscale -Arguments @('rotate')).restartNeeded) 'a change while running asks for a restart'
+        Assert-Console ((Stop-FactoryConsole).stopped) 'stop the console with phone access'
+    } finally { $env:CLAUDE_FACTORY_TAILSCALE = $savedTailscale }
+    $rotated = Get-Content -LiteralPath $paths.tailscale -Raw | ConvertFrom-Json
+    Assert-Console ($rotated.pathSecret -ne $phone.pathSecret -and $rotated.ownerLogin -ceq $phone.ownerLogin) 'rotate replaces the secret only'
+    Assert-Console ((Invoke-FactoryConsoleTailscale -Arguments @('set', 'other@example.test', 'laptop.tail1234.ts.net')).changed -and (Get-Content -LiteralPath $paths.tailscale -Raw | ConvertFrom-Json).pathSecret -ceq $rotated.pathSecret) 'set keeps the secret'
+    $leftovers = { @(Get-ChildItem -LiteralPath $paths.directory -File -Force | Where-Object { $_.Name -clike 'tailscale.json?*' }).Count }
+    Assert-Console ((& $leftovers) -eq 0) 'no temporary file with the secret is left behind'
+    # Owner-only permissions that cannot be applied (FAT, exFAT, a network share): nothing changes, nothing is left behind.
+    $ownerOnly = ${function:Test-FactoryConsoleOwnerOnlyFile}
+    $before = [IO.File]::ReadAllText($paths.tailscale)
+    try {
+        ${function:Test-FactoryConsoleOwnerOnlyFile} = { param($Stream) $false }
+        $message = try { Invoke-FactoryConsoleTailscale -Arguments @('rotate') | Out-Null; '' } catch { $_.Exception.Message }
+        Assert-Console ($message -match 'readable by your account only') "rotate fails closed when tailscale.json cannot be locked down: $message"
+    } finally { ${function:Test-FactoryConsoleOwnerOnlyFile} = $ownerOnly }
+    Assert-Console ([IO.File]::ReadAllText($paths.tailscale) -ceq $before -and (& $leftovers) -eq 0) 'a refused write keeps tailscale.json and leaves no temporary file'
+    $plain = [IO.File]::Open((Join-Path $root 'inherited.txt'), [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try { Assert-Console (-not (Test-FactoryConsoleOwnerOnlyFile -Stream $plain)) 'a file with inherited permissions is not owner-only' } finally { $plain.Dispose() }
+    foreach ($bad in @(@('set', 'owner', 'laptop.tail1234.ts.net'), @('set', 'owner@example.test', 'laptop.example.com'), @('set', 'a@b'), @('bogus'), @('command', 'x'))) {
+        $threw = $false
+        try { Invoke-FactoryConsoleTailscale -Arguments $bad | Out-Null } catch { $threw = $true }
+        Assert-Console $threw "invalid tailscale arguments are refused: $($bad -join ' ')"
+    }
+    Assert-Console ((Invoke-FactoryConsoleTailscale -Arguments @('clear')).changed -and -not (Test-Path -LiteralPath $paths.tailscale)) 'clear removes phone access'
+    [IO.File]::WriteAllText($paths.tailscale, '{"schemaVersion":1}')
+    Assert-Console ((@(Invoke-FactoryConsoleCommand -Action status) -join ' ') -match 'tailscale\.json is invalid') 'an invalid tailscale.json is reported'
+    Remove-Item -LiteralPath $paths.tailscale -Force
+
+    foreach ($bad in @(@('restart'), @('status', '--port', '5000'), @('start', '--port', '80'), @('start', '--bogus'), @('tailscale', '--port', '5000'))) {
         $threw = $false
         try { Invoke-FactoryConsoleCommand -Action $bad[0] -Options @($bad | Select-Object -Skip 1) | Out-Null } catch { $threw = $true }
         Assert-Console $threw "invalid console arguments are refused: $($bad -join ' ')"
@@ -131,7 +182,7 @@ try {
             Write-Output (@($output | Where-Object { $_ -match '^. (tests|pass|fail) ' }) -join '; ')
         } finally { Pop-Location }
     }
-    Write-Output 'Console checks passed (start/stop/status idempotency, stale PID and lock, 127.0.0.1 bind, logon task, Node tests).'
+    Write-Output 'Console checks passed (start/stop/status idempotency, stale PID and lock, 127.0.0.1 bind, phone access configuration, logon task, Node tests).'
 } finally {
     try { Stop-FactoryConsole | Out-Null } catch { }
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }

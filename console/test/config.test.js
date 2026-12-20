@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFAULT_PORT, parsePort, resolveConfig } from '../server/config.js';
+import { DEFAULT_PORT, loadTailscaleConfig, parseOwnerLogin, parsePort, parseTailnetHost, resolveConfig } from '../server/config.js';
 import { createIdentityMiddleware, isConsoleHost } from '../server/identity.js';
 
 test('the configuration refuses any bind address but 127.0.0.1', () => {
@@ -32,4 +32,23 @@ test('only a direct loopback request naming this console is accepted', () => {
     assert.deepEqual(createIdentityMiddleware({ port: 1, resolvers: [] })(request('127.0.0.1')), { ok: false, reason: 'unidentified' });
     assert.equal(isConsoleHost('LOCALHOST:47800', 47800), true);
     assert.equal(isConsoleHost(undefined, 47800), false);
+});
+
+test('phone access needs an explicit owner login and this machine\'s ts.net name', () => {
+    const secret = 'ab'.repeat(32);
+    const file = (document) => () => JSON.stringify(document);
+    const good = { schemaVersion: 1, ownerLogin: '  owner@example.test ', host: 'Laptop.Tail1234.ts.net.', pathSecret: secret };
+    assert.deepEqual({ ...loadTailscaleConfig('t.json', file(good)) }, { ownerLogin: 'owner@example.test', host: 'laptop.tail1234.ts.net', pathSecret: secret });
+    assert.equal(loadTailscaleConfig(null), null, 'not configured');
+    assert.equal(loadTailscaleConfig('t.json', () => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }); }), null);
+    assert.equal(parseOwnerLogin('name@github'), 'name@github');
+    for (const login of ['', 'owner', 'a b@c', '@example.test', 'owner@', 'a@b@c', undefined]) assert.throws(() => parseOwnerLogin(login), /owner login/, String(login));
+    for (const host of ['laptop.ts.net', 'ts.net', 'laptop.tail1234.ts.net.evil', 'laptop.tail1234.example.com', '127.0.0.1', '-a.b.ts.net', 'a_b.c.ts.net']) {
+        assert.throws(() => parseTailnetHost(host), /<machine>\.<tailnet>\.ts\.net/, host);
+    }
+    for (const [change, pattern] of [[{ schemaVersion: 2 }, /schemaVersion/], [{ pathSecret: 'short' }, /pathSecret/], [{ pathSecret: undefined }, /pathSecret/], [{ ownerLogin: '' }, /owner login/], [{ host: 'x' }, /ts\.net/]]) {
+        assert.throws(() => loadTailscaleConfig('t.json', file({ ...good, ...change })), pattern);
+    }
+    assert.throws(() => loadTailscaleConfig('t.json', () => '{'), /not JSON/);
+    assert.equal(resolveConfig(['--tailscale-file', 'x.json'], {}).tailscaleFile.endsWith('x.json'), true);
 });

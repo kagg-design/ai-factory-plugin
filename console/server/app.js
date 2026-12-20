@@ -41,7 +41,7 @@ function tokenMatches(expected, given) {
     return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, staticDir, token = '', instanceId, version = null, identityResolvers, onShutdown = () => {}, log = () => {} }) {
+export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, staticDir, token = '', instanceId, version = null, identityResolvers, onConnection, tailscaleState = () => ({ configured: false }), onShutdown = () => {}, log = () => {} }) {
     assertLoopbackHost(host);
     const identify = createIdentityMiddleware({ port, resolvers: identityResolvers });
     const startedAt = new Date().toISOString();
@@ -50,12 +50,13 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
     async function api(request, response, url) {
         const parts = url.pathname.split('/').slice(2).map(decodeURIComponent);
         if (request.method === 'POST' && parts.join('/') === 'console/shutdown') {
-            if (!tokenMatches(token, request.headers['x-console-token'])) return send(response, 403, { error: { kind: 'forbidden', message: 'A valid console token is required.' } });
+            // Only this machine stops the console: a proxied identity never gets more rights than the local one.
+            if (request.identity?.kind !== 'local' || !tokenMatches(token, request.headers['x-console-token'])) return send(response, 403, { error: { kind: 'forbidden', message: 'A valid console token is required.' } });
             send(response, 202, { stopping: true });
             return onShutdown();
         }
         if (request.method !== 'GET') return send(response, 405, { error: { kind: 'method', message: 'The console API is read-only.' } }, { Allow: 'GET' });
-        if (parts[0] === 'health' && parts.length === 1) return send(response, 200, { ok: true, instanceId, pid: process.pid, port, host, startedAt, version });
+        if (parts[0] === 'health' && parts.length === 1) return send(response, 200, { ok: true, instanceId, pid: process.pid, port, host, startedAt, version, tailscale: tailscaleState() });
         if (parts[0] === 'stream' && parts.length === 1) return hub.subscribe(request, response);
         if (parts[0] === 'metrics' && parts.length === 1) return metrics(response, url, null);
         if (parts[0] !== 'factories') return notFound(response);
@@ -115,10 +116,19 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
     }
 
     const server = http.createServer(async (request, response) => {
-        const who = identify(request);
-        if (!who.ok) return send(response, 403, { error: { kind: 'identity', message: `Request refused (${who.reason}).` } });
+        let who;
+        try {
+            who = await identify(request);
+        } catch (error) {
+            log(`identity check failed: ${error.stack ?? error}`);
+            who = { ok: false, reason: 'identity-error' };
+        }
+        // The connection is closed after a refusal: a kept-alive connection
+        // (a pooled proxy connection, an EventSource retry) starts over on a
+        // new one instead of reusing whatever led to the refusal.
+        if (!who.ok) return send(response, 403, { error: { kind: 'identity', message: `Request refused (${who.reason}).` } }, { Connection: 'close' });
         request.identity = who.identity;
-        const url = new URL(request.url, `http://${CONSOLE_HOST}:${port}`);
+        const url = new URL(who.url ?? request.url, `http://${CONSOLE_HOST}:${port}`);
         try {
             if (url.pathname === '/api' || url.pathname.startsWith('/api/')) await api(request, response, url);
             else serveStatic(request, response, url);
@@ -128,6 +138,7 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
             else response.destroy();
         }
     });
+    if (onConnection) server.on('connection', onConnection);
     server.requestTimeout = 0;
     server.headersTimeout = 20_000;
 

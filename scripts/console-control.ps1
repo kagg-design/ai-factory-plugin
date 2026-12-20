@@ -20,7 +20,135 @@ function Get-FactoryConsolePaths {
         directory = $directory
         record = Join-Path $directory 'console.json'
         log = Join-Path $directory 'console.log'
+        tailscale = Join-Path $directory 'tailscale.json'
     }
+}
+
+# Phone access (docs/dev/CONSOLE-PHONE.md). tailscale.json holds the owner
+# login, this machine's ts.net name and the path secret; the console reads it
+# at start. The patterns match console/server/config.js.
+$script:FactoryConsoleOwnerPattern = '^[^\s@]{1,128}@[^\s@]{1,128}$'
+$script:FactoryConsoleHostPattern = '^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.ts\.net$'
+
+function Read-FactoryConsoleTailscale {
+    param($Paths)
+    if (-not [IO.File]::Exists($Paths.tailscale)) { return $null }
+    try {
+        $document = [IO.File]::ReadAllText($Paths.tailscale) | ConvertFrom-Json -DateKind String
+        if ($document.schemaVersion -ne 1 -or [string]$document.pathSecret -cnotmatch '^[0-9a-f]{64}$' -or
+            [string]$document.ownerLogin -cnotmatch $script:FactoryConsoleOwnerPattern -or [string]$document.host -cnotmatch $script:FactoryConsoleHostPattern) {
+            return [pscustomobject]@{ invalid = $true }
+        }
+        return $document
+    } catch {
+        return [pscustomobject]@{ invalid = $true }
+    }
+}
+
+# True when the open file is the current user's only: on Windows one explicit
+# Allow rule for the current user and no inherited rule, elsewhere no group or
+# other permission bits. A file system without ACLs (FAT, exFAT, some network
+# shares) fails the check.
+function Test-FactoryConsoleOwnerOnlyFile {
+    param([IO.FileStream]$Stream)
+    try {
+        if (-not $IsWindows) { return ([int][IO.File]::GetUnixFileMode($Stream.SafeFileHandle) -band 0x3F) -eq 0 }
+        $acl = [IO.FileSystemAclExtensions]::GetAccessControl($Stream)
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        return $acl.AreAccessRulesProtected -and $rules.Count -eq 1 -and -not $rules[0].IsInherited -and
+            $rules[0].AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+            $rules[0].IdentityReference -eq [Security.Principal.WindowsIdentity]::GetCurrent().User
+    } catch {
+        return $false
+    }
+}
+
+# Written for the current user only: the file holds the path secret. The
+# temporary file gets its owner-only permissions when it is created, before
+# the secret is written, and is removed whatever happens. When they cannot be
+# applied, nothing is written and tailscale.json stays as it was.
+function Write-FactoryConsoleTailscale {
+    param($Paths, [string]$OwnerLogin, [string]$TailnetHost, [string]$Secret)
+    New-Item -ItemType Directory -Path $Paths.directory -Force | Out-Null
+    $temporary = "$($Paths.tailscale).$PID.$([Guid]::NewGuid().ToString('N')).tmp"
+    $document = [ordered]@{ schemaVersion = 1; ownerLogin = $OwnerLogin; host = $TailnetHost; pathSecret = $Secret
+        changedAt = [DateTime]::UtcNow.ToString('o', [Globalization.CultureInfo]::InvariantCulture) }
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($document | ConvertTo-Json))
+    $stream = $null
+    try {
+        if ($IsWindows) {
+            $acl = [Security.AccessControl.FileSecurity]::new()
+            $acl.SetAccessRuleProtection($true, $false)
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow'))
+            $stream = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($temporary), [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::FullControl, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $acl)
+        } else {
+            $options = [IO.FileStreamOptions]@{ Mode = [IO.FileMode]::CreateNew; Access = [IO.FileAccess]::Write; Share = [IO.FileShare]::None
+                UnixCreateMode = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite }
+            $stream = [IO.FileStream]::new($temporary, $options)
+        }
+        if (-not (Test-FactoryConsoleOwnerOnlyFile -Stream $stream)) {
+            throw "tailscale.json cannot be made readable by your account only in '$($Paths.directory)' (a file system without permissions, such as FAT, exFAT or a network share?). Phone access was not changed; set CLAUDE_FACTORY_CONSOLE_HOME to a folder on an NTFS drive in your profile."
+        }
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+        $stream.Dispose()
+        $stream = $null
+        [IO.File]::Move($temporary, $Paths.tailscale, $true)
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        try { [IO.File]::Delete($temporary) } catch { }
+    }
+}
+
+function Get-FactoryConsoleServeCommand {
+    param([int]$Port, [string]$Secret)
+    return "tailscale serve --bg --https=443 http://127.0.0.1:$Port/$Secret"
+}
+
+# `factory console tailscale [set <login> <host>|command|rotate|clear]`. It
+# never runs tailscale itself: the owner runs the printed serve command.
+function Invoke-FactoryConsoleTailscale {
+    param([string[]]$Arguments = @())
+    $usage = 'Use: factory console tailscale [set <owner-login> <machine>.<tailnet>.ts.net|command|rotate|clear] [--json]'
+    $paths = Get-FactoryConsolePaths
+    $action = if ($Arguments.Count) { ([string]$Arguments[0]).ToLowerInvariant() } else { 'show' }
+    if (($action -eq 'set' -and $Arguments.Count -ne 3) -or ($action -ne 'set' -and $Arguments.Count -gt 1) -or $action -notin @('show', 'set', 'command', 'rotate', 'clear')) { throw $usage }
+    $current = Read-FactoryConsoleTailscale -Paths $paths
+    $newSecret = { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant() }
+    $changed = $false
+    switch ($action) {
+        'set' {
+            $owner = ([string]$Arguments[1]).Trim()
+            $tailnetHost = ([string]$Arguments[2]).Trim().ToLowerInvariant().TrimEnd('.')
+            if ($owner -cnotmatch $script:FactoryConsoleOwnerPattern) { throw "The owner login must be one Tailscale login such as 'name@example.test' or 'name@github'." }
+            if ($tailnetHost -cnotmatch $script:FactoryConsoleHostPattern) { throw "The host must be this machine's name on the tailnet, '<machine>.<tailnet>.ts.net'." }
+            $secret = if ($null -ne $current -and -not $current.PSObject.Properties['invalid']) { [string]$current.pathSecret } else { & $newSecret }
+            Write-FactoryConsoleTailscale -Paths $paths -OwnerLogin $owner -TailnetHost $tailnetHost -Secret $secret
+            $changed = $true
+        }
+        'rotate' {
+            if ($null -eq $current -or $current.PSObject.Properties['invalid']) { throw "Phone access is not configured; run 'factory console tailscale set <owner-login> <host>' first." }
+            Write-FactoryConsoleTailscale -Paths $paths -OwnerLogin ([string]$current.ownerLogin) -TailnetHost ([string]$current.host) -Secret (& $newSecret)
+            $changed = $true
+        }
+        'clear' {
+            $changed = [IO.File]::Exists($paths.tailscale)
+            Remove-Item -LiteralPath $paths.tailscale -Force -ErrorAction SilentlyContinue
+        }
+        'command' {
+            if ($null -eq $current -or $current.PSObject.Properties['invalid']) { throw "Phone access is not configured; run 'factory console tailscale set <owner-login> <host>' first." }
+        }
+    }
+    $document = Read-FactoryConsoleTailscale -Paths $paths
+    $status = Get-FactoryConsoleStatus
+    $port = if ($status.port) { [int]$status.port } else { Get-FactoryConsolePort }
+    $result = [ordered]@{ action = $action; changed = $changed; state = $status.state; tailscale = $status.tailscale
+        restartNeeded = $changed -and $status.state -eq 'running'; serveCommand = $null }
+    if ($action -in @('set', 'rotate', 'command') -and $null -ne $document -and -not $document.PSObject.Properties['invalid']) {
+        $result.serveCommand = Get-FactoryConsoleServeCommand -Port $port -Secret ([string]$document.pathSecret)
+    }
+    if ($action -eq 'clear') { $result.serveCommand = 'tailscale serve --https=443 off' }
+    return $result
 }
 
 function Get-FactoryConsolePort {
@@ -92,6 +220,17 @@ function Get-FactoryConsoleStatus {
     $alive = Test-FactoryConsoleProcess -Record $record
     $health = if ($alive) { Get-FactoryConsoleHealth -Port ([int]$record.port) } else { $null }
     $healthy = $null -ne $health -and [string]$health.instanceId -ceq [string]$record.instanceId
+    $document = Read-FactoryConsoleTailscale -Paths $paths
+    $invalid = $null -ne $document -and [bool]$document.PSObject.Properties['invalid']
+    $configured = $null -ne $document -and -not $invalid
+    $tailscale = [ordered]@{
+        configured = $configured; invalid = $invalid
+        ownerLogin = if ($configured) { [string]$document.ownerLogin } else { $null }
+        host = if ($configured) { [string]$document.host } else { $null }
+        url = if ($configured) { "https://$([string]$document.host)/" } else { $null }
+        # What the running console reports: blocked is null when proxied access works.
+        live = if ($healthy) { $health.PSObject.Properties['tailscale']?.Value } else { $null }
+    }
     return [ordered]@{
         schemaVersion = 1
         state = if ($alive) { 'running' } else { 'stopped' }
@@ -102,7 +241,23 @@ function Get-FactoryConsoleStatus {
         healthy = $healthy
         stale = $null -ne $record -and -not $alive
         logPath = $paths.log
+        tailscale = $tailscale
     }
+}
+
+function Get-FactoryConsoleTailscaleText {
+    param($Status)
+    $tailscale = $Status.tailscale
+    if ($tailscale.invalid) { return @("Tailscale: tailscale.json is invalid; run 'factory console tailscale set <owner-login> <host>'.") }
+    if (-not $tailscale.configured) { return @('Tailscale: not configured') }
+    $lines = @("Tailscale: owner $($tailscale.ownerLogin), $($tailscale.url)")
+    $live = $tailscale.live
+    if ($Status.state -ne 'running' -or $null -eq $live) { return $lines + @('Phone access: off (the console is not running)') }
+    if (-not $live.configured) { return $lines + @("Phone access: off (restart the console to apply tailscale.json)") }
+    $funnel = if ($live.blocked -eq 'serve-state-unknown' -or $live.blocked -eq 'configuration' -or $null -eq $live.PSObject.Properties['funnel']) { 'unknown' } elseif ($live.funnel) { 'ON' } else { 'off' }
+    $lines += "Funnel: $funnel$(if ($funnel -ne 'off') { ' (proxied requests are refused while Funnel is on or unknown)' })"
+    $lines += if ($null -eq $live.blocked) { 'Phone access: ready' } else { "Phone access: refused ($($live.blocked))$(if ($live.PSObject.Properties['error'] -and $live.error) { ": $($live.error)" })" }
+    return $lines
 }
 
 function Use-FactoryConsoleLock {
@@ -151,7 +306,7 @@ function Start-FactoryConsole {
         foreach ($name in $childVariables.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
         try {
             foreach ($name in $childVariables.Keys) { [Environment]::SetEnvironmentVariable($name, $childVariables[$name], 'Process') }
-            $arguments = @($main, '--port', [string]$portNumber, '--log-file', $paths.log, '--plugin-root', $PluginRoot) |
+            $arguments = @($main, '--port', [string]$portNumber, '--log-file', $paths.log, '--plugin-root', $PluginRoot, '--tailscale-file', $paths.tailscale) |
                 ForEach-Object { ConvertTo-FactoryWindowsArgument -Value ([string]$_) }
             # No stdio redirection: it would hand the caller's pipes to the service, and a
             # caller reading `factory console start | ...` would wait for the service to end.
@@ -224,23 +379,27 @@ function Write-FactoryConsoleStatusText {
     if ($Status.Contains('autostart')) {
         Write-Output "Autostart: $(if ($Status.autostart.installed) { "installed ($($Status.autostart.taskName))" } else { 'not installed' })"
     }
+    if ($Status.Contains('tailscale')) { Get-FactoryConsoleTailscaleText -Status $Status | ForEach-Object { Write-Output $_ } }
 }
 
 # Parses `factory console <action> [--port N] [--json]` and prints the result.
 function Invoke-FactoryConsoleCommand {
     param([string]$Action = 'status', [string[]]$Options = @(), [string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
-    $usage = 'Use: factory console start|stop|status|install|uninstall [--port N] [--json]'
+    $usage = 'Use: factory console start|stop|status|install|uninstall [--port N] [--json], or factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]'
     $action = if ($Action) { $Action.ToLowerInvariant() } else { 'status' }
-    if ($action -notin @('start', 'stop', 'status', 'install', 'uninstall')) { throw $usage }
+    if ($action -notin @('start', 'stop', 'status', 'install', 'uninstall', 'tailscale')) { throw $usage }
     $json = $false
     $port = ''
+    $tailscaleArguments = [Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $Options.Count; $index++) {
         $option = [string]$Options[$index]
         if ($option -ceq '--json') { $json = $true }
         elseif ($option -ceq '--port' -and $action -in @('start', 'install') -and $index + 1 -lt $Options.Count) { $port = [string]$Options[++$index]; $null = Get-FactoryConsolePort -Requested $port }
+        elseif ($action -eq 'tailscale' -and -not $option.StartsWith('--', [StringComparison]::Ordinal)) { $tailscaleArguments.Add($option) }
         else { throw $usage }
     }
     $result = switch ($action) {
+        'tailscale' { Invoke-FactoryConsoleTailscale -Arguments @($tailscaleArguments) }
         'start' { Start-FactoryConsole -Port $port -PluginRoot $PluginRoot }
         'stop' { Stop-FactoryConsole }
         'status' { $status = Get-FactoryConsoleStatus; $status.autostart = Get-FactoryConsoleAutostart; $status }
@@ -261,5 +420,18 @@ function Invoke-FactoryConsoleCommand {
         }
         'install' { Write-Output "Autostart $(if ($result.replaced) { 'updated' } else { 'installed' }): '$($result.taskName)' starts the console at logon on port $($result.port) without elevation." }
         'uninstall' { Write-Output $(if ($result.removed) { "Autostart removed: '$($result.taskName)'." } else { "Autostart is not installed." }) }
+        'tailscale' {
+            switch ($result.action) {
+                'set' { Write-Output 'Phone access configured.' }
+                'rotate' { Write-Output 'Path secret replaced: the old serve command no longer works.' }
+                'clear' { Write-Output $(if ($result.changed) { 'Phone access removed.' } else { 'Phone access was not configured.' }) }
+            }
+            Get-FactoryConsoleTailscaleText -Status $result | ForEach-Object { Write-Output $_ }
+            if ($result.restartNeeded) { Write-Output "Restart the console to apply: factory console stop, then factory console start." }
+            if ($result.serveCommand) {
+                Write-Output $(if ($result.action -eq 'clear') { 'To stop serving the console on the tailnet, run:' } else { 'Run this once on this machine (it keeps working across restarts; never use tailscale funnel):' })
+                Write-Output "  $($result.serveCommand)"
+            }
+        }
     }
 }

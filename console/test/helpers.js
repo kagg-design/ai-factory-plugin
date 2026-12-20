@@ -49,14 +49,14 @@ export function freePort() {
     });
 }
 
-export async function startConsole({ sources = fakeSources(), staticDir = null, token = 'test-token', identityResolvers, readModelOptions = {} } = {}) {
+export async function startConsole({ sources = fakeSources(), staticDir = null, token = 'test-token', identityResolvers, onConnection, tailscaleState, readModelOptions = {} } = {}) {
     const port = await freePort();
     const readModel = new ReadModel({ sources, probeIntervalMs: 50, statusChangeMinMs: 0, ...readModelOptions });
     const hub = new SseHub({ instanceId: 'run1', heartbeatMs: 60_000, onClientsChanged: (count) => readModel.setActive(count > 0) });
     readModel.on('status', (snapshot) => hub.publish('status', snapshot));
     readModel.on('events', (change) => hub.publish('events', change));
     let shutdowns = 0;
-    const app = createConsoleApp({ port, readModel, hub, staticDir, token, instanceId: 'run1', identityResolvers, onShutdown: () => { shutdowns++; } });
+    const app = createConsoleApp({ port, readModel, hub, staticDir, token, instanceId: 'run1', identityResolvers, onConnection, tailscaleState, onShutdown: () => { shutdowns++; } });
     await app.listen();
     return {
         port, app, readModel, hub, sources,

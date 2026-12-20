@@ -4,16 +4,17 @@
 // it, or null to leave the decision to the next resolver. A request no
 // resolver accepts is refused.
 //
-// Today only direct loopback requests are accepted. HOOK FOR PHONE ACCESS: the
-// phone access task adds a resolver before `directLoopbackResolver` that
-// accepts a request proxied to 127.0.0.1 only when its Tailscale-User-Login
-// header equals the configured owner, and returns
-// { identity: { kind: 'tailscale', login } }. Loopback is not an
-// authentication: any local account or process can read what the console
-// serves, so that task also needs a per-start secret or equivalent before a
-// proxied request is trusted. Until then a request that
-// carries any proxy header is refused, because a local proxy could be
-// forwarding someone else's request.
+// A resolver may also return a promise of such a result, and an accepted
+// result may carry `url`: the request path to route instead of request.url.
+//
+// Direct loopback requests are accepted by `directLoopbackResolver`. Phone
+// access through `tailscale serve` is the resolver in tailscale.js, placed
+// before it when the owner configured it; it returns
+// { identity: { kind: 'tailscale', login } } only with proof that the request
+// came through tailscale serve. Loopback is not an authentication: any local
+// account or process can read what the console serves, and could send any
+// header. Without that resolver a request that carries any proxy header is
+// refused, because a local proxy could be forwarding someone else's request.
 
 export const PROXY_HEADERS = Object.freeze([
     'tailscale-user-login', 'tailscale-user-name', 'tailscale-user-profile-pic',
@@ -58,12 +59,22 @@ export function directLoopbackResolver(request, context) {
 
 export function createIdentityMiddleware({ port, resolvers = [directLoopbackResolver] }) {
     const context = Object.freeze({ port });
-    return function identify(request) {
-        for (const resolver of resolvers) {
-            const result = resolver(request, context);
-            if (result?.identity) return { ok: true, identity: result.identity };
-            if (result?.reject) return { ok: false, reason: result.reject };
+    const decide = (result) => {
+        if (result?.identity) return result.url === undefined ? { ok: true, identity: result.identity } : { ok: true, identity: result.identity, url: result.url };
+        if (result?.reject) return { ok: false, reason: result.reject };
+        return null;
+    };
+    // Synchronous while every resolver is; a promise once one returns a promise.
+    function from(index, request) {
+        for (let next = index; next < resolvers.length; next++) {
+            const result = resolvers[next](request, context);
+            if (typeof result?.then === 'function') return result.then((settled) => decide(settled) ?? from(next + 1, request));
+            const decision = decide(result);
+            if (decision) return decision;
         }
         return { ok: false, reason: 'unidentified' };
+    }
+    return function identify(request) {
+        return from(0, request);
     };
 }

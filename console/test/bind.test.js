@@ -77,7 +77,7 @@ test('a request a page on another site makes the browser send is refused', async
     }
 });
 
-test('proxied requests are refused until the phone access resolver exists', async () => {
+test('without phone access configured, proxied requests are refused', async () => {
     const consoleApp = await startConsole();
     try {
         for (const header of ['Tailscale-User-Login', 'X-Forwarded-For', 'Forwarded']) {
@@ -98,6 +98,24 @@ test('the identity hook accepts a resolver placed before the loopback resolver',
         assert.equal((await rawRequest(consoleApp.port, { headers: { 'Tailscale-User-Login': 'owner@example.test' } })).status, 200);
         assert.equal((await rawRequest(consoleApp.port, { headers: { 'Tailscale-User-Login': 'someone@example.test' } })).status, 403);
         assert.equal((await rawRequest(consoleApp.port)).status, 200);
+    } finally {
+        await consoleApp.close();
+    }
+});
+
+test('a resolver may decide asynchronously and route a rewritten path', async () => {
+    const proxied = async (request) => (request.url.startsWith('/p/') ? { identity: { kind: 'tailscale', login: 'a@b' }, url: request.url.slice(2) } : null);
+    const consoleApp = await startConsole({ identityResolvers: [proxied, async () => null, directLoopbackResolver] });
+    try {
+        assert.equal(JSON.parse((await rawRequest(consoleApp.port, { path: '/p/api/health' })).text).ok, true, 'routed as /api/health');
+        assert.equal((await rawRequest(consoleApp.port)).status, 200, 'an asynchronous null falls through');
+        const refused = await startConsole({ identityResolvers: [async () => ({ reject: 'later' }), directLoopbackResolver] });
+        try { assert.match((await rawRequest(refused.port)).text, /\(later\)/); } finally { await refused.close(); }
+        const failing = await startConsole({ identityResolvers: [async () => { throw new Error('boom'); }] });
+        try { assert.match((await rawRequest(failing.port)).text, /\(identity-error\)/); } finally { await failing.close(); }
+        const proxiedStop = await rawRequest(consoleApp.port, { path: '/p/api/console/shutdown', method: 'POST', headers: { 'X-Console-Token': 'test-token' } });
+        assert.equal(proxiedStop.status, 403, 'only the local identity may stop the console');
+        assert.equal(consoleApp.shutdowns, 0);
     } finally {
         await consoleApp.close();
     }

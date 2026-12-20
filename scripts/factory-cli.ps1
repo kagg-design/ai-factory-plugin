@@ -2188,6 +2188,7 @@ function Write-CliHelp {
             "  factory status --json [--all]",
             "  factory stats [--days N]",
             "  factory console start|stop|status|install|uninstall [--port N] [--json]  (local read-only console)",
+            "  factory console tailscale [set <owner-login> <machine>.<tailnet>.ts.net|command|rotate|clear]  (phone access)",
             "  factory ci [status|acknowledge <full-published-sha> <reason>]",
             "  factory pr <task-id>  (recover an interrupted automatic PR opening)",
             "  factory archive:seed [--preview]",
@@ -2273,7 +2274,9 @@ function Write-CliHelp {
                 'factory console stop [--json]',
                 'factory console status [--json]',
                 'factory console install [--port N] | factory console uninstall',
+                'factory console tailscale [set <owner-login> <machine>.<tailnet>.ts.net|command|rotate|clear] [--json]',
                 'Runs the local console: a Node service bound to 127.0.0.1 that serves a read-only view of every factory on this machine.',
+                'tailscale configures phone access through tailscale serve and prints the serve command; it never runs tailscale itself. Run it in your own terminal: the printed command holds the path secret. See docs/dev/CONSOLE-PHONE.md.',
                 'start and stop are idempotent; a stale PID or lock is cleared. The default port is 47800 (CLAUDE_FACTORY_CONSOLE_PORT overrides it).',
                 'install registers a per-user logon task without elevation; uninstall removes it. See docs/dev/CONSOLE.md.'
             ) | Write-Output
@@ -2738,7 +2741,7 @@ if ($normalizedCommand -eq "status") {
 
 if ($normalizedCommand -eq 'console') {
     # Machine-wide: no project context, initialization or reconciliation.
-    if ($anyDestructiveOptionsUsed -or $startOptionsUsed -or $fileOptionUsed) { throw 'Use: factory console start|stop|status|install|uninstall [--port N] [--json]' }
+    if ($anyDestructiveOptionsUsed -or $startOptionsUsed -or $fileOptionUsed) { throw 'Use: factory console start|stop|status|install|uninstall [--port N] [--json], or factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]' }
     Invoke-FactoryConsoleCommand -Action $Target -Options @($remainingValues) -PluginRoot $pluginRoot
     exit 0
 }
