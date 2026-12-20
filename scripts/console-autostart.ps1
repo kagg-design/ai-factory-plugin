@@ -21,21 +21,31 @@ function Get-FactoryConsoleAutostart {
     return [ordered]@{ installed = $null -ne $task; taskName = $name; state = if ($task) { [string]$task.State } else { $null } }
 }
 
-function Install-FactoryConsoleAutostart {
+# The task's program, arguments and user, as install registers them.
+function Get-FactoryConsoleAutostartDefinition {
     param([string]$Port = '', [string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
-    if (-not $IsWindows) { throw 'Console autostart uses the Windows Task Scheduler.' }
-    $name = Get-FactoryConsoleTaskName
     $portNumber = Get-FactoryConsolePort -Requested $Port
     $launcher = Join-Path $PluginRoot 'scripts\console-logon.vbs'
     $entry = Join-Path $PluginRoot 'factory.ps1'
     foreach ($path in @($launcher, $entry)) { if (-not [IO.File]::Exists($path)) { throw "Console autostart file is missing: $path" } }
-    $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     # wscript runs pwsh without a window: //B batch mode, then the launcher's own arguments.
     $arguments = @('//B', '//Nologo', $launcher, (Join-Path $PSHOME 'pwsh.exe'), $entry, [string]$portNumber) |
         ForEach-Object { ConvertTo-FactoryWindowsArgument -Value ([string]$_) }
+    return [ordered]@{
+        taskName = Get-FactoryConsoleTaskName; port = $portNumber; execute = Join-Path $env:SystemRoot 'System32\wscript.exe'
+        argument = $arguments -join ' '; user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    }
+}
+
+function Install-FactoryConsoleAutostart {
+    param([string]$Port = '', [string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
+    if (-not $IsWindows) { throw 'Console autostart uses the Windows Task Scheduler.' }
+    $definition = Get-FactoryConsoleAutostartDefinition -Port $Port -PluginRoot $PluginRoot
+    $name = $definition.taskName
+    $portNumber = $definition.port
+    $user = $definition.user
     $replaced = $null -ne (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)
-    $action = New-ScheduledTaskAction -Execute $wscript -Argument ($arguments -join ' ')
+    $action = New-ScheduledTaskAction -Execute $definition.execute -Argument $definition.argument
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries `

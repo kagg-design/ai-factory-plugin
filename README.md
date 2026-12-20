@@ -886,7 +886,10 @@ lock, and it reports a broken project as an error entry. See
 `factory console start` serves the same data, the event log and task sessions as
 a live local page on `http://127.0.0.1:47800/`, with `stop`, `status` and a logon
 task through `install`/`uninstall`. It only reads and binds 127.0.0.1. See the
-[local console](docs/dev/CONSOLE.md).
+[local console](docs/dev/CONSOLE.md). `factory console setup` installs or
+updates it on your own machine in one step, and
+[installing the console](docs/dev/CONSOLE-INSTALL.md) covers phone access
+through your own Tailscale account.
 
 The COMPLETED figure counts distinct task IDs across the summary archive and
 live completed tasks. Rejected outcomes are archived but excluded from that

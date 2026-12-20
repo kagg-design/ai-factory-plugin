@@ -40,6 +40,7 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'session-transcripts.ps1')
 . (Join-Path $PSScriptRoot 'console-control.ps1')
 . (Join-Path $PSScriptRoot 'console-autostart.ps1')
+. (Join-Path $PSScriptRoot 'console-setup.ps1')
 . (Join-Path $PSScriptRoot 'autopilot-intake.ps1')
 # The CLI acts for whoever typed it, never for an actor inherited from a worker or the scheduler.
 Set-FactoryEventActor -Actor $(if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { 'orchestrator' } else { 'operator' })
@@ -2187,6 +2188,7 @@ function Write-CliHelp {
             "  factory status [state|all] [-Limit 50]",
             "  factory status --json [--all]",
             "  factory stats [--days N]",
+            "  factory console setup [--port N] [--json]  (install or update the console in one step)",
             "  factory console start|stop|status|install|uninstall [--port N] [--json]  (local read-only console)",
             "  factory console tailscale [set <owner-login> <machine>.<tailnet>.ts.net|command|rotate|clear]  (phone access)",
             "  factory ci [status|acknowledge <full-published-sha> <reason>]",
@@ -2270,6 +2272,7 @@ function Write-CliHelp {
         }
         'console' {
             @(
+                'factory console setup [--port N] [--json]',
                 'factory console start [--port N] [--json]',
                 'factory console stop [--json]',
                 'factory console status [--json]',
@@ -2278,7 +2281,8 @@ function Write-CliHelp {
                 'Runs the local console: a Node service bound to 127.0.0.1 that serves a read-only view of every factory on this machine.',
                 'tailscale configures phone access through tailscale serve and prints the serve command; it never runs tailscale itself. Run it in your own terminal: the printed command holds the path secret. See docs/dev/CONSOLE-PHONE.md.',
                 'start and stop are idempotent; a stale PID or lock is cleared. The default port is 47800 (CLAUDE_FACTORY_CONSOLE_PORT overrides it).',
-                'install registers a per-user logon task without elevation; uninstall removes it. See docs/dev/CONSOLE.md.'
+                'install registers a per-user logon task without elevation; uninstall removes it. See docs/dev/CONSOLE.md.',
+                'setup checks Node and the shipped files, runs install unless the same task is there, starts or restarts the console and prints the Tailscale steps; it never runs elevated. It keeps tailscale.json and its secret, and leaves console.json untouched when nothing changed. See docs/dev/CONSOLE-INSTALL.md.'
             ) | Write-Output
         }
         "stats" {
@@ -2741,8 +2745,12 @@ if ($normalizedCommand -eq "status") {
 
 if ($normalizedCommand -eq 'console') {
     # Machine-wide: no project context, initialization or reconciliation.
-    if ($anyDestructiveOptionsUsed -or $startOptionsUsed -or $fileOptionUsed) { throw 'Use: factory console start|stop|status|install|uninstall [--port N] [--json], or factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]' }
-    Invoke-FactoryConsoleCommand -Action $Target -Options @($remainingValues) -PluginRoot $pluginRoot
+    $consoleUsage = 'Use: factory console setup|start|stop|status|install|uninstall [--port N] [--json], or factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--json]'
+    if ($anyDestructiveOptionsUsed -or $startOptionsUsed -or $fileOptionUsed) { throw $consoleUsage }
+    if ($Target -and $Target.ToLowerInvariant() -eq 'setup') { Invoke-FactoryConsoleSetupCommand -Options @($remainingValues) -PluginRoot $pluginRoot; exit 0 }
+    # The control script's own usage predates setup: name it here.
+    try { Invoke-FactoryConsoleCommand -Action $Target -Options @($remainingValues) -PluginRoot $pluginRoot }
+    catch { if ($_.Exception.Message.StartsWith('Use: factory console ', [StringComparison]::Ordinal)) { throw $consoleUsage } throw }
     exit 0
 }
 if ($normalizedCommand -eq 'stats') {

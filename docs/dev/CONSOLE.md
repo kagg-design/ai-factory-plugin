@@ -12,6 +12,8 @@ conversation page with search, and the gap, error and disconnection banners.
 Answers, GO and the inbox are separate work. The service accepts direct
 requests from this machine, and, when the owner sets it up, requests from
 their own phone through `tailscale serve`: see [CONSOLE-PHONE.md](CONSOLE-PHONE.md).
+To install or update it on your own machine in one step, follow
+[CONSOLE-INSTALL.md](CONSOLE-INSTALL.md).
 
 ## Requirements
 
@@ -25,6 +27,7 @@ their own phone through `tailscale serve`: see [CONSOLE-PHONE.md](CONSOLE-PHONE.
 ## Commands
 
 ```powershell
+factory console setup [--port N] [--json]
 factory console start [--port N] [--json]
 factory console stop [--json]
 factory console status [--json]
@@ -35,6 +38,7 @@ factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--jso
 
 | Command | Behavior |
 | --- | --- |
+| `setup` | Installs or updates in one step ([CONSOLE-INSTALL.md](CONSOLE-INSTALL.md)): checks Node, the shipped files (from `MANIFEST.json`) and the port, refuses to run elevated, and changes nothing when one fails; runs `install` unless the same task is registered, and only warns when a task registered elevated refuses the update; starts the console or restarts it when its files, folder, port or `tailscale.json` changed, and prints the phone steps without the secret. |
 | `start` | Starts the service detached and waits until it answers its health check. When it already runs, it reports that and changes nothing; a different `--port` is refused until you stop it. A stale record is removed first. |
 | `stop` | Asks the service to shut down with its token, waits up to 10 seconds, then ends that one process. When nothing runs, it reports that; a stale record is removed. |
 | `status` | `running` or `stopped`, the PID, the port, the URL, the start time and whether autostart is installed. `--json` prints the same as one document. |
@@ -43,7 +47,9 @@ factory console tailscale [set <owner-login> <host>|command|rotate|clear] [--jso
 | `tailscale` | Phone access: the owner login, the ts.net name and the path secret, and the `tailscale serve` command to run ([CONSOLE-PHONE.md](CONSOLE-PHONE.md)). |
 
 The default port is **47800**. `CLAUDE_FACTORY_CONSOLE_PORT` changes the
-default, and `--port` overrides both. The port must be 1024 to 65535. The
+default, and `--port` overrides both. After `setup`, the port in `setup.json`
+overrides `CLAUDE_FACTORY_CONSOLE_PORT` for later setup runs; `setup --port N`
+changes it. The port must be 1024 to 65535. The
 service always listens on `127.0.0.1`; there is no option to bind another
 address.
 
@@ -76,6 +82,7 @@ overrides the directory):
 | `console.json` | PID, process start time, port, instance ID and the shutdown token of the running service. |
 | `console.log` | The service log, rotated at 1 MiB to `console.log.1`. Startup failures are written here too. |
 | `tailscale.json` | Phone access: owner login, ts.net name and path secret. Readable by the current Windows account only; kept across restarts. |
+| `setup.json` | Written by `setup`: the folder, the port and a hash of `console/server`, `console/dist`, `scripts/` (the read bridges dot-source them) and `MANIFEST.json` it started, so a re-run knows whether to restart. A missing or malformed file counts as absent. Uninstall leaves it; delete it by hand. No secret. |
 
 A PID counts only while a `node` process with the recorded start time runs,
 so a reused PID is never taken for the console and never ended. `start` and
@@ -430,7 +437,10 @@ the header, and is set before the first paint.
 
 Registering a task for your own account needs no elevation. If Windows answers
 "Access is denied", run `factory console install` once from an elevated
-PowerShell; the task still runs with the limited token.
+PowerShell; the task still runs with the limited token. That command is the
+only one that may run elevated: never run `factory console setup` elevated
+(it refuses). A task registered elevated may refuse later updates from a
+normal session; setup then warns and still starts the console.
 `factory console uninstall` removes the task. `factory console status` shows
 whether it is installed.
 
@@ -504,6 +514,14 @@ The build fails while the lock file holds any host but the npm registry.
   argument errors, `factory console tailscale` and the phone access status,
   the logon task with the Task Scheduler mocked, and the Node
   tests.
+- `tests/console-install.tests.ps1`: `setup` with the Task Scheduler mocked:
+  a missing or too-old Node, missing files, an elevated session and a busy
+  port change nothing; a fresh install with zero factories; re-runs that keep
+  the matching task and `console.json` and `tailscale.json` byte for byte;
+  restarts for another folder, a changed bridge script, another port,
+  `tailscale.json` changed or removed and a missing or malformed
+  `setup.json`; an elevated task that refuses the update; no secret or token
+  in the output; and the CLI usage.
 
 ## Troubleshooting
 

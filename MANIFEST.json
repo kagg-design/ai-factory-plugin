@@ -350,12 +350,15 @@
     "console/ui/src/theme.js",
     "console/ui/tailwind.config.js",
     "console/ui/vite.config.js",
+    "docs/dev/CONSOLE-INSTALL.md",
     "docs/dev/CONSOLE-PHONE.md",
     "docs/dev/CONSOLE.md",
     "scripts/console-autostart.ps1",
     "scripts/console-bridge.ps1",
     "scripts/console-control.ps1",
     "scripts/console-logon.vbs",
+    "scripts/console-setup.ps1",
+    "tests/console-install.tests.ps1",
     "tests/console.tests.ps1"
   ]
 }

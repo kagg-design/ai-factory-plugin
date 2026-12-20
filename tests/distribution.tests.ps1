@@ -41,7 +41,8 @@ try {
         Assert-Distribution ($names.Count -gt 100) 'Runtime package is unexpectedly small.'
         foreach ($file in @('scripts/init-project.ps1','scripts/project-checks.ps1','scripts/github-issue.ps1',
                 'scripts/open-task-pr.ps1','scripts/integrate-pr-task.ps1','docs/dev/PROJECT-CONFIG.md','docs/dev/FACTORY-OPERATIONS.md',
-                'console/server/main.js','console/dist/index.html','console/dist/assets/console.js','scripts/console-control.ps1','docs/dev/CONSOLE.md')) {
+                'console/server/main.js','console/dist/index.html','console/dist/assets/console.js','scripts/console-control.ps1','docs/dev/CONSOLE.md',
+                'docs/dev/CONSOLE-INSTALL.md','docs/dev/CONSOLE-PHONE.md','scripts/console-setup.ps1')) {
             Assert-Distribution ("ai-factory-plugin/$file" -cin $names) "Setup or PR handoff file missing: $file"
         }
         Assert-Distribution (@($names | Where-Object { $_ -notlike 'ai-factory-plugin/*' }).Count -eq 0) 'Archive root differs from the package name.'

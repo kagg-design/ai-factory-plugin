@@ -2,6 +2,17 @@
 
 ## Unreleased — 4.0.0
 
+- Add `factory console setup [--port N]`: installs or updates the console in
+  one step. It checks Node, the shipped console files and the port before
+  changing anything, refuses to run elevated, registers the logon task through
+  `factory console install` unless the same task is there, starts the console
+  or restarts it when its files (service, interface, scripts), folder, port or
+  `tailscale.json` changed, and prints the Tailscale steps. It keeps
+  `tailscale.json` and its secret, never prints a secret, never runs
+  `tailscale`, needs no npm, network or elevation. The runtime ZIP now ships
+  the install and phone guides. Guide:
+  `docs/dev/CONSOLE-INSTALL.md`.
+
 - Add autopilot intake: a factory picks up new intake-board tickets for the
   products it owns, routed by the product field or a valid `Repo:` header
   (the header wins), without a manual add. Service Requests, Hold Off On and

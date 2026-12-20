@@ -31,6 +31,7 @@ $rootFiles = @(
     'docs/state-ledger-safety.md', 'docs/status-json.md', 'docs/dev/FACTORY-INCIDENT-HANDOFF.md',
     'docs/dev/POWERSHELL7-RUNTIME.md', 'docs/dev/PROJECT-CONFIG.md',
     'docs/dev/FACTORY-OPERATIONS.md', 'docs/dev/SESSION-INDEX.md', 'docs/dev/CONSOLE.md',
+    'docs/dev/CONSOLE-INSTALL.md', 'docs/dev/CONSOLE-PHONE.md',
     'console/package.json', 'console/package-lock.json'
 )
 $runtimePrefixes = @('.claude-plugin/', '.codex-plugin/', 'agents/', 'hooks/',
