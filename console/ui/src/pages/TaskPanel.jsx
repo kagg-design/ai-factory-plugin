@@ -1,12 +1,14 @@
 import { StatusBadge } from '../components/base.jsx';
 import GapBanner, { describeGap } from '../components/GapBanner.jsx';
 import { useRefetched } from '../live.js';
+import { paths } from '../routes.js';
 
 const SHOWN = 20;
+const LINK = 'text-xs font-medium text-primary hover:underline';
 
 // A task's history from the event log read contract (Read-FactoryEvents -TaskId -Detailed and
 // the replayed status), newest first, with every gap of the whole log inside its range shown.
-// Its conversation is a screen of its own.
+// Its conversation is a screen of its own; an event with a session opens it there.
 export default function TaskPanel({ projectId, taskId, refreshKey }) {
     const base = `/api/factories/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}`;
     const { value: events, error } = useRefetched(`${base}/events`, refreshKey);
@@ -33,6 +35,7 @@ export default function TaskPanel({ projectId, taskId, refreshKey }) {
                             <li key={item.eventId} className="flex gap-2">
                                 <span className="w-10 flex-shrink-0 text-muted-foreground">{item.seq ?? '-'}</span>
                                 <span className="min-w-0 flex-1 truncate">{item.type}</span>
+                                {item.sessionId && <a className={LINK} href={paths.conversation(projectId, taskId, { session: item.sessionId, at: item.ts, from: paths.factory(projectId) })}>conversation</a>}
                                 <time className="flex-shrink-0 text-xs text-muted-foreground" dateTime={item.ts}>{item.ts ? new Date(item.ts).toLocaleString() : ''}</time>
                             </li>
                         ))}

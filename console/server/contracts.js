@@ -153,3 +153,25 @@ export function summarizeTasks(events, limit = 100) {
     const time = (entry) => (entry.lastAt === null ? -Infinity : Date.parse(entry.lastAt));
     return [...tasks.values()].sort((a, b) => time(b) - time(a) || (b.lastSeq ?? -1) - (a.lastSeq ?? -1)).slice(0, limit);
 }
+
+// Limits of the session index that are not a session problem but still hide
+// turns: turns without a timestamp, malformed lines and the reviewer calls,
+// which have no transcript and so no index entry.
+export function conversationNotices(conversation) {
+    if (!conversation) return [];
+    const notices = [];
+    const sessions = conversation.sessions ?? [];
+    for (const session of sessions) {
+        const base = { sessionId: session.sessionId ?? null, role: session.role ?? null, attempt: session.attempt ?? null };
+        if (Number.isInteger(session.untimed) && session.untimed > 0) {
+            notices.push({ kind: 'untimed', ...base, count: session.untimed, reason: `${session.untimed} turn${session.untimed === 1 ? '' : 's'} without a timestamp cannot be placed and are not shown.` });
+        }
+        if (Number.isInteger(session.skippedLines) && session.skippedLines > 0) {
+            notices.push({ kind: 'skipped-lines', ...base, count: session.skippedLines, reason: `${session.skippedLines} malformed transcript line${session.skippedLines === 1 ? ' was' : 's were'} skipped.` });
+        }
+    }
+    if (!sessions.some((session) => session?.role === 'reviewer')) {
+        notices.push({ kind: 'no-reviewer-entries', sessionId: null, role: 'reviewer', attempt: null, count: null, reason: 'Reviews are one-shot model calls without a transcript, so the session index has no reviewer entries and review turns are not shown.' });
+    }
+    return notices;
+}

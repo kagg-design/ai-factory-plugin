@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Card, SecondaryButton, Stat, StatusBadge } from '../components/base.jsx';
 import GapBanner, { EventReadBanner } from '../components/GapBanner.jsx';
+import SearchPanel from '../components/SearchPanel.jsx';
 import { useNow, useRefetched } from '../live.js';
 import { paths } from '../routes.js';
 import { ageSince, groupTasks, operatorWaiting } from '../tasks.js';
@@ -93,6 +94,7 @@ export default function FactoryDetail({ projectId, status, readState, eventsVers
                 </Card>
             )}
             <EventReadBanner readState={events} />
+            {project?.ok && (project.tasks ?? []).length > 0 && <SearchPanel projectId={projectId} from={paths.factory(projectId)} label="Search task conversations" />}
             {project?.ok && GROUPS.map(({ key, title, empty }) => {
                 const tasks = groups[key];
                 if (!tasks.length && !empty) return null;

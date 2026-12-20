@@ -7,7 +7,7 @@ import { ReadModel } from '../server/read-model.js';
 import { SseHub } from '../server/sse.js';
 import { fixture } from './fixtures.js';
 
-export { event, fixture } from './fixtures.js';
+export { event, fixture, pagedConversation } from './fixtures.js';
 
 // Sources over fixture data. Every call is recorded so a test can check what was read.
 export function fakeSources({ status = fixture('status-v1.json'), events = {}, conversation = fixture('sessions-problems.json'), probe, metrics = null } = {}) {
@@ -26,7 +26,12 @@ export function fakeSources({ status = fixture('status-v1.json'), events = {}, c
             return { events: structuredClone(list), complete: read.complete, passes: read.passes, replayedStatuses };
         },
         async reconcile({ repositoryPath }) { calls.push(['reconcile', repositoryPath]); },
-        async readConversation(args) { calls.push(['sessions', args]); return structuredClone(state.conversation); },
+        async readConversation(args) {
+            calls.push(['sessions', args]);
+            const read = typeof state.conversation === 'function' ? await state.conversation(args) : state.conversation;
+            if (read instanceof Error) throw read;
+            return structuredClone(read);
+        },
         async probe(args) { calls.push(['probe', args]); return structuredClone(state.probe); },
         // The report itself is computed in PowerShell (tests/factory-event-metrics.tests.ps1).
         async readMetrics(args) {

@@ -51,11 +51,47 @@ export function matchRoute(table, hash) {
 
 const id = (value) => encodeURIComponent(String(value));
 
+const FROM_MAX = 2000;
+
+// A back link is accepted only as an in-app hash route: it starts with '#/',
+// and has no '//', backslash, white space or control character, so it can
+// name no scheme or host.
+export function safeFrom(value) {
+    if (typeof value !== 'string' || value.length > FROM_MAX || !value.startsWith('#/')) return null;
+    if (value.includes('//') || value.includes('\\') || /[\s\x00-\x1f\x7f]/.test(value)) return null;
+    return value;
+}
+
+// The conversation opens at anchor=<anchor>, or at an event's session=<id>&at=<time>;
+// from=<route> is its back link. Other screens, such as the inbox, link to it
+// with anchor and from: keep those names stable.
+function conversationQuery({ anchor = null, session = null, at = null, from = null } = {}) {
+    const params = new URLSearchParams();
+    if (anchor) params.set('anchor', anchor);
+    else if (session) { params.set('session', session); if (at) params.set('at', at); }
+    const back = safeFrom(from);
+    if (back) params.set('from', back);
+    const query = params.toString();
+    return query ? `?${query}` : '';
+}
+
 // The links every screen may use, also to screens other tasks register.
 export const paths = {
     overview: () => '#/',
     factory: (projectId) => `#/factory/${id(projectId)}`,
-    conversation: (projectId, taskId) => `#/factory/${id(projectId)}/task/${id(taskId)}/conversation`,
+    conversation: (projectId, taskId, opening) => `#/factory/${id(projectId)}/task/${id(taskId)}/conversation${conversationQuery(opening)}`,
     inbox: (projectId, taskId) => (projectId && taskId ? `#/inbox?task=${id(projectId)}/${id(taskId)}` : '#/inbox'),
     metrics: (projectId) => (projectId ? `#/metrics/${id(projectId)}` : '#/metrics'),
 };
+
+// What the conversation screen opens, from its matched params and query.
+export function conversationRoute(params = {}, query = {}) {
+    return {
+        projectId: params.projectId, taskId: params.taskId,
+        anchor: query.anchor || null, session: query.session || null, at: query.at || null,
+        from: safeFrom(query.from),
+    };
+}
+
+// Where the back link of a conversation goes: 'from' when it is safe, else the task's factory screen.
+export const backHref = (route) => safeFrom(route.from) ?? paths.factory(route.projectId);

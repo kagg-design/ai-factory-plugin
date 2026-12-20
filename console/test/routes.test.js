@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildTable, matchRoute, paths } from '../ui/src/routes.js';
+import { backHref, buildTable, conversationRoute, matchRoute, paths, safeFrom } from '../ui/src/routes.js';
 
 const table = buildTable([
     { name: 'factory', pattern: '/factory/:projectId' },
@@ -37,4 +37,36 @@ test('screens of other tasks register without taking each other\'s hashes', () =
         /Two screens register the route '\/factory\/:b' \(also '\/factory\/:a'\)/, 'parameter names do not make another route');
     assert.doesNotThrow(() => buildTable([{ name: 'a', pattern: '/factory/:a' }, { name: 'b', pattern: '/factory/new' }]), 'a literal is another route');
     assert.throws(() => buildTable([{ name: 'a', pattern: 'inbox' }]), /pattern/);
+});
+
+test("'from' is accepted only as an in-app '#/' route", () => {
+    for (const value of ['#/', '#/inbox', '#/inbox?question=q1&task=T-42', '#/factory/example-0a1b2c3d']) assert.equal(safeFrom(value), value, value);
+    for (const value of [null, undefined, '', 'https://example.invalid/', 'http:#/x', '//example.invalid', '#//example.invalid', '#/a//b',
+        '/#/inbox', 'inbox', '#inbox', 'javascript:alert(1)', '#/x\\y', ' #/inbox', '#/in box', '#/x\ny', '#/x\ty', `#/${'a'.repeat(2000)}`, 42]) {
+        assert.equal(safeFrom(value), null, JSON.stringify(value));
+    }
+});
+
+const opened = (hash) => {
+    const found = matchRoute(table, hash);
+    return found?.route.name === 'conversation' ? conversationRoute(found.params, found.query) : null;
+};
+
+test('a conversation route keeps its anchor and only a safe back link', () => {
+    const hash = paths.conversation('example-0a1b2c3d', 'T-42', { anchor: 'c1:0:2', from: '#/inbox?question=q1' });
+    assert.equal(hash, '#/factory/example-0a1b2c3d/task/T-42/conversation?anchor=c1%3A0%3A2&from=%23%2Finbox%3Fquestion%3Dq1');
+    assert.deepEqual(opened(hash), { projectId: 'example-0a1b2c3d', taskId: 'T-42', anchor: 'c1:0:2', session: null, at: null, from: '#/inbox?question=q1' });
+    assert.equal(backHref(opened(hash)), '#/inbox?question=q1');
+    for (const from of ['https://example.invalid/', '//example.invalid', '#//example.invalid', 'x']) {
+        const route = opened(`#/factory/example-0a1b2c3d/task/T-42/conversation?from=${encodeURIComponent(from)}`);
+        assert.equal(route.from, null, from);
+        assert.equal(backHref(route), '#/factory/example-0a1b2c3d', 'falls back to the factory screen');
+    }
+    assert.equal(paths.conversation('p', 'T-1', { from: 'https://example.invalid/' }), '#/factory/p/task/T-1/conversation', 'an unsafe from is never written');
+});
+
+test('an event link opens at its session and time', () => {
+    const hash = paths.conversation('p', 'T-1', { session: 'c1', at: '2026-12-01T10:00:00Z', from: paths.factory('p') });
+    assert.deepEqual(opened(hash), { projectId: 'p', taskId: 'T-1', anchor: null, session: 'c1', at: '2026-12-01T10:00:00Z', from: '#/factory/p' });
+    for (const hash of ['#/factory/p/task/T-1', '#/factory/p/task/T-1/other']) assert.equal(opened(hash), null, hash);
 });

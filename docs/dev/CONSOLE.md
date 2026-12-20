@@ -7,11 +7,11 @@ not needed by any factory or scheduler. Stopping it, or a crash, changes
 nothing for them.
 
 It has the service, its read API and live stream, the factories overview,
-the factory screen with its tasks by state, the metrics page, and the gap,
-error and disconnection banners. The conversation screens, answers, GO and
-the inbox are separate work. The service accepts direct requests from this
-machine, and, when the owner sets it up, requests from their own phone
-through `tailscale serve`: see [CONSOLE-PHONE.md](CONSOLE-PHONE.md).
+the factory screen with its tasks by state, the metrics page, the
+conversation page with search, and the gap, error and disconnection banners.
+Answers, GO and the inbox are separate work. The service accepts direct
+requests from this machine, and, when the owner sets it up, requests from
+their own phone through `tailscale serve`: see [CONSOLE-PHONE.md](CONSOLE-PHONE.md).
 
 ## Requirements
 
@@ -107,6 +107,7 @@ browser ──HTTP/SSE──▶ console/server (Node, 127.0.0.1 only)
 | `console/server/identity.js` | The request identity hook and the direct loopback resolver. |
 | `console/server/tailscale.js`, `tailscale-state.js`, `tailscale-proof.js` | Phone access: the resolver, the Tailscale state monitor and the per-connection proof. |
 | `console/server/read-model.js` | Caches, change polling and the `status` and `events` notifications. |
+| `console/server/conversation-store.js` | Whole conversations in memory for search and message links. |
 | `console/server/contracts.js` | Schema check, sequence gaps and session problems. |
 | `console/server/sources.js` | The child processes and the bridge client. |
 | `console/server/sse.js` | The event stream and its replay buffer. |
@@ -196,7 +197,39 @@ The service reads factory data only through these, and nothing else:
    full is a problem entry: `missing`, `rejected`, `unreadable`, `unscoped`,
    `partial-last-line` (a running transcript) and `not-indexed` (a task
    without an index). A factory without a known repository path cannot be
-   read and is reported as `repository-unresolved`.
+   read and is reported as `repository-unresolved`. Turns that are not
+   returned without a session problem are notices: `untimed` (turns without a
+   timestamp), `skipped-lines` (malformed lines) and `no-reviewer-entries`
+   (reviews have no transcript, so the index has no reviewer entry).
+
+### Whole conversations
+
+Search and message links need a task's whole conversation, not one page. The
+service reads it through the same contract: the shared reconciliation, then
+`factory sessions` pages of 1000 messages from offset 0 until `nextOffset` is
+`null`, at most 10,000 messages, so 10 pages (`truncated` beyond). The result
+stays in memory only, for 30 seconds, within 32 MiB in all; the least
+recently used conversation goes first, and one larger than 32 MiB is not
+kept. Nothing is written to disk. Whole reads run one at a time for the whole
+console, and concurrent readers of one task share one read, so a search over
+many tasks never starts many pwsh processes; a message link's read goes ahead
+of queued search reads.
+
+A search runs as one job per factory, or per task for a task's search: it
+reconciles once, reads each task once and holds what it read until it is done
+and for 30 seconds after, whatever the cache lifetime, so a search whose reads
+together take longer than that still completes. A request waits at most 4
+seconds; reads still running then go on in the job, the answer lists their
+tasks as `pending`, and the page asks again, waiting longer each time (2 s
+growing to 15 s, about two minutes in all). A repeat, another query or a
+task's search during the job reuses it without reconciling or reading again.
+At most eight jobs are kept. A factory without tasks is not reconciled.
+
+A link's page is cut from the whole read it was found in, and later scroll
+pages that a fresh whole read holds come from memory; a page at or past its
+end is read live, so new messages appear. The last page (`tail=1`) costs one
+`factory sessions` run when the conversation fits in one 1000-message page
+(that read is kept as the whole read) and two otherwise.
 
 The console reads no structured question records and has no questions
 endpoint; the inbox task adds them.
@@ -212,14 +245,17 @@ All routes answer JSON with `Cache-Control: no-store`. Errors have the form
 | `GET /api/factories` | `{ fetchedAt, stale, error, document, lastEvents }`: the status document of every factory, or `null` with an error. `lastEvents` maps the `projectId` of each factory whose event log the service has already read to its newest event, or `null` for an empty log; this request reads no event log itself. |
 | `GET /api/factories/<projectId>` | `{ status, project, events, history }`. `events` has `complete`, `passes`, `gaps`, `error`, `count`, `lastSeq`, `readAt`, `replayedStatuses` and the 50 most recent events. `history` has one entry per task of the event log, newest activity first, at most 100: `taskId`, `status` (replayed from its `task.*` events, `removed` after `task.removed`), `lastType`, `firstAt`, `lastAt`, `lastSeq`, `count`. 404 when the factory is not in the status document. |
 | `GET /api/factories/<projectId>/tasks/<taskId>/events` | `events`, `complete`, `passes`, `error`, `replayedStatus`, `projectComplete`, `projectGaps`, `gapsInTaskRange`. |
-| `GET /api/factories/<projectId>/tasks/<taskId>/conversation?offset=0&limit=100` | `{ conversation, problems, reconcile, error }`. `conversation` is the `factory sessions` document; `limit` is 1-1000 and `offset` 0-2147483647. 404 when the task is not in the status document. |
+| `GET /api/factories/<projectId>/tasks/<taskId>/conversation?offset=0&limit=100` | `{ conversation, anchor, problems, notices, reconcile, error }`. `conversation` is the `factory sessions` document; `limit` is 1-1000 and `offset` 0-2147483647. 404 when the task is not in the status document. Instead of `offset`, at most one of: `anchor=<anchor>` (1-300 characters), `session=<sessionId>[&at=<time>]` (an event's session: its last message at or before the time, else its first; `at` is ISO 8601 with seconds and a zone, such as `2026-12-01T10:00:00Z`) or `tail=1` (the last page). With `anchor` or `session` the answer is the page that holds the message, aligned to `limit`, and `anchor` is `{ anchor or session/at, found, message }`; a message that is not found opens the first page. When the whole conversation cannot be read, the first page is read instead and `anchor` also has `error`. |
+| `GET /api/factories/<projectId>/search?q=<text>[&taskId=<id>][&offset=0][&limit=20]` | `{ query, taskId, results, paging, tasks, complete, error }`. `q` is 1-200 characters, matched as literal text, case-insensitively, in message text and tool step summaries; it is never a pattern. Without `taskId`, every task the status document lists is searched. `limit` is 1-100 and `offset` 0-100000. Each result has `taskId`, `sessionId`, `anchor`, `role`, `sessionRole`, `timestamp`, `field` (`text` or `tool`) and a one-line `snippet` of about 120 characters around the match. `tasks` gives each task's `state` (`searched`, `pending` or `error`), message count, `truncated` and match count. 404 for an unknown factory or a `taskId` it does not list. |
 | `GET /api/metrics?weeks=8` | `{ status, scope: "all", projectId: null, report, error }`: the weekly report of every factory in the status document and their total ([FACTORY-METRICS.md](FACTORY-METRICS.md)). `weeks` is 1-26. `report` is `null` with `error.kind = "metrics-read"` when the bridge failed, and `null` without an error when the status document itself is unusable (see `status.error`). |
 | `GET /api/factories/<projectId>/metrics?weeks=8` | The same for one factory (`scope: "factory"`). 404 when the factory is not in the status document. |
 | `GET /api/stream` | The event stream, below. |
 | `POST /api/console/shutdown` | Used by `factory console stop`; needs the `X-Console-Token` header from `console.json`. |
 
 A task ID outside the pattern in [Child processes](#child-processes) is
-refused with 400 (`error.kind = "task-id"`) on both task routes. On the
+refused with 400 (`error.kind = "task-id"`) on both task routes and as the
+search `taskId`. Other invalid parameters are 400 with `error.kind` `paging`,
+`query` or `target`. A refused request starts no child process. On the
 metrics routes, a factory ID that does not match
 `^[A-Za-z0-9][A-Za-z0-9._-]*$` (at most 200 characters) is refused with 400
 (`project-id`), and a `weeks` value that is not a whole number from 1 to 26
@@ -323,9 +359,32 @@ the header, and is set before the first paint.
   since moves to the finished group. Each task
   shows its age and the time since its last change, and links to its
   questions (`#/inbox?task=<projectId>/<taskId>`) and its conversation
-  (`#/factory/<projectId>/task/<taskId>/conversation`). Expanded, it shows its
-  event history with the gaps of the log inside its range. Its Metrics button
-  opens the factory's weeks.
+  (`#/factory/<projectId>/task/<taskId>/conversation`), which opens at the
+  latest message. Expanded, it shows its event history with the gaps of the
+  log inside its range; an event with a session links to the conversation at
+  that session. Above the groups, a search covers the conversations of the
+  tasks the status document lists. Its Metrics button opens the factory's
+  weeks.
+- **Conversation** (`screens/conversation.jsx`, `Conversation.jsx`):
+  `#/factory/<projectId>/task/<taskId>/conversation?anchor=<anchor>&from=<route>`.
+  The messages of every session of the task in order, each with its speaker
+  (`orchestrator`, `worker`, `user`, `operator` for a person writing to an
+  orchestrator, `tool` for a turn that only ran tools, `system`), its UTC
+  time shown in local time and its session. Long text and tool steps start
+  collapsed; a tool step shows its input summary and output length, because
+  the index never returns tool output. Without `anchor` the page opens at the
+  latest message; `session=<id>&at=<time>` opens it at an event's session.
+  Earlier and later pages load as the reader scrolls. A found anchor is
+  scrolled to and highlighted; an unknown one shows a notice and the page
+  opens at the start. A search box searches the whole conversation, not only
+  the loaded pages. Session problems and notices are banners.
+- **Back link**: `from` is used only when it is an in-app hash route: it
+  starts with `#/` and has no `//`, backslash, white space or control
+  character, so it can name no scheme or host and is no open redirect.
+  Otherwise the back link goes to the task's factory screen. The inbox links
+  to a question's message with `anchor` and `from=#/inbox...`; these
+  parameter names are a contract (`paths.conversation` and `safeFrom` in
+  `console/ui/src/routes.js`).
 - **Metrics** (`#/metrics`, `Metrics.jsx`): the fixed board baseline with its
   source and period, then the current UTC week in total and per factory:
   tasks done, creation and pickup to done, the operator wait by kind, the share
@@ -347,9 +406,10 @@ the header, and is set before the first paint.
   (`/factory/:a` and `/factory/:b`), make `buildTable` throw when the page
   loads, so the console shows nothing until one is renamed; the build does
   not check it. A hash no screen has shows a short notice. `paths` in
-  `console/ui/src/routes.js` builds the links, also to the inbox and
-  conversation screens before they exist; `paths.metrics(projectId)` opens
-  one factory's metrics (`screens/factory-metrics.jsx`).
+  `console/ui/src/routes.js` builds the links, also to the inbox screen
+  before it exists; `paths.metrics(projectId)` opens one factory's metrics
+  (`screens/factory-metrics.jsx`) and `paths.conversation(projectId, taskId,
+  { anchor, session, at, from })` a conversation.
 - **Gap banner** (`GapBanner.jsx`): every unknown schema, stale status,
   incomplete event read, `seq` gap and session problem is listed, never
   collapsed into a number.
@@ -416,6 +476,14 @@ The build fails while the lock file holds any host but the npm registry.
   over fixture status JSON, including an unknown schema and a failed read;
   event logs with gaps, reordering and incomplete reads; session pages with
   missing, rejected, unreadable, unscoped, partial-line and unindexed cases;
+  the index notices; search validation, bounds, literal matching across every
+  page and task, pending and failed reads, unknown factories and tasks and
+  cross-site refusal; a factory search whose reads outlast the cache lifetime,
+  which must complete with one read per task and one reconciliation; anchors
+  across pages, moved anchors, event sessions, a failed whole read and the
+  last page; pages served from a whole read without more `factory sessions`
+  runs; the conversation store's paging, age and size bounds and its urgent
+  reads;
   the read bridge against a real log with a missing segment and a partial line,
   also through the metrics operation, which keeps an unchanged log's read and
   reads a changed one again; probes and event reads answered while a slow
@@ -428,7 +496,8 @@ The build fails while the lock file holds any host but the npm registry.
   intervals while the status read is held back; event reads that do not wait
   for a slow status read; task summaries from the event log; the task groups
   and the waiting-for-operator counts against `test/fixtures/status-v1.json`;
-  and the route table.
+  and the route table with the conversation route and its `from` back link
+  check.
 - `tests/console.tests.ps1` (run by `tests/run-tests.ps1`): start, stop and
   status idempotency, the loopback listener, the token kept out of status,
   dead and reused PIDs, a corrupt record, an abandoned lock, a busy port,

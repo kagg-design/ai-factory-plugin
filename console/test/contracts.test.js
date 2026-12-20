@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkStatusDocument, conversationProblems, findSequenceGaps, gapsWithin, projectDataPath, statusFingerprint, summarizeTasks } from '../server/contracts.js';
+import { checkStatusDocument, conversationNotices, conversationProblems, findSequenceGaps, gapsWithin, projectDataPath, statusFingerprint, summarizeTasks } from '../server/contracts.js';
 import { event, fixture } from './fixtures.js';
 
 test('sequence gaps, a missing start and reordering are all reported', () => {
@@ -60,4 +60,15 @@ test('task summaries replay each task from its events, newest activity first', (
     assert.equal(summaries[1].firstAt, '2026-12-17T15:00:00Z');
     assert.equal(summaries[1].lastSeq, 3);
     assert.equal(summarizeTasks([event(1, 'A'), event(2, 'B'), event(3, 'C')], 2).length, 2, 'the list is bounded');
+});
+
+test('turns the index cannot place and the absent reviewer entries are notices', () => {
+    const notices = conversationNotices(fixture('sessions-problems.json'));
+    assert.deepEqual(notices.map((notice) => [notice.kind, notice.sessionId, notice.count]),
+        [['untimed', 'o6', 2], ['skipped-lines', 'o6', 1], ['no-reviewer-entries', null, null]]);
+    assert.match(notices[0].reason, /2 turns without a timestamp/);
+    assert.match(notices[2].reason, /no reviewer entries/);
+    const reviewed = { sessions: [{ role: 'reviewer', sessionId: 'r1', untimed: 0, skippedLines: 0 }] };
+    assert.deepEqual(conversationNotices(reviewed), [], 'a reviewer entry removes the notice');
+    assert.deepEqual(conversationNotices(null), []);
 });

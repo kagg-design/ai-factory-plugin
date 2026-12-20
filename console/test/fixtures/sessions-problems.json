@@ -12,7 +12,9 @@
     { "role": "worker", "engine": "claude", "attempt": 2, "sessionId": "c4", "status": "unreadable", "transcriptPath": "D:\\claude-home\\projects\\w\\c4.jsonl",
       "messageCount": 0, "partialLastLine": false, "skippedLines": 0, "outsideWindow": 0, "untimed": 0 },
     { "role": "orchestrator", "engine": "gemini", "attempt": 2, "sessionId": "g5", "status": "unscoped", "transcriptPath": "D:\\factory\\sessions\\google-orchestrator-g5.json",
-      "messageCount": 0, "partialLastLine": false, "skippedLines": 0, "outsideWindow": 0, "untimed": 0 }
+      "messageCount": 0, "partialLastLine": false, "skippedLines": 0, "outsideWindow": 0, "untimed": 0 },
+    { "role": "orchestrator", "engine": "claude", "attempt": 1, "sessionId": "o6", "status": "ok", "transcriptPath": "D:\\claude-home\\projects\\o\\o6.jsonl",
+      "messageCount": 0, "partialLastLine": false, "skippedLines": 1, "outsideWindow": 7, "untimed": 2 }
   ],
   "missing": [
     { "sessionId": "c2", "role": "worker", "attempt": 2, "transcriptPath": "D:\\claude-home\\projects\\w\\c2.jsonl", "reason": "Transcript file is missing." },

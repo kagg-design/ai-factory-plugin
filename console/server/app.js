@@ -7,6 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { assertLoopbackHost, CONSOLE_HOST } from './config.js';
 import { isProjectId, isTaskId } from './contracts.js';
+import { QUERY_MAX } from './conversation-store.js';
 import { createIdentityMiddleware } from './identity.js';
 
 const MAX_INT32 = 2_147_483_647;
@@ -32,6 +33,28 @@ function pageNumber(value, fallback, min, max) {
     if (!/^\d+$/.test(value)) return NaN;
     const number = Number(value);
     return number >= min && number <= max ? number : NaN;
+}
+
+const badRequest = (response, kind, message) => send(response, 400, { error: { kind, message } });
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+// An event time: ISO 8601 with seconds and a zone, as the event log writes it.
+const EVENT_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+// Which message a conversation request opens at: an anchor, an event's session
+// and time, the last page, or none. A string is an error to answer with.
+function conversationTarget(params) {
+    const anchor = params.get('anchor');
+    const session = params.get('session');
+    const at = params.get('at');
+    const tail = params.get('tail');
+    if ([anchor, session, tail].filter((value) => value !== null).length > 1) return 'Give only one of anchor, session and tail.';
+    if (anchor !== null && (anchor === '' || anchor.length > 300 || /[\0-\x1f\x7f]/.test(anchor))) return 'anchor must be 1 to 300 characters without control characters.';
+    if (session !== null && !SESSION_ID.test(session)) return 'session must be a session ID of letters, digits, dots, colons, underscores and hyphens.';
+    if (at !== null && (session === null || !EVENT_TIME.test(at) || Number.isNaN(Date.parse(at)))) return 'at must be an ISO 8601 time with seconds and a zone, such as 2026-12-01T10:00:00Z, and needs session.';
+    if (tail !== null && tail !== '1') return 'tail must be 1.';
+    if (anchor !== null) return { target: { anchor }, tail: false };
+    if (session !== null) return { target: at === null ? { session } : { session, at }, tail: false };
+    return { target: null, tail: tail === '1' };
 }
 
 function tokenMatches(expected, given) {
@@ -70,6 +93,7 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
             if (!isProjectId(projectId)) return send(response, 400, { error: { kind: 'project-id', message: 'A factory ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.' } });
             return metrics(response, url, projectId);
         }
+        if (section === 'search' && parts.length === 3) return search(response, url, projectId);
         if (section !== 'tasks' || !taskId || parts.length !== 5) return notFound(response);
         if (!isTaskId(taskId)) return send(response, 400, { error: { kind: 'task-id', message: 'A task ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.' } });
         if (leaf === 'events') {
@@ -81,7 +105,9 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
             const offset = pageNumber(url.searchParams.get('offset'), 0, 0, MAX_INT32);
             const limit = pageNumber(url.searchParams.get('limit'), 100, 1, 1000);
             if (Number.isNaN(offset) || Number.isNaN(limit)) return send(response, 400, { error: { kind: 'paging', message: 'offset must be from 0 to 2147483647 and limit from 1 to 1000.' } });
-            const conversation = await readModel.getConversation(projectId, taskId, { offset, limit });
+            const opening = conversationTarget(url.searchParams);
+            if (typeof opening === 'string') return badRequest(response, 'target', opening);
+            const conversation = await readModel.getConversation(projectId, taskId, { offset, limit, ...opening });
             if (conversation?.unknownTask) return notFound(response, `Task '${taskId}' is not in the status document of '${projectId}'.`);
             return conversation ? send(response, 200, conversation) : notFound(response, `Factory '${projectId}' is not in the status document.`);
         }
@@ -94,6 +120,22 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
         if (Number.isNaN(weeks)) return send(response, 400, { error: { kind: 'weeks', message: 'weeks must be a whole number from 1 to 26.' } });
         const result = await readModel.getMetrics({ weeks, projectId });
         return result ? send(response, 200, result) : notFound(response, `Factory '${projectId}' is not in the status document.`);
+    }
+
+    // GET /api/factories/<projectId>/search?q=<text>[&taskId=<id>][&offset][&limit]
+    async function search(response, url, projectId) {
+        const query = url.searchParams.get('q');
+        const length = query === null ? 0 : [...query].length;
+        if (length < 1 || length > QUERY_MAX || !query.trim()) return badRequest(response, 'query', `q must be 1 to ${QUERY_MAX} characters of text.`);
+        const taskId = url.searchParams.get('taskId');
+        if (taskId !== null && !isTaskId(taskId)) return badRequest(response, 'task-id', 'A task ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.');
+        const offset = pageNumber(url.searchParams.get('offset'), 0, 0, 100_000);
+        const limit = pageNumber(url.searchParams.get('limit'), 20, 1, 100);
+        if (Number.isNaN(offset) || Number.isNaN(limit)) return badRequest(response, 'paging', 'offset must be from 0 to 100000 and limit from 1 to 100.');
+        const found = await readModel.search(projectId, { query, taskId, offset, limit });
+        if (!found) return notFound(response, `Factory '${projectId}' is not in the status document.`);
+        if (found.unknownTask) return notFound(response, `Task '${taskId}' is not in the status document of '${projectId}'.`);
+        return send(response, 200, found);
     }
 
     function serveStatic(request, response, url) {

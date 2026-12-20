@@ -4,9 +4,12 @@
 
 import { EventEmitter } from 'node:events';
 import {
-    checkStatusDocument, conversationProblems, findSequenceGaps, gapsWithin,
+    checkStatusDocument, conversationNotices, conversationProblems, findSequenceGaps, gapsWithin,
     isTaskId, lastSequence, projectDataPath, statusFingerprint, summarizeTasks,
 } from './contracts.js';
+import {
+    ConversationStore, describeMatch, findMatches, FULL_PAGE, locateMessage, pageFits, pageOf, readWholeConversation,
+} from './conversation-store.js';
 
 const sourceError = (kind, error) => ({ kind, message: String(error?.message ?? error) });
 
@@ -29,10 +32,15 @@ export class ReadModel extends EventEmitter {
     // statusChangeMinMs: a changed state file triggers a status read no sooner
     // than this after the last one finished, because one read of every factory
     // can take seconds of pwsh time.
-    constructor({ sources, statusFloorMs = 60_000, statusChangeMinMs = 20_000, probeIntervalMs = 2_000, reconcileThrottleMs = 15_000, metricsMaxAgeMs = 60_000, now = Date.now, log = () => {} }) {
+    // searchBudgetMs: how long a search waits for whole-conversation reads; the
+    // reads go on in the background and the answer lists the pending tasks.
+    // searchFreshMs: how long a finished search job answers new queries.
+    constructor({ sources, statusFloorMs = 60_000, statusChangeMinMs = 20_000, probeIntervalMs = 2_000, reconcileThrottleMs = 15_000, metricsMaxAgeMs = 60_000, searchBudgetMs = 4_000, searchFreshMs = 30_000, searchJobsMax = 8, conversationStore = null, now = Date.now, log = () => {} }) {
         super();
-        Object.assign(this, { sources, statusFloorMs, statusChangeMinMs, probeIntervalMs, reconcileThrottleMs, metricsMaxAgeMs, now, log });
+        Object.assign(this, { sources, statusFloorMs, statusChangeMinMs, probeIntervalMs, reconcileThrottleMs, metricsMaxAgeMs, searchBudgetMs, searchFreshMs, searchJobsMax, now, log });
         this.metrics = new Map();
+        this.conversations = conversationStore ?? new ConversationStore({ now });
+        this.searchJobs = new Map();
         this.status = { fetchedAt: null, document: null, error: null };
         this.statusPrint = null;
         // Counts changes of the status document; cache keys use it, not the document.
@@ -228,24 +236,148 @@ export class ReadModel extends EventEmitter {
         return pending;
     }
 
+    // Every page of one task's conversation, from memory while it is fresh.
+    wholeConversation(project, taskId, options) {
+        const { projectId, repositoryPath } = project;
+        return this.conversations.whole(`${projectId}\0${taskId}`,
+            ({ offset, limit }) => this.sources.readConversation({ repositoryPath, taskId, offset, limit }), options);
+    }
+
+    // The page a link opens: the one that holds its message, cut from the same
+    // whole read. An unknown message, or a whole read that failed, opens the start.
+    async linkedPage(project, taskId, target, limit, read) {
+        let whole = null;
+        let error = null;
+        try {
+            whole = await this.wholeConversation(project, taskId, { urgent: true });
+        } catch (failure) {
+            error = sourceError('sessions-read', failure);
+        }
+        const index = whole ? locateMessage(whole.messages, target) : -1;
+        if (index >= 0) {
+            return { conversation: pageOf(whole, Math.floor(index / limit) * limit, limit), anchor: { ...target, found: true, message: whole.messages[index].anchor } };
+        }
+        const conversation = whole ? pageOf(whole, 0, limit) : await read(0);
+        return { conversation, anchor: { ...target, found: false, message: null, ...(error ? { error } : {}) } };
+    }
+
+    // The last page: from a fresh whole read, else from the first page when it
+    // is the whole conversation (kept for scrolling), else one more page read.
+    async lastPage(project, taskId, limit, read) {
+        const key = `${project.projectId}\0${taskId}`;
+        const last = (total) => Math.max(0, Math.floor((total - 1) / limit) * limit);
+        const cached = this.conversations.peek(key);
+        if (cached && !cached.truncated) return pageOf(cached, last(cached.total), limit);
+        const first = await this.sources.readConversation({ repositoryPath: project.repositoryPath, taskId, offset: 0, limit: FULL_PAGE });
+        if (first?.paging?.nextOffset === null) {
+            const whole = await readWholeConversation(null, { first, maxMessages: this.conversations.maxMessages });
+            this.conversations.keep(key, whole);
+            return pageOf(whole, last(whole.total), limit);
+        }
+        const total = first?.paging?.total;
+        return read(Number.isInteger(total) ? last(total) : 0);
+    }
+
     // `factory sessions` does not reconcile, so `factory status` runs first, at most once per throttle window.
-    async getConversation(projectId, taskId, { offset = 0, limit = 100 } = {}) {
+    // target: { anchor } or { session, at } opens the page that holds that message; tail opens the last page.
+    // A page that a fresh whole read holds comes from memory, without another `factory sessions` run.
+    async getConversation(projectId, taskId, { offset = 0, limit = 100, target = null, tail = false } = {}) {
         const { project } = await this.findProject(projectId);
         if (!project) return null;
         const repositoryPath = project.repositoryPath;
         if (!repositoryPath) {
-            return { projectId, taskId, conversation: null, problems: [], reconcile: null, error: { kind: 'repository-unresolved', message: 'The factory has no known repository path; its sessions cannot be read.' } };
+            return { projectId, taskId, conversation: null, problems: [], notices: [], reconcile: null, error: { kind: 'repository-unresolved', message: 'The factory has no known repository path; its sessions cannot be read.' } };
         }
         // Nothing is started for a task the status document does not list.
         if (!isTaskId(taskId) || !(project.tasks ?? []).some((task) => task?.taskId === taskId)) return { unknownTask: true };
         const shared = await this.reconcileProject(projectId, repositoryPath);
         const reconcile = { ran: shared?.ran ?? false, at: new Date(this.reconciledAt.get(projectId)).toISOString(), error: shared?.error ?? null };
+        const read = (from) => this.sources.readConversation({ repositoryPath, taskId, offset: from, limit });
         try {
-            const conversation = await this.sources.readConversation({ repositoryPath, taskId, offset, limit });
-            return { projectId, taskId, conversation, problems: conversationProblems(conversation), reconcile, error: null };
+            let conversation;
+            let anchor = null;
+            if (target) ({ conversation, anchor } = await this.linkedPage(project, taskId, target, limit, read));
+            else if (tail) conversation = await this.lastPage(project, taskId, limit, read);
+            else {
+                const cached = this.conversations.peek(`${projectId}\0${taskId}`);
+                conversation = cached && pageFits(cached, offset, limit) ? pageOf(cached, offset, limit) : await read(offset);
+            }
+            return { projectId, taskId, conversation, anchor, problems: conversationProblems(conversation), notices: conversationNotices(conversation), reconcile, error: null };
         } catch (error) {
-            return { projectId, taskId, conversation: null, problems: [], reconcile, error: sourceError('sessions-read', error) };
+            return { projectId, taskId, conversation: null, problems: [], notices: [], reconcile, error: sourceError('sessions-read', error) };
         }
+    }
+
+    // One search job per factory (and per searched task): it reconciles once,
+    // reads each task once and holds what it read until it is done and for
+    // searchFreshMs after. Asking again while it runs, or with another query,
+    // reuses it, so reads that together outlast the store's lifetime still
+    // complete, and a repeat neither reconciles nor queues reads again.
+    searchJob(project, taskId, ids) {
+        const key = (id) => `${project.projectId}\0${id ?? ''}`;
+        const usable = (job) => job && ids.every((id) => job.ids.includes(id)) &&
+            (job.finishedAt === null || this.now() - job.finishedAt < this.searchFreshMs);
+        const own = this.searchJobs.get(key(taskId));
+        if (usable(own)) return own;
+        const all = taskId === null ? null : this.searchJobs.get(key(null));
+        if (usable(all)) return all;
+        const job = { ids, settled: new Map(), finishedAt: null, reconcile: null };
+        job.reconciled = this.reconcileProject(project.projectId, project.repositoryPath).then((result) => { job.reconcile = result; });
+        job.done = job.reconciled.then(() => Promise.all(ids.map((id) => this.wholeConversation(project, id).then(
+            (whole) => job.settled.set(id, { whole, memo: null }),
+            (error) => job.settled.set(id, { error: sourceError('sessions-read', error) }))))).then(() => {
+            job.finishedAt = this.now();
+            const timer = setTimeout(() => { if (this.searchJobs.get(key(taskId)) === job) this.searchJobs.delete(key(taskId)); }, this.searchFreshMs);
+            timer.unref?.();
+        });
+        this.searchJobs.delete(key(taskId));
+        this.searchJobs.set(key(taskId), job);
+        // Bounded: the oldest finished jobs let go of what they hold.
+        for (const [name, held] of this.searchJobs) {
+            if (this.searchJobs.size <= this.searchJobsMax) break;
+            if (held.finishedAt !== null) this.searchJobs.delete(name);
+        }
+        return job;
+    }
+
+    // Literal search over whole conversations: one task, or every task the
+    // status document lists. Reads that outlast the budget keep running in the
+    // search job, so asking again finds them there.
+    async search(projectId, { query, taskId = null, offset = 0, limit = 20, budgetMs = this.searchBudgetMs }) {
+        const { project } = await this.findProject(projectId);
+        if (!project) return null;
+        const listed = (project.tasks ?? []).map((task) => task?.taskId).filter(isTaskId);
+        if (taskId !== null && !listed.includes(taskId)) return { unknownTask: true };
+        const answer = (fields) => ({ projectId, query, taskId, results: [], paging: { offset, limit, returned: 0, total: 0, nextOffset: null }, tasks: [], complete: true, error: null, ...fields });
+        if (!project.repositoryPath) {
+            return answer({ error: { kind: 'repository-unresolved', message: 'The factory has no known repository path; its sessions cannot be read.' } });
+        }
+        const ids = taskId !== null ? [taskId] : listed;
+        // A factory with no tasks has nothing to reconcile or read.
+        if (!ids.length) return answer({});
+        const job = this.searchJob(project, taskId, ids);
+        await job.reconciled;
+        let timer;
+        await Promise.race([job.done, new Promise((resolve) => { timer = setTimeout(resolve, budgetMs); timer.unref?.(); })]);
+        clearTimeout(timer);
+        const tasks = [];
+        const matches = [];
+        for (const id of ids) {
+            const read = job.settled.get(id);
+            if (!read) { tasks.push({ taskId: id, state: 'pending' }); continue; }
+            if (read.error) { tasks.push({ taskId: id, state: 'error', error: read.error }); continue; }
+            // Repeats and later pages of one query reuse its matches.
+            if (read.memo?.query !== query) read.memo = { query, matches: findMatches(read.whole.messages, query) };
+            const found = read.memo.matches;
+            tasks.push({ taskId: id, state: 'searched', messages: read.whole.total, truncated: read.whole.truncated, matches: found.length, problems: conversationProblems(read.whole.meta).length });
+            for (const match of found) matches.push({ id, match, messages: read.whole.messages });
+        }
+        const results = matches.slice(offset, offset + limit).map(({ id, match, messages }) => ({ taskId: id, ...describeMatch(messages, match, query) }));
+        const next = offset + results.length;
+        return answer({
+            results, tasks, complete: tasks.every((task) => task.state !== 'pending'), reconcileError: job.reconcile?.error ?? null,
+            paging: { offset, limit, returned: results.length, total: matches.length, nextOffset: next < matches.length ? next : null },
+        });
     }
 
     // Polling runs only while someone watches the stream.

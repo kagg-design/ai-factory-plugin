@@ -11,7 +11,7 @@
   "scripts": {
     "build": "vite build --config ui/vite.config.js && node ui/build-check.js",
     "lock": "npm install --package-lock-only --ignore-scripts --no-audit --no-fund && node ui/clean-lock.js",
-    "test": "node --test test/api.test.js test/bind.test.js test/config.test.js test/contracts.test.js test/imports.test.js test/live.test.js test/metrics.test.js test/read-model.test.js test/routes.test.js test/sources.test.js test/sse.test.js test/tailscale-proof.test.js test/tailscale-state.test.js test/tailscale.test.js test/tasks.test.js"
+    "test": "node --test test/api.test.js test/bind.test.js test/config.test.js test/contracts.test.js test/conversation-store.test.js test/imports.test.js test/live.test.js test/metrics.test.js test/read-model.test.js test/routes.test.js test/search.test.js test/sources.test.js test/sse.test.js test/tailscale-proof.test.js test/tailscale-state.test.js test/tailscale.test.js test/tasks.test.js"
   },
   "devDependencies": {
     "@tailwindcss/forms": "0.5.10",
