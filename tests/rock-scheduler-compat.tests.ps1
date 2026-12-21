@@ -45,9 +45,7 @@ function Test-RockDisabledScheduler {
             $SourceRoot = $fixturePlugin
         }
         foreach ($compilerInput in @(@{source='FakeClaude.cs';output=$fakeClaude}, @{source='FakeCodex.cs';output=$fakeCodex})) {
-            $compile = ". '" + (Join-Path $PSScriptRoot 'test-executable.ps1').Replace("'","''") + "'; " + "Build-FactoryTestExecutable -Path '" + (Join-Path $PSScriptRoot $compilerInput.source).Replace("'", "''") + "' -OutputAssembly '" + $compilerInput.output.Replace("'", "''") + "'"
-            $compiled = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile','-Command',$compile) -TimeoutSeconds 60
-            if ($compiled.exitCode -ne 0) { throw $compiled.output }
+            Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot $compilerInput.source) -OutputAssembly $compilerInput.output
         }
         git -C $repository init --quiet --initial-branch=develop
         git init --bare --quiet $remote

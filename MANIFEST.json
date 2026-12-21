@@ -244,6 +244,7 @@
     "tests/reject-legacy-worktree.tests.ps1",
     "tests/retained-worker-worktree.tests.ps1",
     "tests/worker-launch.tests.ps1",
+    "tests/worker-reconciliation.helpers.ps1",
     "tests/worker-worktree-fixture.ps1",
     "tests/remote-branch-cleanup.tests.ps1",
     "tests/blocked-pr-promotion.tests.ps1",

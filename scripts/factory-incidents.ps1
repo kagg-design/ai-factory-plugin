@@ -408,6 +408,162 @@ function Reset-FactoryIncidentForNewBase {
     $Item.reviews=@();$Item.result=$null;$Item.error='';$Item.worktree='';$Item.runner=$null;$Item.attemptId=''
 }
 
+function Invoke-FactoryIncidentValidation {
+    param(
+        [string]$RuntimeHome, $Incident, $Policy, [string]$Worktree, [string]$JobDirectory,
+        [switch]$Installation, $Request, [scriptblock]$ValidationInvoker
+    )
+
+    # Only these independent fixtures have been checked for concurrent execution.
+    # A custom script (or a synchronous test callback) remains an ordering barrier.
+    $independent = @('tests/rock-publication.tests.ps1', 'tests/worker-chat-attention-amend.tests.ps1', 'tests/powershell7-runtime.tests.ps1')
+    $scripts = @($Policy.validationScripts)
+    $prefix = if ($Installation) { 'installation-validation' } else { 'validation' }
+    $receipt = Join-Path $JobDirectory "$prefix.json"
+    $results = [object[]]::new($scripts.Count)
+    $active = [Collections.Generic.List[object]]::new()
+    $next = 0
+    $failed = $null
+
+    # Load the trusted host helper, never the candidate's runner, in the two
+    # runspaces. Only the child pwsh processes execute candidate test code.
+    $run = {
+        param($Common, $Directory, $ScriptName, $Timeout, $Isolated)
+        $ErrorActionPreference = 'Stop'
+        . $Common
+        $child = @{}
+        $temp = $null
+        try {
+            if ($Isolated) {
+                $temp = [IO.Directory]::CreateTempSubdirectory('fv-')
+                foreach ($name in [Environment]::GetEnvironmentVariables().Keys) {
+                    if ($name -match '^(CLAUDE|FACTORY_|CODEX_|ASANA_|GIT_|GITHUB_|ACTIONS_|GH_TOKEN$|OPENAI_API_KEY$|ANTHROPIC_API_KEY$)') {
+                        $child[$name] = $null
+                    }
+                }
+                foreach ($name in 'TEMP','TMP','TMPDIR') { $child[$name] = $temp.FullName }
+                $child.CLAUDE_FACTORY_HOME = [IO.Directory]::CreateDirectory((Join-Path $temp.FullName 'home')).FullName
+                $child.GIT_CONFIG_GLOBAL = Join-Path $temp.FullName 'gitconfig'
+                [IO.File]::WriteAllLines($child.GIT_CONFIG_GLOBAL, @('[user]','name = Factory Tests','email = tests@example.invalid',
+                    '[commit]','gpgSign = false','[core]','longpaths = true','autocrlf = false'))
+                $child.GIT_TERMINAL_PROMPT = '0'
+                $child.GCM_INTERACTIVE = 'Never'
+                $child.PATH = (@($PSHOME) + @($env:PATH.Split([IO.Path]::PathSeparator) | Where-Object {
+                    $dir = $_.Trim('"')
+                    $dir -and -not @('claude','claude.exe','claude.cmd','claude.bat','claude.ps1','claude.com' | Where-Object {
+                        [IO.File]::Exists([IO.Path]::Combine($dir,$_))
+                    }).Count
+                })) -join [IO.Path]::PathSeparator
+            }
+            $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $Directory $ScriptName),'-PluginRoot',$Directory)
+            Invoke-FactoryNativeProcess pwsh $arguments -Environment $child -WorkingDirectory $Directory -TimeoutSeconds $Timeout -KillProcessTreeOnTimeout -ReturnOnTimeout
+        } finally {
+            if ($temp) {
+                $temp.Refresh()
+                if ($temp.Exists -and -not $temp.LinkTarget -and $temp.Name -like 'fv-*' -and
+                    $temp.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())) {
+                    Remove-Item -LiteralPath $temp.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+
+    # The controller is the sole writer. Preserve the single-script fields
+    # for older consumers and always publish completed tests in policy order.
+    function Save-ValidationSnapshot($Last) {
+        $running = @($active | ForEach-Object { $_.info })
+        $current = if ($failed) { $failed } elseif ($running.Count) { $running[0] } else { $Last }
+        $progress = [pscustomobject]@{
+            stage = "validation-$($current.status)"; script = $current.script
+            scriptIndex = $current.scriptIndex; startedAt = $current.startedAt
+            runningScripts = $running; scripts = @($results | Where-Object { $null -ne $_ })
+        }
+        if ($Installation) { Write-FactoryJsonAtomic $receipt $progress }
+        else { Save-FactoryIncidentValidationProgress $RuntimeHome $Incident $progress $receipt }
+    }
+
+    try {
+        while ($active.Count -or ($next -lt $scripts.Count -and -not $failed)) {
+            while (-not $failed -and $next -lt $scripts.Count -and $active.Count -lt 2) {
+                $name = $scripts[$next]
+                $parallel = $name -in $independent -and $null -eq $ValidationInvoker
+                if ($active.Count -and ($active[0].handle.IsCompleted -or -not $parallel -or
+                    -not $active[0].parallel -or $active[0].info.script -eq $name)) { break }
+                $next++
+                $info = [ordered]@{ script=$name; scriptIndex=$next; startedAt=Get-FactoryUtcTimestamp; status='running' }
+                $job = @{ info=$info; parallel=$parallel; worker=$null; handle=$null; error=$null }
+                $active.Add($job)
+                Save-ValidationSnapshot $info
+                if ($ValidationInvoker) { break }
+                try {
+                    $job.worker = [PowerShell]::Create()
+                    $null = $job.worker.AddScript($run.ToString()).AddArgument((Join-Path $PSScriptRoot 'factory-common.ps1')).
+                        AddArgument($Worktree).AddArgument($name).AddArgument([int]$Policy.timeoutSeconds).AddArgument($parallel)
+                    $job.handle = $job.worker.BeginInvoke()
+                } catch { $job.error = $_.Exception.Message; break }
+            }
+            if (-not $ValidationInvoker -and -not $active[-1].error) {
+                $handles = [Threading.WaitHandle[]]@($active | ForEach-Object { $_.handle.AsyncWaitHandle })
+                $null = [Threading.WaitHandle]::WaitAny($handles)
+            }
+            foreach ($job in $active.ToArray()) {
+                if ($job.handle -and -not $job.handle.IsCompleted) { continue }
+                $info = $job.info
+                $info.exitCode = $null
+                $info.timeoutSeconds = [int]$Policy.timeoutSeconds
+                $info.timeoutStage = ''
+                try {
+                    if ($job.error) { throw $job.error }
+                    if ($ValidationInvoker) { $test = & $ValidationInvoker $Request $info.script }
+                    else { $test = $job.worker.EndInvoke($job.handle)[0] }
+                    $timedOut = [bool](Get-FactoryNestedValue $test 'timedOut' $false)
+                    $info.timeoutStage = [string](Get-FactoryNestedValue $test 'timeoutStage' '')
+                    $info.timeoutSeconds = [int](Get-FactoryNestedValue $test 'timeoutSeconds' $info.timeoutSeconds)
+                    $info.outputCaptureIncomplete = [bool](Get-FactoryNestedValue $test 'outputCaptureIncomplete' $false)
+                    $stdout = [string](Get-FactoryNestedValue $test 'stdout' '')
+                    $stderr = [string](Get-FactoryNestedValue $test 'stderr' '')
+                    $info.outputPath = Join-Path $JobDirectory "$prefix-$($info.scriptIndex)-output.json"
+                    $info.stdoutChars = $stdout.Length
+                    $info.stderrChars = $stderr.Length
+                    Write-FactoryJsonAtomic $info.outputPath @{
+                        stdoutTail=Get-FactoryIncidentOutputExcerpt $stdout; stderrTail=Get-FactoryIncidentOutputExcerpt $stderr
+                        stdoutChars=$stdout.Length; stderrChars=$stderr.Length
+                    }
+                    if ($timedOut) { $info.status = 'timeout' }
+                    else {
+                        if ($null -eq $test.exitCode) { throw 'No native validation exit code.' }
+                        $info.exitCode = [int]$test.exitCode
+                        $info.status = if ($info.exitCode) { 'failed' } else { 'passed' }
+                    }
+                } catch {
+                    $info.status = 'error'
+                    $info.error = Protect-FactoryIncidentText $_.Exception.Message 512
+                } finally {
+                    if ($job.worker) { $job.worker.Dispose() }
+                }
+                $info.completedAt = Get-FactoryUtcTimestamp
+                $results[$info.scriptIndex - 1] = $info
+                $null = $active.Remove($job)
+                # Stop scheduling on failure, but drain the already running peer
+                # with its own deadline before handing the worktree back.
+                if (-not $failed -and $info.status -ne 'passed') { $failed = $info }
+                Save-ValidationSnapshot $info
+            }
+        }
+    } finally {
+        foreach ($job in $active) { if ($job.worker) { $job.worker.Dispose() } }
+    }
+    if ($failed) {
+        $phase = if ($Installation) { 'Integration' } else { 'Native incident' }
+        switch ($failed.status) {
+            'timeout' { throw "$phase validation timed out in $($failed.script) during $($failed.timeoutStage) after $($failed.timeoutSeconds) seconds. Candidate and validation receipt retained." }
+            'error' { throw "$phase validation error in $($failed.script): $($failed.error)" }
+            default { throw "$phase validation failed: $($failed.script) (exit code $($failed.exitCode)). Candidate and validation receipt retained." }
+        }
+    }
+    return $results
+}
+
 function Invoke-FactoryIncidentRepair {
     param([string]$RuntimeHome, [string]$Id='', [scriptblock]$RepairInvoker, [scriptblock]$ValidationInvoker)
     $paths=Get-FactoryIncidentPaths $RuntimeHome
@@ -514,41 +670,7 @@ Return the requested JSON result: candidate, not-a-factory-defect, or needs-huma
             if (-not $changed.Count) { throw 'Codex reported a repair without a candidate diff.' }
             $add=Invoke-FactoryNativeProcess git (@('-C',$item.worktree,'add','--')+$changed) -TimeoutSeconds 30
             if ($add.exitCode) { throw 'Cannot snapshot candidate files.' }
-            $validationReceiptPath=Join-Path $jobDir 'validation.json'
-            $testIndex=0
-            foreach ($testScript in @($policy.validationScripts)) {
-                $testIndex++
-                $startedAt=Get-FactoryUtcTimestamp
-                $progress=[pscustomobject]@{stage='validation-running';script=$testScript;scriptIndex=$testIndex;startedAt=$startedAt;scripts=@($tests)}
-                Save-FactoryIncidentValidationProgress $RuntimeHome $item $progress $validationReceiptPath
-                try {
-                    if ($null -ne $ValidationInvoker) { $test=& $ValidationInvoker $request $testScript }
-                    else { $test=Invoke-FactoryNativeProcess pwsh @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $item.worktree $testScript),'-PluginRoot',$item.worktree) -WorkingDirectory $item.worktree -TimeoutSeconds ([int]$policy.timeoutSeconds) -KillProcessTreeOnTimeout -ReturnOnTimeout }
-                    $timedOut=[bool](Get-FactoryNestedValue $test 'timedOut' $false)
-                    $timeoutStage=[string](Get-FactoryNestedValue $test 'timeoutStage' '')
-                    $outputCaptureIncomplete=[bool](Get-FactoryNestedValue $test 'outputCaptureIncomplete' $false)
-                    $testTimeoutSeconds=[int](Get-FactoryNestedValue $test 'timeoutSeconds' ([int]$policy.timeoutSeconds))
-                    $stdout=[string](Get-FactoryNestedValue $test 'stdout' '')
-                    $stderr=[string](Get-FactoryNestedValue $test 'stderr' '')
-                    $outputPath=Join-Path $jobDir "validation-$testIndex-output.json"
-                    Write-FactoryJsonAtomic $outputPath @{stdoutTail=(Get-FactoryIncidentOutputExcerpt $stdout);stderrTail=(Get-FactoryIncidentOutputExcerpt $stderr);stdoutChars=$stdout.Length;stderrChars=$stderr.Length}
-                    $exitCode=if($timedOut){$null}else{[int]$test.exitCode}
-                    $testStatus=if($timedOut){'timeout'}elseif($exitCode){'failed'}else{'passed'}
-                    $tests+=@{script=$testScript;status=$testStatus;exitCode=$exitCode;timeoutStage=$timeoutStage;timeoutSeconds=$testTimeoutSeconds;outputCaptureIncomplete=$outputCaptureIncomplete;startedAt=$startedAt;completedAt=(Get-FactoryUtcTimestamp);outputPath=$outputPath;stdoutChars=$stdout.Length;stderrChars=$stderr.Length}
-                    $progress=[pscustomobject]@{stage="validation-$testStatus";script=$testScript;scriptIndex=$testIndex;startedAt=$startedAt;scripts=@($tests)}
-                    Save-FactoryIncidentValidationProgress $RuntimeHome $item $progress $validationReceiptPath
-                    if($timedOut){throw "Native incident validation timed out in $testScript during $timeoutStage after $testTimeoutSeconds seconds. Candidate and validation receipt retained."}
-                    if($exitCode){throw "Native incident validation failed: $testScript (exit code $exitCode). Candidate and validation receipt retained."}
-                } catch {
-                    if($progress.stage -eq 'validation-running'){
-                        $tests+=@{script=$testScript;status='error';exitCode=$null;startedAt=$startedAt;completedAt=(Get-FactoryUtcTimestamp)}
-                        $progress=[pscustomobject]@{stage='validation-error';script=$testScript;scriptIndex=$testIndex;startedAt=$startedAt;scripts=@($tests)}
-                        Save-FactoryIncidentValidationProgress $RuntimeHome $item $progress $validationReceiptPath
-                        throw "Native incident validation error in ${testScript}: $($_.Exception.Message)"
-                    }
-                    throw
-                }
-            }
+            $tests = @(Invoke-FactoryIncidentValidation -RuntimeHome $RuntimeHome -Incident $item -Policy $policy -Worktree $item.worktree -JobDirectory $jobDir -Request $request -ValidationInvoker $ValidationInvoker)
             $diff=Invoke-FactoryNativeProcess git (@('-c','diff.noprefix=false','-C',$item.worktree,'diff','--src-prefix=a/','--dst-prefix=b/','--binary','HEAD','--')+$changed) -TimeoutSeconds 60
             if ($diff.exitCode -or -not $diff.stdout.Trim()) { throw 'Validated candidate has no patch.' }
             $patchPath=Join-Path $jobDir 'candidate.patch'
@@ -1387,10 +1509,8 @@ function Install-FactoryIncidentCandidate {
                 if(-not $ignored.exitCode){throw "Reviewed candidate contains gitignored path: $filePath"}
                 if($ignored.exitCode -gt 1){throw "Cannot check ignore rules for reviewed candidate path: $filePath"}
             }
-            foreach($testScript in @($policy.validationScripts)){
-                $test=Invoke-FactoryNativeProcess pwsh @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $installWorktree $testScript),'-PluginRoot',$installWorktree) -WorkingDirectory $installWorktree -TimeoutSeconds ([int]$policy.timeoutSeconds) -KillProcessTreeOnTimeout -ReturnOnTimeout
-                if($test.exitCode -or $test.timedOut){throw "Integration validation failed: $testScript"}
-            }
+            $jobDir = Join-Path $paths.root "jobs/$Id/$($item.attemptId)"
+            $null = Invoke-FactoryIncidentValidation -RuntimeHome $RuntimeHome -Incident $item -Policy $policy -Worktree $installWorktree -JobDirectory $jobDir -Installation
             foreach($filePath in $ordinaryChanged){
                 $stage=Invoke-FactoryNativeProcess git @('-C',$installWorktree,'add','--',$filePath) -TimeoutSeconds 30
                 if($stage.exitCode){throw "Cannot stage reviewed candidate path: $filePath"}

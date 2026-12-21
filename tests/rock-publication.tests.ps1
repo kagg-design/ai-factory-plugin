@@ -10,15 +10,21 @@ function Set-PublicationTasks {param($Context,$Tasks) $m=Enter-FactoryMutex $Con
 function Invoke-PublicationCli {param([string[]]$Arguments) Invoke-FactoryNativeProcess pwsh (@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PluginRoot 'factory.ps1'))+$Arguments) -TimeoutSeconds 60}
 $fixture=Join-Path ([IO.Path]::GetTempPath()) "factory-publication-tests-$([Guid]::NewGuid().ToString('N'))"
 $savedHome=$env:CLAUDE_FACTORY_HOME
+$contextAlias = $null
 try{
     $env:CLAUDE_FACTORY_HOME=Join-Path $fixture 'runtime'
     $contexts=@()
+    $publicationContextScript = Get-Command (Join-Path $PluginRoot 'scripts\project-context.ps1') -CommandType ExternalScript
+    $publicationContexts = @{}
     foreach($name in @('ui','profiles')){
         $repo=Join-Path $fixture $name;$null=New-Item -ItemType Directory -Path $repo -Force
         git -C $repo init --quiet
         git -C $repo -c user.name=PublicationTest -c user.email=test@example.invalid -c commit.gpgsign=false commit --allow-empty --quiet -m fixture
         if($LASTEXITCODE){throw 'Cannot initialize fixture.'}
-        $contexts+=& (Join-Path $PluginRoot 'scripts\project-context.ps1') -Repository $repo -Initialize|ConvertFrom-Json -DateKind String
+        $json = & $publicationContextScript -Repository $repo -Initialize
+        $ctx = $json | ConvertFrom-Json -DateKind String
+        $contexts += $ctx
+        $publicationContexts[$ctx.repositoryRoot] = $json
     }
     $one=$contexts[0];$two=$contexts[1]
     $head=(& git -C $one.repositoryRoot rev-parse HEAD).Trim()
@@ -31,6 +37,18 @@ try{
         Assert-Publication ($configured.exitCode -eq 0) $configured.output
         $cfg=Read-FactoryJson $ctx.configPath;$cfg.nativeScheduler.enabled=$false;Write-FactoryJsonAtomic $ctx.configPath $cfg
     }
+    # These two checkout locations never change. Replay only their path JSON
+    # in this script scope. Each caller still gets a fresh object and reads
+    # the real config, ledger and receipts. Leave Git and CLI children alone.
+    function Get-PublicationProjectContext {
+        [CmdletBinding()]
+        param([string]$Repository = '.', [switch]$Initialize, [switch]$WaitForBusyState)
+        if (-not $Initialize -and -not $WaitForBusyState -and $publicationContexts.ContainsKey($Repository)) {
+            return $publicationContexts[$Repository]
+        }
+        & $publicationContextScript @PSBoundParameters
+    }
+    $contextAlias = New-Alias -Name $publicationContextScript.Path -Value Get-PublicationProjectContext -Scope Local -PassThru
     $rock=Get-FactoryRockConfiguration -ConfigPath ([string](Read-FactoryJson $one.configPath).rocks.configPath)
     Assert-Publication ((Read-FactoryJson $rock.configurationPath).orchestrators[0].epicUrl -ceq 'https://app.asana.com/0/0/100') 'Configure did not store the canonical epic URL.'
     $a=[pscustomobject]@{id='501';url='https://app.asana.com/0/0/501';title='UI work';status='done';attempts=1;runId='ui-run';commit=$head;integration=@{status='published';taskCommit=$head};source=@{adapter='asana';id='501';url='https://app.asana.com/0/0/501'}}
@@ -44,15 +62,21 @@ try{
     $events=@(Get-FactoryRockAttentionEvents $one (Read-FactoryJson $one.configPath))
     Assert-Publication (@($events|Where-Object kind -eq 'rock-publication-review').Count -eq 1 -and @($events|Where-Object kind -eq 'rock-browser-work').Count -eq 0) 'Factory was told to publish rather than review.'
     $reviewFile=Join-Path $fixture 'review.json'
-    foreach($ctx in $contexts){
-        $list=Invoke-PublicationCli @('rock','publication','list','-Repository',$ctx.repositoryRoot)
-        Assert-Publication ($list.exitCode -eq 0) $list.output
-        $request=@($list.stdout|ConvertFrom-Json -DateKind String)[0]
-        Write-FactoryJsonAtomic $reviewFile @{id=$id;revision=$request.revision;factsHash=$request.factsHash;decision='approve';reason='Factory facts checked.'}
-        $approval=Invoke-PublicationCli @('rock','publication','review','-File',$reviewFile,'-Repository',$ctx.repositoryRoot)
-        Assert-Publication ($approval.exitCode -eq 0) $approval.output
-        if($ctx -eq $one){Assert-Publication (-not ($approval.stdout|ConvertFrom-Json -DateKind String).approved) 'One factory approved another factory evidence.'}
-    }
+    # Keep the CLI argument handling and JSON contract while sharing the two
+    # fixed checkout locations across all four publication commands.
+    $factoryCli = Join-Path $PluginRoot 'factory.ps1'
+    $savedActor = $env:CLAUDE_FACTORY_EVENT_ACTOR
+    try {
+        foreach($ctx in $contexts){
+            $list = & $factoryCli rock publication list -Repository $ctx.repositoryRoot
+            Assert-Publication ($LASTEXITCODE -eq 0) 'Cannot list publication reviews.'
+            $request=@($list|ConvertFrom-Json -DateKind String)[0]
+            Write-FactoryJsonAtomic $reviewFile @{id=$id;revision=$request.revision;factsHash=$request.factsHash;decision='approve';reason='Factory facts checked.'}
+            $approval = & $factoryCli rock publication review -File $reviewFile -Repository $ctx.repositoryRoot
+            Assert-Publication ($LASTEXITCODE -eq 0) 'Cannot submit publication review.'
+            if($ctx -eq $one){Assert-Publication (-not ($approval|ConvertFrom-Json -DateKind String).approved) 'One factory approved another factory evidence.'}
+        }
+    } finally { $env:CLAUDE_FACTORY_EVENT_ACTOR = $savedActor }
     $proposal=@(Get-FactoryRockBrowserItems $rock|Where-Object id -eq $id)[0]
     Assert-Publication (Test-FactoryRockPublicationApproved $rock $proposal) 'Two reviews did not release the coordinator.'
     $a.attempts=2;$a.runId='replacement-run';Set-PublicationTasks $one @($a)
@@ -608,6 +632,7 @@ try{
     Write-Output 'ROCK factory publication agreement and ordinary Asana source completion tests passed.'
 }finally{
     $env:CLAUDE_FACTORY_HOME=$savedHome
+    if ($contextAlias) { Remove-Alias -Name $contextAlias.Name -Scope Local }
     $absolute=[IO.Path]::GetFullPath($fixture);$prefix=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')+'\factory-publication-tests-'
     if($absolute.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $absolute)){Remove-Item -LiteralPath $absolute -Recurse -Force}
 }

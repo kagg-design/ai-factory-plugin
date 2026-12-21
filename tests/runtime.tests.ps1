@@ -1,6 +1,10 @@
 #requires -Version 7.6
 [CmdletBinding()]
-param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot), [switch]$KeepTemp)
+param(
+    [string]$PluginRoot = (Split-Path -Parent $PSScriptRoot),
+    [switch]$KeepTemp,
+    [ValidateSet('All','Orchestration','Worker','Publication')][string]$RuntimeGroup = 'All'
+)
 
 . (Join-Path $PSScriptRoot 'test-executable.ps1')
 $ErrorActionPreference = 'Stop'
@@ -20,6 +24,28 @@ $runtime = Join-Path $testRoot "runtime"
 $fakeClaude = Join-Path $testRoot "claude-fake.exe"
 $fakeCodex = Join-Path $testRoot "codex-fake.exe"
 $fakePsql = Join-Path $testRoot "psql-fake.exe"
+
+$phaseClock = [Diagnostics.Stopwatch]::StartNew()
+function Write-RuntimeTiming([string]$Phase) {
+    Write-Host ('Runtime {0} {1:N1}s' -f $Phase,$phaseClock.Elapsed.TotalSeconds)
+    $phaseClock.Restart()
+}
+
+# Poll the real on-disk state without starting another shell or rediscovering
+# this repository. Launchers, waiters and negative CLI cases run separately.
+function Get-RuntimeSchedulerStatus {
+    & $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime -ProjectContext $context |
+        ConvertFrom-Json -DateKind String
+}
+
+function Get-RuntimeLeaseStatus {
+    & $testLeaseScript -Action status -Repository $repository -ProjectContext $context | ConvertFrom-Json -DateKind String
+}
+
+function Invoke-RuntimeReconciliation {
+    & (Join-Path $pluginRoot 'scripts/reconcile-worker-sessions.ps1') -Repository $repository -ClaudeCommand $fakeClaude -ProjectContext $context |
+        ConvertFrom-Json -DateKind String
+}
 
 function Assert-Equal {
     param($Expected, $Actual, [string]$Message)
@@ -161,7 +187,10 @@ function New-FactoryTestTask {
     }
 }
 
-try {
+# The runner gives each group a separate process, repository and runtime.
+# Dot-source the steps so a serial run can still exercise the original sequence
+# on a single project, including the handoffs between consecutive scenarios.
+$testRuntimePrerequisites = {
     $previewIdentityControl = [pscustomobject]@{ pid = $PID; processStartTimeUtc = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o') }
     Assert-True (Test-PreviewFixtureProcessAlive $previewIdentityControl) 'Preview identity check missed a live process.'
     $previewIdentityControl.processStartTimeUtc = [DateTime]::UtcNow.AddDays(-1).ToString('o')
@@ -421,6 +450,9 @@ try {
     $null = @(Sync-FactoryWorktreeDependencies -Worktree $npmDependencyRoot -Invoker $npmInvoker)
     Assert-Equal 1 $npmInvocations.Count "An npm worktree did not use its lock stamp to skip a no-op install."
     Assert-Equal "npm ci" ([string]$npmInvocations[0]) "npm dependency installation did not use npm ci."
+}
+
+$initializeRuntimeRepository = {
     & git init --bare $remote 1> $null
     & git init $repository 1> $null
     & git -C $repository config user.email "factory-tests@example.test"
@@ -449,7 +481,41 @@ try {
     Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot "FakeClaude.cs") -OutputAssembly $fakeClaude
     Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot "FakeCodex.cs") -OutputAssembly $fakeCodex
     Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot "FakePsql.cs") -OutputAssembly $fakePsql
+    $unicodeFixture = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("0KLQtdGB0YIg0LrQuNGA0LjQu9C70LjRhtGLIOKAlCDQs9C+0YLQvtCy0L4="))
+    $env:CLAUDE_FACTORY_HOME = $runtime
+    $env:CLAUDE_FACTORY_CODEX_SKILL_HOME = Join-Path $testRoot "codex-skills"
+    $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = Join-Path $testRoot "agent-session-events.tsv"
+    $env:CLAUDE_FACTORY_TEST_PSQL_REGISTRY_FILE = Join-Path $testRoot "test-database-events.tsv"
+    $env:CLAUDE_FACTORY_TEST_PSQL_AUDIT_FILE = Join-Path $testRoot "test-database-audit.tsv"
+    $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\project-context.ps1") -Repository $repository -Initialize) |
+        ConvertFrom-Json -DateKind String
+    $testLeaseScript = Join-Path $pluginRoot "scripts\test-lease.ps1"
+    $cliScriptPath = Join-Path $pluginRoot "factory.ps1"
+    $schedulerScript = Join-Path $pluginRoot "scripts\factory-scheduler.ps1"
+}
 
+$testRuntimeReclaim = {
+    $staleLease = [pscustomobject][ordered]@{
+        version = 1
+        holder = [pscustomobject][ordered]@{
+            taskId = "abandoned-full-suite"; phase = "review"; pid = 999999
+            acquiredAt = [DateTime]::UtcNow.AddMinutes(-10).ToString("o")
+            heartbeatAt = [DateTime]::UtcNow.AddMinutes(-10).ToString("o")
+            priority = 10; token = "abandoned-token"
+        }
+        queue = @()
+        lastReclaim = $null
+        updatedAt = Get-FactoryUtcTimestamp
+    }
+    Write-FactoryJsonAtomic -Path ([string]$context.testLeasePath) -Value $staleLease
+    $reclaimedLease = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testLeaseScript `
+        -Action reclaim -Repository $repository -TtlSeconds 1) | ConvertFrom-Json -DateKind String
+    Assert-True ([bool]$reclaimedLease.reclaimed) "A stale test-lane holder was not reclaimed."
+    $reclaimLog = Get-Content -LiteralPath (Join-Path ([string]$context.projectData) "test-lease.reclaims.jsonl") -Raw
+    Assert-True ($reclaimLog.Contains('"taskId":"abandoned-full-suite"')) "The stale-lease reclaim log omitted the abandoned holder."
+}
+
+$testRuntimeOrchestration = {
     $codexWrapperDirectory = Join-Path $testRoot "codex-wrapper"
     $codexDiscoveryRoot = Join-Path $testRoot "codex-installation"
     $codexVersionDirectory = Join-Path $codexDiscoveryRoot "version-current"
@@ -468,7 +534,6 @@ try {
         $env:PATH = $previousPath
     }
 
-    $unicodeFixture = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("0KLQtdGB0YIg0LrQuNGA0LjQu9C70LjRhtGLIOKAlCDQs9C+0YLQvtCy0L4="))
     $utf8Probe = Invoke-FactoryNativeProcess -Command $fakeClaude -Arguments @("utf8-probe")
     Assert-Equal 0 ([int]$utf8Probe.exitCode) "UTF-8 native-process probe failed."
     Assert-Equal $unicodeFixture ([string]$utf8Probe.stdout) "Native process output was decoded through an OEM code page."
@@ -518,14 +583,6 @@ try {
     $adapterArtifactName = ConvertTo-FactoryTaskArtifactName -TaskId "linear:ENG-123"
     Assert-True ($adapterArtifactName -match '^linear-eng-123-[0-9a-f]{12}$') "Source-qualified task ID did not receive a safe hashed artifact name."
     Assert-True ($adapterArtifactName -ne (ConvertTo-FactoryTaskArtifactName -TaskId "linear/ENG-123")) "Distinct source task IDs collided after artifact-name normalization."
-
-    $env:CLAUDE_FACTORY_HOME = $runtime
-    $env:CLAUDE_FACTORY_CODEX_SKILL_HOME = Join-Path $testRoot "codex-skills"
-    $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE = Join-Path $testRoot "agent-session-events.tsv"
-    $env:CLAUDE_FACTORY_TEST_PSQL_REGISTRY_FILE = Join-Path $testRoot "test-database-events.tsv"
-    $env:CLAUDE_FACTORY_TEST_PSQL_AUDIT_FILE = Join-Path $testRoot "test-database-audit.tsv"
-    $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\project-context.ps1") -Repository $repository -Initialize) |
-        ConvertFrom-Json -DateKind String
 
     $env:CLAUDE_FACTORY_LOCK_SLOW_MILLISECONDS = "1"
     try {
@@ -645,7 +702,7 @@ try {
     $launcherTestConfig.testLease.heartbeatSeconds = 1
     Write-FactoryJsonAtomic -Path $context.configPath -Value $launcherTestConfig
 
-    $testLeaseScript = Join-Path $pluginRoot "scripts\test-lease.ps1"
+    Write-RuntimeTiming 'setup and locks'
     $dateTimeHeartbeat = [DateTime]::SpecifyKind([DateTime]::UtcNow.AddMinutes(-2), [DateTimeKind]::Utc)
     $parsedDateTimeHeartbeat = ConvertFrom-FactoryRoundtripTimestamp -Value $dateTimeHeartbeat
     Assert-True ([bool]$parsedDateTimeHeartbeat.success) "A DateTime-valued lease heartbeat was not accepted."
@@ -693,7 +750,7 @@ try {
     Assert-Equal $false ([bool]$unreadableStatus.stale) "An unreadable lease heartbeat failed open as stale."
     $unreadableReclaim = (& $testLeaseScript -Action reclaim -Repository $repository -TtlSeconds 1) | ConvertFrom-Json -DateKind String
     Assert-Equal $false ([bool]$unreadableReclaim.reclaimed) "An unreadable lease heartbeat was reclaimed."
-    $unreadableDoctor = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $unreadableDoctor = (& (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     $unreadableLeaseCheck = @($unreadableDoctor.checks | Where-Object { [string]$_.name -eq "testLaneLease" })[0]
     Assert-True (-not [bool]$unreadableLeaseCheck.passed -and [string]$unreadableLeaseCheck.detail -match "unreadable") "Factory doctor did not surface an unreadable lease heartbeat."
 
@@ -768,7 +825,7 @@ try {
         $ordinaryQueuedDeadline = [DateTime]::UtcNow.AddSeconds(10)
         do {
             Start-Sleep -Milliseconds 100
-            $laneStatus = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testLeaseScript -Action status -Repository $repository) | ConvertFrom-Json -DateKind String
+            $laneStatus = Get-RuntimeLeaseStatus
         } while (@($laneStatus.queue | Where-Object { [string]$_.taskId -eq "ordinary-verification" }).Count -eq 0 -and [DateTime]::UtcNow -lt $ordinaryQueuedDeadline)
         Assert-Equal "lane-holder" ([string]$laneStatus.holder.taskId) "The test lane did not expose its current holder."
         Assert-Equal 1 @($laneStatus.queue).Count "A second full-suite run did not wait behind the holder."
@@ -784,7 +841,7 @@ try {
         $publicationQueuedDeadline = [DateTime]::UtcNow.AddSeconds(10)
         do {
             Start-Sleep -Milliseconds 100
-            $laneStatus = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testLeaseScript -Action status -Repository $repository) | ConvertFrom-Json -DateKind String
+            $laneStatus = Get-RuntimeLeaseStatus
         } while (@($laneStatus.queue).Count -lt 2 -and [DateTime]::UtcNow -lt $publicationQueuedDeadline)
         Assert-Equal 2 @($laneStatus.queue).Count "The test-lane queue did not expose both waiting full-suite runs."
         Assert-Equal "publication-priority" ([string]$laneStatus.queue[0].taskId) "Publication was not promoted ahead of ordinary verification."
@@ -796,7 +853,7 @@ try {
         $publicationLease = (Get-Content -LiteralPath $publicationOut -Raw) | ConvertFrom-Json -DateKind String
         Assert-Equal 0 ([int]$publicationWaiter.ExitCode) "The priority publication waiter failed: $(Get-Content -LiteralPath $publicationErr -Raw)"
         Assert-Equal $false ([bool]$ordinaryWaiter.HasExited) "FIFO won over publication priority in the test lane."
-        $publicationLaneStatus = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testLeaseScript -Action status -Repository $repository) | ConvertFrom-Json -DateKind String
+        $publicationLaneStatus = Get-RuntimeLeaseStatus
         Assert-Equal "publication-priority" ([string]$publicationLaneStatus.holder.taskId) "The priority publication waiter did not become the visible holder."
 
         $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testLeaseScript `
@@ -820,24 +877,7 @@ try {
         }
     }
 
-    $staleLease = [pscustomobject][ordered]@{
-        version = 1
-        holder = [pscustomobject][ordered]@{
-            taskId = "abandoned-full-suite"; phase = "review"; pid = 999999
-            acquiredAt = [DateTime]::UtcNow.AddMinutes(-10).ToString("o")
-            heartbeatAt = [DateTime]::UtcNow.AddMinutes(-10).ToString("o")
-            priority = 10; token = "abandoned-token"
-        }
-        queue = @()
-        lastReclaim = $null
-        updatedAt = Get-FactoryUtcTimestamp
-    }
-    Write-FactoryJsonAtomic -Path ([string]$context.testLeasePath) -Value $staleLease
-    $reclaimedLease = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testLeaseScript `
-        -Action reclaim -Repository $repository -TtlSeconds 1) | ConvertFrom-Json -DateKind String
-    Assert-True ([bool]$reclaimedLease.reclaimed) "A stale test-lane holder was not reclaimed."
-    $reclaimLog = Get-Content -LiteralPath (Join-Path ([string]$context.projectData) "test-lease.reclaims.jsonl") -Raw
-    Assert-True ($reclaimLog.Contains('"taskId":"abandoned-full-suite"')) "The stale-lease reclaim log omitted the abandoned holder."
+    . $testRuntimeReclaim
 
     $failureLease = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testLeaseScript `
         -Action acquire -Repository $repository -TaskId "finally-release" -Phase review -OwnerPid $PID -NoHeartbeat) |
@@ -851,7 +891,7 @@ try {
             -Action release -Repository $repository -Token ([string]$failureLease.token)) | ConvertFrom-Json -DateKind String
     }
     Assert-True ([bool]$failureRelease.released) "A failing full-suite path did not release its test lease in finally."
-    $freeLaneStatus = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $testLeaseScript -Action status -Repository $repository) | ConvertFrom-Json -DateKind String
+    $freeLaneStatus = Get-RuntimeLeaseStatus
     Assert-True ([bool]$freeLaneStatus.free) "The test lane remained held after failure cleanup."
 
     $queuedHoldState = Read-FactoryJson -Path $context.statePath
@@ -933,6 +973,7 @@ try {
     $postLaneState.paused = $false
     Write-FactoryTestState -Context $context -Value $postLaneState
 
+    Write-RuntimeTiming 'test leases and launch recovery'
     $orchestratorArgv = Join-Path $testRoot "orchestrator-argv.txt"
     $orchestratorBackgroundArgv = Join-Path $testRoot "orchestrator-background-argv.txt"
     $env:CLAUDE_FACTORY_TEST_ARGV_FILE = $orchestratorArgv
@@ -1081,8 +1122,7 @@ try {
         $liveLauncherMutex.Dispose()
     }
 
-    $cliScriptPath = Join-Path $pluginRoot "factory.ps1"
-    $schedulerScript = Join-Path $pluginRoot "scripts\factory-scheduler.ps1"
+    Write-RuntimeTiming 'orchestrator launch and restart'
     $schedulerStart = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime -IntervalSeconds 2) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$schedulerStart.started) "Native scheduler did not start."
     Assert-True ([int]$schedulerStart.scheduler.pid -gt 0) "Native scheduler did not report its PID."
@@ -1092,7 +1132,7 @@ try {
     Assert-True (Test-Path -LiteralPath ([string]$schedulerStatus.stderrPath)) "Scheduler stderr log was not created by the transient launcher."
     & pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action run -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime -IntervalSeconds 2
     if ($LASTEXITCODE -ne 0) { throw "Duplicate scheduler run probe failed." }
-    $schedulerAfterDuplicateRun = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+    $schedulerAfterDuplicateRun = Get-RuntimeSchedulerStatus
     Assert-True ([bool]$schedulerAfterDuplicateRun.running) "A losing scheduler process cleared the winner's identity."
     Assert-Equal ([int]$schedulerStart.scheduler.pid) ([int]$schedulerAfterDuplicateRun.pid) "Duplicate scheduler run replaced the active process."
     $schedulerSecondStart = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime -IntervalSeconds 2) | ConvertFrom-Json -DateKind String
@@ -1169,7 +1209,7 @@ try {
         $schedulerFailureDeadline = [DateTime]::UtcNow.AddSeconds(8)
         do {
             Start-Sleep -Milliseconds 100
-            $schedulerFailureStatus = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+            $schedulerFailureStatus = Get-RuntimeSchedulerStatus
         } while ([string]$schedulerFailureStatus.status -ne "failed" -and [DateTime]::UtcNow -lt $schedulerFailureDeadline)
         Assert-Equal "failed" ([string]$schedulerFailureStatus.status) "A throwing scheduler loop was reported as sleeping or stopped."
         Assert-True ([string]$schedulerFailureStatus.lastError -match "Synthetic scheduler loop failure") "A throwing scheduler loop did not persist lastError."
@@ -1178,7 +1218,7 @@ try {
         $failedSchedulerCli = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $cliScriptPath status -Repository $repository -ClaudeCommand $fakeClaude -NoReconcile | Out-String)
         Assert-True ($failedSchedulerCli.Contains("native failed") -and $failedSchedulerCli.Contains("retrying")) "Factory status hid a live scheduler's retrying failure."
         Assert-True (-not ($failedSchedulerCli.Contains("SCHEDULER") -and $failedSchedulerCli.Contains("runnable work is not being processed"))) "Factory status requested manual recovery for a live retrying scheduler."
-        $failedSchedulerDoctor = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+        $failedSchedulerDoctor = (& (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
         $failedSchedulerDoctorCheck = @($failedSchedulerDoctor.checks | Where-Object { [string]$_.name -eq "scheduler" })[0]
         Assert-True (-not [bool]$failedSchedulerDoctorCheck.passed -and [string]$failedSchedulerDoctorCheck.detail -match "failed") "Factory doctor did not diagnose the failed scheduler."
     } finally {
@@ -1207,7 +1247,7 @@ try {
                 $tick.lastFailureAt -and -not (Test-Path -LiteralPath $schedulerOneShotMarker)
         } while (-not $failedOnce -and [DateTime]::UtcNow -lt $schedulerTransientDeadline)
         Assert-True $failedOnce "One-shot failure was not recorded. Last status '$($tick.status)', error '$($tick.lastError)'."
-        $schedulerTransientFailure = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+        $schedulerTransientFailure = Get-RuntimeSchedulerStatus
         Assert-Equal "failed" ([string]$schedulerTransientFailure.status) "The one-shot scheduler failure was not observed."
         $transientFailureAt = [string]$schedulerTransientFailure.lastFailureAt
         $retry = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action resume -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
@@ -1216,7 +1256,7 @@ try {
         $schedulerRecoveryDeadline = [DateTime]::UtcNow.AddSeconds(45)
         do {
             Start-Sleep -Milliseconds 100
-            $schedulerRecovered = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+            $schedulerRecovered = Get-RuntimeSchedulerStatus
         } while ([string]$schedulerRecovered.status -ne "running" -and [DateTime]::UtcNow -lt $schedulerRecoveryDeadline)
         Assert-Equal "running" ([string]$schedulerRecovered.status) "Scheduler remained failed after a successful retry tick."
         Assert-True (-not [string]$schedulerRecovered.lastError) "Scheduler retained a transient error after recovery."
@@ -1303,7 +1343,7 @@ try {
         $schedulerAfterLockDeadline = [DateTime]::UtcNow.AddSeconds(10)
         do {
             Start-Sleep -Milliseconds 100
-            $schedulerAfterLock = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+            $schedulerAfterLock = Get-RuntimeSchedulerStatus
         } while (([string]$schedulerAfterLock.status -ne "running" -or -not [string]$schedulerAfterLock.lastFailureAt) -and [DateTime]::UtcNow -lt $schedulerAfterLockDeadline)
         Assert-True ([bool]$schedulerAfterLock.running) "Scheduler did not remain alive after the state lock was released."
         Assert-Equal ([int]$schedulerLockStart.scheduler.pid) ([int]$schedulerAfterLock.pid) "Scheduler contention recovery replaced the daemon process."
@@ -1334,15 +1374,18 @@ try {
         $schedulerBusyDeadline = [DateTime]::UtcNow.AddSeconds(8)
         do {
             Start-Sleep -Milliseconds 100
-            $schedulerBusyStatus = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+            $schedulerBusyStatus = Get-RuntimeSchedulerStatus
         } while ([string]$schedulerBusyStatus.activity -ne "integrating" -and [DateTime]::UtcNow -lt $schedulerBusyDeadline)
         Assert-Equal "busy" ([string]$schedulerBusyStatus.status) "Long integration was not reported as scheduler busy."
         Assert-Equal "scheduler-busy-task" ([string]$schedulerBusyStatus.activityTaskId) "Busy scheduler status omitted the task id."
         Assert-Equal "Long scheduler integration" ([string]$schedulerBusyStatus.activityTaskTitle) "Busy scheduler status omitted the task title."
         Assert-True ([string]$schedulerBusyStatus.activitySince -ne "") "Busy scheduler status omitted the activity start time."
         $busyHeartbeatBefore = [string]$schedulerBusyStatus.activityHeartbeatAt
-        Start-Sleep -Milliseconds 700
-        $schedulerBusyHeartbeat = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+        $heartbeatDeadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            Start-Sleep -Milliseconds 100
+            $schedulerBusyHeartbeat = Get-RuntimeSchedulerStatus
+        } while ([string]$schedulerBusyHeartbeat.activityHeartbeatAt -eq $busyHeartbeatBefore -and [DateTime]::UtcNow -lt $heartbeatDeadline)
         Assert-True ([string]$schedulerBusyHeartbeat.activityHeartbeatAt -ne $busyHeartbeatBefore) "Long integration did not refresh the activity heartbeat."
         $schedulerBusyResume = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action resume -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
         Assert-Equal $false ([bool]$schedulerBusyResume.resumed) "Resume started or ticked another scheduler during in-flight work."
@@ -1358,6 +1401,7 @@ try {
     $schedulerBusyCleanup.paused = $false
     Write-FactoryTestState -Context $context -Value $schedulerBusyCleanup
 
+    Write-RuntimeTiming 'scheduler'
     $waitState = Read-FactoryJson -Path $context.statePath
     $waitTask = New-FactoryTestTask -Id "wait-for-worker-close" -Title "Result captured while worker closes" -Now (Get-FactoryUtcTimestamp)
     $waitTask.status = "awaiting-review"
@@ -1657,7 +1701,7 @@ try {
     Assert-Equal "linear" ([string]$manualTask.source.adapter) "Source-neutral native intake lost the adapter identity."
     $manualDuplicateOutput = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "factory.ps1") add --file $manualIntakePath -Repository $repository -ClaudeCommand $fakeClaude | Out-String)
     Assert-True ($manualDuplicateOutput.Contains("Already saved")) "factory add --file did not deduplicate a repeated import."
-    $discardedManual = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "linear:ENG-123" -ClaudeCommand $fakeClaude -Yes) | ConvertFrom-Json -DateKind String
+    $discardedManual = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "linear:ENG-123" -ClaudeCommand $fakeClaude -Yes) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$discardedManual.removedFromState) "Manual intake fixture was not removed after verification."
 
     $emptyLocalOutput = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "factory.ps1") new -Repository $repository -ClaudeCommand $fakeClaude | Out-String)
@@ -1683,7 +1727,7 @@ try {
     $emptyLocalStatusOutput = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "factory.ps1") status -NoReconcile -Repository $repository -ClaudeCommand $fakeClaude | Out-String)
     Assert-True ($emptyLocalStatusOutput.Contains("Source: local / $emptyLocalSourceId")) "Factory status did not identify a local task source."
     Assert-True (-not $emptyLocalStatusOutput.Contains("factory://local/")) "Factory status exposed an internal local identity URI as an operator URL."
-    $discardedEmptyLocal = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $emptyLocalId -ClaudeCommand $fakeClaude -Yes) | ConvertFrom-Json -DateKind String
+    $discardedEmptyLocal = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $emptyLocalId -ClaudeCommand $fakeClaude -Yes) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$discardedEmptyLocal.removedFromState) "Empty local task fixture was not removed."
 
     $localText = "Update the personal dashboard navigation"
@@ -1704,7 +1748,7 @@ try {
     Assert-True ([string]$automaticLocalTask.backgroundSession.name -like "$expectedLocalSessionPrefix*") "Quoted local task text was not retained in the worker session name."
     Assert-True ([string]$automaticLocalTask.backgroundSession.name -notmatch '-[0-9a-f]{12}-update-') "Local worker session still contains an unreadable artifact hash."
     Assert-True ([string]$automaticLocalTask.status -in @("starting", "running", "awaiting-review", "held")) "Automatic local task was not launched."
-    $discardedAutomaticLocal = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $automaticLocalId -ClaudeCommand $fakeClaude -Yes) | ConvertFrom-Json -DateKind String
+    $discardedAutomaticLocal = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $automaticLocalId -ClaudeCommand $fakeClaude -Yes) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$discardedAutomaticLocal.removedFromState) "Automatic local task fixture was not removed."
 
     $taskCountBeforeInvalidLocal = @((Read-FactoryJson -Path $context.statePath).tasks).Count
@@ -1740,7 +1784,9 @@ try {
     Assert-True ($reservedLocalExit -ne 0) "File intake impersonated the reserved local adapter."
     Assert-Equal 0 (@((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq "local:20260816-120000-deadbeef" }).Count) "Reserved local file intake entered state."
     $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action stop -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
+}
 
+$initializeRuntimeTask = {
     $now = [DateTime]::UtcNow.ToString("o")
     $state = [pscustomobject]@{
         version = 3
@@ -1804,8 +1850,9 @@ try {
     foreach ($launchField in @("launchStartedAt", "launchCompletedAt", "launchFailedAt", "launchProcessId", "launchProcessStartTimeUtc")) {
         Assert-True ($null -ne $migratedState.tasks[0].PSObject.Properties[$launchField]) "Legacy task launch field '$launchField' was not added."
     }
+}
 
-    $cliScriptPath = Join-Path $pluginRoot "factory.ps1"
+$testRuntimeCli = {
     $cliSource = Get-Content -LiteralPath $cliScriptPath -Raw
     Assert-True ($cliSource.Contains('[ValidateSet(') -and $cliSource.Contains('"completion"')) "Factory CLI does not expose native command completion."
     Assert-True ($cliSource.Contains('"go"')) "Factory CLI does not expose native go."
@@ -1866,6 +1913,7 @@ try {
     $cliState.tasks = @($cliState.tasks) + @($heldCliTask, $reviewCliTask, $closingReviewCliTask, $approvalCliTask, $doneCliTask, $rejectCliTask)
     Write-FactoryTestState -Context $context -Value $cliState
 
+    Write-RuntimeTiming 'wait, migration and intake'
     $cliHelp = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $cliScriptPath help | Out-String)
     Assert-True ($cliHelp.Contains("!factory status")) "Factory CLI help does not explain direct orchestrator shell mode."
     Assert-True ($cliHelp.Contains("no AI interpretation")) "Factory CLI help hides its deterministic execution model."
@@ -2060,7 +2108,10 @@ try {
     }
 
     Write-FactoryTestState -Context $context -Value $migratedState
+    Write-RuntimeTiming 'CLI'
+}
 
+$testRuntimeWorker = {
     $argvCapture = Join-Path $testRoot "launch-argv.txt"
     $promptCopy = Join-Path $testRoot "prompt-copy.txt"
     $env:CLAUDE_FACTORY_TEST_ARGV_FILE = $argvCapture
@@ -2214,6 +2265,7 @@ try {
     $previewStateFixture.tasks = @($previewStateFixture.tasks | Where-Object { [string]$_.id -ne "preview-switch-task" })
     Write-FactoryTestState -Context $context -Value $previewStateFixture
 
+    Write-RuntimeTiming 'launch and previews'
     $guardScript = Join-Path $pluginRoot "scripts\worker-git-guard.ps1"
     $previousGuardErrorAction = $ErrorActionPreference
     try {
@@ -2260,8 +2312,7 @@ try {
 
     $env:DB_DATABASE = $savedGuardDatabase
     $env:CLAUDE_FACTORY_TEST_AGENT_CWD = [string]$launch.worktree
-    $sessionReconcile = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) |
-        ConvertFrom-Json -DateKind String
+    $sessionReconcile = Invoke-RuntimeReconciliation
     $sessionState = Read-FactoryJson -Path $context.statePath
     Assert-Equal $fakeSessionId ([string]$sessionState.tasks[0].backgroundSession.sessionId) "Current Claude agents schema was not reconciled."
     Assert-Equal "working" ([string]$sessionState.tasks[0].backgroundSession.state) "Current Claude status field was not captured."
@@ -2287,7 +2338,7 @@ try {
     $blockedFixtureConfig = Read-FactoryJson -Path $context.configPath
     $blockedFixtureConfig.blockedSessionTimeoutMinutes = 60
     Write-FactoryJsonAtomic -Path $context.configPath -Value $blockedFixtureConfig
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = Invoke-RuntimeReconciliation
     $blockedVisibleTask = Get-FactoryTask -State (Read-FactoryJson -Path $context.statePath) -TaskId "blocked-session-task"
     Assert-Equal "running" ([string]$blockedVisibleTask.status) "A newly observed blocked session timed out immediately."
     Assert-Equal "blocked" ([string]$blockedVisibleTask.backgroundSession.state) "Blocked session state was not persisted."
@@ -2295,7 +2346,7 @@ try {
     Assert-True ([string]$blockedVisibleTask.backgroundSession.blockedReason -match "lastAssistantMessage") "Blocked session did not carry an actionable wait reason."
     $blockedStatusOutput = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $cliScriptPath status blocked -Repository $repository -ClaudeCommand $fakeClaude -NoReconcile | Out-String)
     Assert-True ($blockedStatusOutput.Contains("SESSION BLOCKED") -and $blockedStatusOutput.Contains("blocked-session-task")) "Factory status hid a blocked runtime session behind the task state."
-    $blockedDoctor = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $blockedDoctor = (& (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     $blockedDoctorCheck = @($blockedDoctor.checks | Where-Object { [string]$_.name -eq "blockedWorkerSessions" })[0]
     Assert-True (-not [bool]$blockedDoctorCheck.passed -and [string]$blockedDoctorCheck.detail -match "blocked-session-task") "Factory doctor did not report a blocked worker session."
 
@@ -2305,11 +2356,11 @@ try {
     Write-FactoryTestState -Context $context -Value $blockedTimeoutState
     $blockedFixtureConfig.blockedSessionTimeoutMinutes = 1
     Write-FactoryJsonAtomic -Path $context.configPath -Value $blockedFixtureConfig
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = Invoke-RuntimeReconciliation
     $blockedTimedOutTask = Get-FactoryTask -State (Read-FactoryJson -Path $context.statePath) -TaskId "blocked-session-task"
     Assert-Equal "blocked" ([string]$blockedTimedOutTask.status) "A long-blocked session continued consuming a coding slot."
     Assert-True ([string]$blockedTimedOutTask.holdReason -match "remained blocked") "Blocked-session timeout omitted the stall reason."
-    $blockedTaskDoctor = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $blockedTaskDoctor = (& (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     $blockedTaskDoctorCheck = @($blockedTaskDoctor.checks | Where-Object { [string]$_.name -eq "blockedTasks" })[0]
     Assert-True (-not [bool]$blockedTaskDoctorCheck.passed) "Factory doctor reported zero warnings while a task was blocked."
     Assert-True ([string]$blockedTaskDoctorCheck.detail -match "blocked-session-task" -and [string]$blockedTaskDoctorCheck.detail -match "remained blocked") "Factory doctor omitted the blocked task ID or reason."
@@ -2320,11 +2371,11 @@ try {
     Write-FactoryJsonAtomic -Path $context.configPath -Value $blockedFixtureConfig
 
     $env:CLAUDE_FACTORY_TEST_AGENT_STATUS = "stopped"
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = Invoke-RuntimeReconciliation
     $machineHeldState = Read-FactoryJson -Path $context.statePath
     Assert-Equal "held" ([string]$machineHeldState.tasks[0].status) "Stopped worker was not machine-held."
     Assert-Equal "background session stopped without a FACTORY_RESULT" ([string]$machineHeldState.tasks[0].holdReason) "Machine hold reason was not recorded."
-    $retried = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action retry -TaskId "test-task") | ConvertFrom-Json -DateKind String
+    $retried = (& (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action retry -TaskId "test-task") | ConvertFrom-Json -DateKind String
     Assert-Equal "queued" ([string]$retried.status) "Machine-held task was not retryable."
     Remove-Item Env:\CLAUDE_FACTORY_TEST_AGENT_STATUS -ErrorAction SilentlyContinue
     $launch = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\start-worker-session.ps1") -Repository $repository -TaskId "test-task" -Mode "auto" -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
@@ -2397,7 +2448,7 @@ try {
     Write-FactoryTestState -Context $context -Value $planState
 
     $env:CLAUDE_FACTORY_TEST_NO_AGENTS = "1"
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = Invoke-RuntimeReconciliation
     $recordedPlanState = Read-FactoryJson -Path $context.statePath
     Assert-Equal "awaiting-input" ([string]$recordedPlanState.tasks[0].status) "Current interactive plan was not recorded."
     Assert-Equal $planCapturedAt ([string]$recordedPlanState.tasks[0].planRecordedAt) "Plan capture timestamp was not recorded."
@@ -2405,14 +2456,14 @@ try {
 
     $recordedPlanState.tasks[0].status = "planning"
     Write-FactoryTestState -Context $context -Value $recordedPlanState
-    $stalePlanReconcile = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $stalePlanReconcile = Invoke-RuntimeReconciliation
     $stalePlanState = Read-FactoryJson -Path $context.statePath
     Assert-Equal 0 ([int]$stalePlanReconcile.changed) "An already-recorded plan caused another transition."
     Assert-Equal "planning" ([string]$stalePlanState.tasks[0].status) "An already-recorded plan forced the task back to awaiting input."
 
     $initialStateSize = (Get-Item -LiteralPath $context.statePath).Length
     for ($reconcilePass = 0; $reconcilePass -lt 5; $reconcilePass++) {
-        $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+        $null = Invoke-RuntimeReconciliation
     }
     $finalStateSize = (Get-Item -LiteralPath $context.statePath).Length
     $roundTrippedState = Read-FactoryJson -Path $context.statePath
@@ -2437,7 +2488,7 @@ try {
     Invoke-FactoryHookWithUtf8Input `
         -HookPath (Join-Path $pluginRoot "scripts\capture-worker-stop.ps1") `
         -InputText $invalidHookInput
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = Invoke-RuntimeReconciliation
     $invalidMarkerState = Read-FactoryJson -Path $context.statePath
     Assert-Equal "awaiting-input" ([string]$invalidMarkerState.tasks[0].status) "Malformed marker JSON did not request report correction."
     Assert-True (-not (Test-FactoryTaskHasValidatedResult $invalidMarkerState.tasks[0])) "Malformed marker made a task eligible for publication."
@@ -2485,8 +2536,7 @@ try {
         -HookPath (Join-Path $pluginRoot "scripts\capture-worker-stop.ps1") `
         -InputText $hookInput
 
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) |
-        ConvertFrom-Json -DateKind String
+    $null = Invoke-RuntimeReconciliation
 
     $state = Read-FactoryJson -Path $context.statePath
     $task = $state.tasks[0]
@@ -2510,7 +2560,7 @@ try {
         Assert-Equal "working" ([string]$divergentAgentRow.state) "Fake Claude did not expose the live worker state fixture."
         Assert-Equal "idle" ([string]$divergentAgentRow.status) "Fake Claude did not expose an independently controlled live worker status."
 
-        $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+        $null = Invoke-RuntimeReconciliation
         $validatedLiveState = Read-FactoryJson -Path $context.statePath
         $validatedLiveTask = Get-FactoryTask -State $validatedLiveState -TaskId "test-task"
         Assert-Equal "awaiting-review" ([string]$validatedLiveTask.status) "A live working/idle row overrode a validated review state."
@@ -2627,7 +2677,7 @@ try {
         -Worktree $renameWorktree `
         -Message ("FACTORY_RESULT`n" + ($renameReportedResult | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 20)) `
         -EventName "RenameFixture"
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = Invoke-RuntimeReconciliation
     $renameValidatedState = Read-FactoryJson -Path $context.statePath
     $renameValidatedTask = Get-FactoryTask -State $renameValidatedState -TaskId $renameTaskId
     Assert-Equal "awaiting-review" ([string]$renameValidatedTask.status) "A valid git mv commit was rejected by changed-files validation."
@@ -2639,7 +2689,7 @@ try {
     $renameDiagnostic = [string]$renameResultEvent.changedFilesDiagnostic.error
     Assert-True ($renameDiagnostic.Contains("Missing from report: 'README.md'")) "Changed-files diagnostics did not name the missing path."
     Assert-True ($renameDiagnostic.Contains("Extra in report: 'reported-only.txt'")) "Changed-files diagnostics did not name the extra path."
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $renameTaskId -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $renameTaskId -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
 
     $operatorState = Read-FactoryJson -Path $context.statePath
     $operatorStateTask = New-FactoryTestTask -Id "operator-state-task" -Title "Operator-owned input state" -Now $now
@@ -2655,7 +2705,7 @@ try {
     $env:CLAUDE_FACTORY_TEST_AGENT_STATUS = "working"
     $env:CLAUDE_FACTORY_TEST_AGENT_LIVE_STATUS = "idle"
     try {
-        $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+        $null = Invoke-RuntimeReconciliation
         $operatorStateAfter = Read-FactoryJson -Path $context.statePath
         Assert-Equal "awaiting-input" ([string](Get-FactoryTask -State $operatorStateAfter -TaskId "operator-state-task").status) "A working/idle row overrode an operator-owned awaiting-input state."
         $operatorInputCliStatus = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $cliScriptPath status -Repository $repository -ClaudeCommand $fakeClaude -NoReconcile | Out-String)
@@ -2671,7 +2721,7 @@ try {
     $beforeMissingTask = Get-FactoryTask -State $beforeMissingState -TaskId "test-task"
     $lastSeenBeforeMissing = [string]$beforeMissingTask.backgroundSession.lastSeenAt
     $env:CLAUDE_FACTORY_TEST_NO_AGENTS = "1"
-    $missingReconcile = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $missingReconcile = Invoke-RuntimeReconciliation
     Remove-Item Env:\CLAUDE_FACTORY_TEST_NO_AGENTS -ErrorAction SilentlyContinue
     $missingState = Read-FactoryJson -Path $context.statePath
     $missingTask = Get-FactoryTask -State $missingState -TaskId "test-task"
@@ -2866,6 +2916,7 @@ try {
     $recordedMyCallEvent = @(Get-FactoryOperatorActionEvents -State $myCallState -Config $myCallConfig | Where-Object taskId -eq "test-task")[0]
     Assert-Equal "my-call" ([string]$recordedMyCallEvent.kind) "A recorded My Call review produced auto-go."
 
+    Write-RuntimeTiming 'worker reconciliation, sync and review'
     $reworkWorktree = Join-Path ([string]$context.worktreeRoot) "worker-rework-task"
     $reworkBranch = "factory-worker/rework-task"
     & git -C $repository fetch origin develop 1> $null
@@ -2907,7 +2958,7 @@ try {
     )
 
     $reworkFindings = "Keep the exact legacy response field and add its regression test."
-    $reworked = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action rework -TaskId "rework-task" -Instructions $reworkFindings -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $reworked = (& (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action rework -TaskId "rework-task" -Instructions $reworkFindings -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-Equal "queued" ([string]$reworked.status) "Rework did not queue a deliverable worker attempt."
     $reworkedState = Read-FactoryJson -Path $context.statePath
     $reworkedTask = Get-FactoryTask -State $reworkedState -TaskId "rework-task"
@@ -2929,7 +2980,7 @@ try {
     Assert-True (Test-FactoryRecoverableFailedReworkLaunch -Task $failedReworkTask) "Failed rework launch was not classified as recoverable."
     Assert-Equal $reworkCommit ([string]$failedReworkTask.commit) "Failed rework launch discarded the validated commit."
     Assert-Equal $reworkFindings ([string]$failedReworkTask.pendingInstructions) "Failed rework launch consumed undelivered instructions."
-    $retriedRework = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action retry -TaskId "rework-task" -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $retriedRework = (& (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action retry -TaskId "rework-task" -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-Equal "queued" ([string]$retriedRework.status) "Recoverable failed rework launch was not queued for redelivery."
     $retriedReworkTask = Get-FactoryTask -State (Read-FactoryJson -Path $context.statePath) -TaskId "rework-task"
     Assert-Equal $reworkCommit ([string]$retriedReworkTask.workerResult.commit) "Rework recovery discarded the prior result."
@@ -2978,14 +3029,14 @@ try {
     Assert-Equal 0 (@($reworkRows | Where-Object {
         $null -ne $_.PSObject.Properties["id"] -and [string]$_.id -eq "rework-old"
     }).Count) "Rework left the previous Agent View row alive."
-    $interactiveRework = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action rework -TaskId "rework-task" -Mode interactive -Instructions $reworkFindings -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $interactiveRework = (& (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action rework -TaskId "rework-task" -Mode interactive -Instructions $reworkFindings -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-Equal "interactive" ([string](Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId "rework-task").startMode) "Explicit interactive rework was ignored."
     try {
         $env:CLAUDE_FACTORY_TEST_PROMPT_COPY = $reworkPromptCopy
         $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action tick -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
     } finally { $env:CLAUDE_FACTORY_TEST_PROMPT_COPY = $previousPromptCopy }
     Assert-True ([IO.File]::ReadAllText($reworkPromptCopy).Contains("This is an interactive start.")) "Interactive rework did not request a plan stop."
-    $reworkDiscard = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "rework-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $reworkDiscard = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "rework-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$reworkDiscard.removedFromState) "Rework fixture could not be discarded after relaunch."
 
     $publicationReadyState = Read-FactoryJson -Path $context.statePath
@@ -3050,7 +3101,7 @@ try {
         Assert-Equal $false (Test-PreviewFixtureProcessAlive $approvalPreviewRecord) "Approval left its recorded preview PID $($approvalPreviewRecord.pid) running."
     }
 
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = Invoke-RuntimeReconciliation
     $stateAfterSecondReconcile = Read-FactoryJson -Path $context.statePath
     Assert-Equal "approved" ([string]$stateAfterSecondReconcile.tasks[0].status) "Reconciliation invalidated an unchanged approval."
 
@@ -3059,7 +3110,7 @@ try {
     Assert-Equal 3 ([int]$concurrency.previous) "Unexpected initial concurrency."
     Assert-Equal 5 ([int]$concurrency.current) "Concurrency did not update."
 
-    $held = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action hold -TaskId "test-task") |
+    $held = (& (Join-Path $pluginRoot "scripts\task-action.ps1") -Repository $repository -Action hold -TaskId "test-task") |
         ConvertFrom-Json -DateKind String
     Assert-Equal "held" ([string]$held.status) "Approved task could not be held before cleanup."
     & git -C $launch.worktree push origin HEAD:develop HEAD:master 1> $null
@@ -3346,9 +3397,12 @@ try {
     Assert-True ([bool]$conflictFinal.adoptedResolvedHead) "Sync finalize did not audit adoption of an operator-resolved HEAD."
     $conflictCount = (& git -C $conflictWorktree rev-list --count "origin/develop..$conflictResolvedCommit").Trim()
     Assert-Equal 1 ([int]$conflictCount) "Resolved sync violated the one-task-commit invariant."
-    $conflictDiscard = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "sync-conflict-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $conflictDiscard = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "sync-conflict-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$conflictDiscard.removedFromState) "Resolved sync fixture could not be discarded safely."
+    Write-RuntimeTiming 'rework and cleanup'
+}
 
+$testRuntimePublication = {
     $pipelineState = Read-FactoryJson -Path $context.statePath
     $pipelineWorktree = Join-Path ([string]$context.worktreeRoot) "worker-pipeline-task"
     $pipelineBranch = "factory-worker/pipeline-task"
@@ -3562,7 +3616,7 @@ $result = [ordered]@{
     Assert-True ($cleanupFailedInspect.Contains("cleanup: failed") -and $cleanupFailedInspect.Contains("/factory cleanup pipeline-task")) "Factory inspect did not offer the cleanup-only retry."
     $pipelineCleanupRetry = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\cleanup-task.ps1") -Repository $repository -TaskId "pipeline-task" -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-Equal "done" ([string]$pipelineCleanupRetry.status) "Manual cleanup-only retry did not finish the published task."
-    $cleanupQueueDiscard = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $cleanupQueueTaskId -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $cleanupQueueDiscard = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $cleanupQueueTaskId -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$cleanupQueueDiscard.removedFromState) "Queued work launched after cleanup failure could not be discarded."
     $pipelineFinalState = Read-FactoryJson -Path $context.statePath
     $pipelineFinalTask = @($pipelineFinalState.tasks | Where-Object { [string]$_.id -eq "pipeline-task" })[0]
@@ -3794,7 +3848,10 @@ $result = [ordered]@{
     Assert-True ($doneIntegrationExit -ne 0) "Native integrator accepted a done task."
     $stateAfterDoneIntegration = Read-FactoryJson -Path $context.statePath
     Assert-Equal "done" ([string](@($stateAfterDoneIntegration.tasks | Where-Object { [string]$_.id -eq "pipeline-task" })[0].status)) "Rejected manual integration mutated a done task."
+    Write-RuntimeTiming 'integration pipeline'
+}
 
+$testRuntimeCleanupRetry = {
     $registryPath = [string]$env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE
     [IO.File]::AppendAllText(
         $registryPath,
@@ -3814,8 +3871,10 @@ $result = [ordered]@{
     $cleanupFailureState = Read-FactoryJson -Path $context.statePath
     Assert-Equal "done" ([string]$cleanupFailureState.tasks[0].status) "Agent View rm failure changed finalized task state."
     [IO.File]::AppendAllText($registryPath, "rm`trmfail1`n", (New-Object Text.UTF8Encoding($false)))
+    Write-RuntimeTiming 'cleanup retry'
+}
 
-
+$testRuntimeRejectionAndCodex = {
     $rejectState = Read-FactoryJson -Path $context.statePath
     $rejectState.tasks = @($rejectState.tasks) + @(
         [pscustomobject]@{
@@ -3857,7 +3916,7 @@ $result = [ordered]@{
     )
     Write-FactoryTestState -Context $context -Value $rejectState
 
-    $kept = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "keep-task" -Reason "Needs an audit trail" -Keep -ClaudeCommand $fakeClaude) |
+    $kept = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "keep-task" -Reason "Needs an audit trail" -Keep -ClaudeCommand $fakeClaude) |
         ConvertFrom-Json -DateKind String
     Assert-Equal "rejected" ([string]$kept.status) "Reject --keep did not retain a rejected task."
     Assert-Equal 1 (@((Read-FactoryCompletedArchive $context).rows | Where-Object { $_.id -eq 'keep-task' -and $_.outcome -eq 'rejected' }).Count) 'Reject --keep did not archive its rejected outcome.'
@@ -3891,7 +3950,7 @@ $result = [ordered]@{
     Assert-True (Test-Path -LiteralPath $discardPrompt) "Discard fixture has no durable prompt."
     Assert-True (Test-Path -LiteralPath $discardEvents) "Discard fixture has no event directory."
 
-    $preview = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "discard-task" -Reason "Duplicate" -ClaudeCommand $fakeClaude) |
+    $preview = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "discard-task" -Reason "Duplicate" -ClaudeCommand $fakeClaude) |
         ConvertFrom-Json -DateKind String
     Assert-True ([bool]$preview.confirmationRequired) "Reject did not preview potentially unique work."
     Assert-Equal ([string]$discardLaunch.worktree) ([string]$preview.worktree) "Reject preview named the wrong worktree."
@@ -3912,7 +3971,7 @@ $result = [ordered]@{
     $env:CLAUDE_FACTORY_TEST_RM_FILE = $discardRmCapture
     $null = Invoke-FactoryPostgresMaintenance $databaseSettings "CREATE DATABASE factory_test_worker_discard_task_test_1"
     $null = Invoke-FactoryPostgresMaintenance $databaseSettings "CREATE DATABASE factory_test_worker_discard_task_test_12"
-    $discarded = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "discard-task" -Reason "Duplicate" -Yes -ClaudeCommand $fakeClaude) |
+    $discarded = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "discard-task" -Reason "Duplicate" -Yes -ClaudeCommand $fakeClaude) |
         ConvertFrom-Json -DateKind String
     Remove-Item Env:\CLAUDE_FACTORY_TEST_STOP_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:\CLAUDE_FACTORY_TEST_RM_FILE -ErrorAction SilentlyContinue
@@ -4002,7 +4061,7 @@ $result = [ordered]@{
     Assert-Equal "system-prompt" ([string]$fallbackMetadata.agentResolution) "Fallback metadata did not record its resolution path."
     Assert-Equal ([string]$fallbackMetadata.systemPromptSha256) (Get-FactoryFileSha256 -Path $fallbackMetadata.systemPromptPath) "System prompt audit hash is wrong."
     Assert-True ((@($fallbackMetadata.agentDefinitionDeviations) -join " ") -match 'maxTurns: 100') "Lost maxTurns behavior was not audited."
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "fallback-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "fallback-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
 
     $cachedState = Read-FactoryJson -Path $context.statePath
     $cachedState.tasks = @($cachedState.tasks) + @(New-FactoryTestTask -Id "cached-fallback-task" -Title "Cached system fallback" -Now $now)
@@ -4017,7 +4076,7 @@ $result = [ordered]@{
     Assert-Equal 1 ([int](Get-Content -LiteralPath $cachedCount -Raw)) "Cached system fallback retried known-bad agent paths."
     Assert-Equal "system-prompt" ([string]$cachedLaunch.backgroundSession.agentResolution) "Cached system fallback was not reused."
     Assert-True (-not (Test-Path -LiteralPath $cachedStops)) "Cached system fallback stopped an unexpected session."
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "cached-fallback-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "cached-fallback-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
 
     $legacyState = Read-FactoryJson -Path $context.statePath
     $legacyState.agentResolutionCache = [pscustomobject]@{ claudeVersion = "2.1.218"; preferredResolution = "inline-fallback"; checkedAt = $now }
@@ -4028,9 +4087,9 @@ $result = [ordered]@{
     $legacyLaunch = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\start-worker-session.ps1") -Repository $repository -TaskId "legacy-fallback-task" -Mode auto -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-Equal 1 ([int](Get-Content -LiteralPath $legacyCount -Raw)) "Legacy inline cache did not migrate directly."
     Assert-Equal "system-prompt" ([string]$legacyLaunch.backgroundSession.agentResolution) "Legacy inline cache did not migrate to system-prompt."
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "legacy-fallback-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "legacy-fallback-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
 
-    $doctorBefore = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $doctorBefore = (& (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     $orphanBefore = @($doctorBefore.checks | Where-Object { [string]$_.name -eq "orphanedWorkerTestDatabases" })[0]
     $baselineOrphans = [int]([regex]::Match([string]$orphanBefore.detail, '^\d+').Value)
     $doctorState = Read-FactoryJson -Path $context.statePath
@@ -4039,7 +4098,7 @@ $result = [ordered]@{
     $activeDoctorBase = Get-FactoryTestDatabaseName -Settings $databaseSettings -Scope worker -TaskId "doctor-active-task"
     $doctorDatabaseNames = @($activeDoctorBase, "${activeDoctorBase}_test_1", "factory_test_worker_doctor_orphan", "factory_test_worker_doctor_orphan_test_12")
     foreach ($doctorDatabaseName in $doctorDatabaseNames) { $null = Invoke-FactoryPostgresMaintenance $databaseSettings "CREATE DATABASE $doctorDatabaseName" }
-    $doctorWithOrphans = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $doctorWithOrphans = (& (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     $orphanCheck = @($doctorWithOrphans.checks | Where-Object { [string]$_.name -eq "orphanedWorkerTestDatabases" })[0]
     Assert-True (-not [bool]$orphanCheck.passed -and [string]$orphanCheck.severity -eq "warning") "Doctor did not warn about orphaned worker databases."
     Assert-True ([string]$orphanCheck.detail -match "^$($baselineOrphans + 2) orphaned worker test databases; oldest catalog entry: .+DROP DATABASE") "Doctor counted active databases as orphans or omitted the cleanup command."
@@ -4048,7 +4107,7 @@ $result = [ordered]@{
     $doctorState.tasks = @($doctorState.tasks | Where-Object { [string]$_.id -ne "doctor-active-task" })
     Write-FactoryTestState -Context $context -Value $doctorState
 
-    $doctor = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $doctor = (& (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$doctor.healthy) "Factory doctor reported required failures for the working system fallback."
     $doctorChecks = @($doctor.checks)
     $runtimeCheck = @($doctorChecks | Where-Object { [string]$_.name -eq "powershellRuntime" })[0]
@@ -4104,7 +4163,7 @@ $result = [ordered]@{
     Assert-True ($null -eq $failedTask.backgroundSession) "All-path failure retained a background session."
     Assert-True (-not [string]$failedState.agentResolutionCache.preferredResolution) "A failed resolution was cached as preferred."
     Assert-Equal "failed" ([string]$failedState.agentResolutionCache.outcomes.systemPrompt) "System failure outcome was not cached."
-    $failedDoctor = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $failedDoctor = (& (Join-Path $pluginRoot "scripts\factory-doctor.ps1") -Repository $repository -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     $failedResolutionCheck = @($failedDoctor.checks | Where-Object { [string]$_.name -eq "workerAgentResolution" })[0]
     Assert-True (-not [bool]$failedDoctor.healthy) "Doctor accepted a version with no working resolution."
     Assert-True (-not [bool]$failedResolutionCheck.passed) "Doctor did not fail the required resolution check."
@@ -4112,7 +4171,7 @@ $result = [ordered]@{
     $failedCliDoctorExit = $LASTEXITCODE
     Assert-Equal 2 $failedCliDoctorExit "Factory CLI doctor did not return the unhealthy exit code."
     Assert-True (($failedCliDoctorOutput -join "`n").Contains("Unhealthy")) "Factory CLI doctor hid its unhealthy verdict."
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "all-fallbacks-fail" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "all-fallbacks-fail" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
 
     Remove-Item Env:\CLAUDE_FACTORY_TEST_AGENT_BEHAVIOR -ErrorAction SilentlyContinue
     $fixedState = Read-FactoryJson -Path $context.statePath
@@ -4124,7 +4183,7 @@ $result = [ordered]@{
     $fixedLaunch = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\start-worker-session.ps1") -Repository $repository -TaskId "fixed-version-task" -Mode auto -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
     Assert-Equal 1 ([int](Get-Content -LiteralPath $fixedCount -Raw)) "A new CLI version reused the old negative cache."
     Assert-Equal "plugin" ([string]$fixedLaunch.backgroundSession.agentResolution) "A fixed CLI version did not retry the native agent."
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "fixed-version-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
+    $null = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "fixed-version-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude) | ConvertFrom-Json -DateKind String
 
     Remove-Item Env:\CLAUDE_FACTORY_TEST_LAUNCH_COUNT_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:\CLAUDE_FACTORY_TEST_STOP_FILE -ErrorAction SilentlyContinue
@@ -4135,6 +4194,7 @@ $result = [ordered]@{
     $codexConfig.codexModel = "inherit"
     $codexConfig.codexReasoningEffort = "inherit"
     Write-FactoryJsonAtomic -Path $context.configPath -Value $codexConfig
+    Write-RuntimeTiming 'discard and fallback'
     $codexLog = Join-Path $testRoot "codex-events.tsv"
     $env:CLAUDE_FACTORY_TEST_CODEX_LOG = $codexLog
     $env:CLAUDE_FACTORY_TEST_CODEX_THREAD_ID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
@@ -4295,7 +4355,7 @@ $result = [ordered]@{
         $env:CLAUDE_FACTORY_TEST_CODEX_WORKER_MILLISECONDS = $savedSlotFillDelay
         foreach ($slotFillTaskId in $slotFillTaskIds) {
             try {
-                $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $slotFillTaskId -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude -CodexCommand $fakeCodex) | ConvertFrom-Json -DateKind String
+                $null = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $slotFillTaskId -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude -CodexCommand $fakeCodex) | ConvertFrom-Json -DateKind String
             } catch {}
         }
     }
@@ -4366,7 +4426,7 @@ $result = [ordered]@{
     # Fake workers reuse a thread UUID. Earlier fixture cleanup may legitimately
     # have deleted it already; assert this rejection adds exactly one deletion.
     $codexDeletesBeforeDiscard = @(Get-Content -LiteralPath $codexLog | Where-Object { $_ -match '^delete\t--force\taaaaaaaa-' }).Count
-    $codexDiscard = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "codex-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude -CodexCommand $fakeCodex) | ConvertFrom-Json -DateKind String
+    $codexDiscard = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId "codex-task" -Reason "test fixture" -Yes -ClaudeCommand $fakeClaude -CodexCommand $fakeCodex) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$codexDiscard.removedFromState) "Codex task rejection did not forget the task."
     Assert-True (-not (Test-Path -LiteralPath ([string]$codexRecordedTask.backgroundSession.shimDirectory))) "Codex task rejection left its private Git shim directory behind."
     $codexDeletesAfterDiscard = @(Get-Content -LiteralPath $codexLog | Where-Object { $_ -match '^delete\t--force\taaaaaaaa-' }).Count
@@ -4422,7 +4482,65 @@ $result = [ordered]@{
     Assert-Equal "failed" ([string]$failedAgentTask.status) "Missing-agent launch was not recorded as failed."
     Assert-True ([string]$failedAgentTask.error -match 'system-prompt launch failed') "Missing-agent failure was not explicit."
 
-    Write-Host "All factory runtime tests passed." -ForegroundColor Green
+    Write-RuntimeTiming 'Codex'
+}
+
+try {
+    Write-Host "Runtime group $RuntimeGroup"
+    if ($RuntimeGroup -in 'All','Orchestration') {
+        . $testRuntimePrerequisites
+    } else {
+        $null = New-Item -ItemType Directory -Path $testRoot
+    }
+    . $initializeRuntimeRepository
+
+    if ($RuntimeGroup -in 'All','Orchestration') {
+        . $testRuntimeOrchestration
+    } else {
+        # Set up the same configuration reached after migration and intake.
+        # All database maintenance in these groups must use the fixture client.
+        $config = Read-FactoryJson $context.configPath
+        $config.nativeScheduler.startWithOrchestrator = $false
+        $config.testLease.heartbeatSeconds = 1
+        $config.codingConcurrency = 3
+        $config.testDatabaseIsolation.enabled = $true
+        $config.testDatabaseIsolation.databasePrefix = 'factory_test'
+        $config.testDatabaseIsolation.clientCommand = $fakePsql
+        Write-FactoryJsonAtomic $context.configPath $config
+        $databaseSettings = Get-FactoryTestDatabaseSettings -Config $config -RepositoryRoot $repository
+        Write-RuntimeTiming 'repository setup'
+    }
+    if ($RuntimeGroup -in 'All','Orchestration','Worker') { . $initializeRuntimeTask }
+    if ($RuntimeGroup -in 'All','Orchestration') { . $testRuntimeCli }
+    if ($RuntimeGroup -in 'All','Worker') { . $testRuntimeWorker }
+
+    if ($RuntimeGroup -eq 'Publication') {
+        # Doctor reads the last reclaimed lease. Exercise a real reclaim here
+        # rather than depending on the orchestration group's ledger.
+        . $testRuntimeReclaim
+        $now = Get-FactoryUtcTimestamp
+        $argvCapture = Join-Path $testRoot 'launch-argv.txt'
+        $config = Read-FactoryJson $context.configPath
+        $config.autoPushDevelopment = $true
+        $config.autoPromoteToProduction = $true
+        $config.productionBranch = 'master'
+        Write-FactoryJsonAtomic $context.configPath $config
+        $state = Read-FactoryJson $context.statePath
+        # Direct approval uses the trusted commands saved by the preceding
+        # worker review in the single-project run.
+        $state.resolvedCommands = [pscustomobject]@{
+            integration = @('git diff --check')
+            release = @('git diff --check')
+        }
+        $state.active = $true
+        $state.paused = $false
+        Write-FactoryTestState -Context $context -Value $state
+    }
+    if ($RuntimeGroup -in 'All','Publication') { . $testRuntimePublication }
+    if ($RuntimeGroup -in 'All','Worker') { . $testRuntimeCleanupRetry }
+    if ($RuntimeGroup -in 'All','Publication') { . $testRuntimeRejectionAndCodex }
+    if ($RuntimeGroup -eq 'All') { Write-Host 'All factory runtime tests passed.' -ForegroundColor Green }
+    else { Write-Host "Runtime group $RuntimeGroup passed." -ForegroundColor Green }
 } finally {
     try {
         if ((Test-Path -LiteralPath $fakeCodex -PathType Leaf) -and (Test-Path -LiteralPath $runtime -PathType Container)) {

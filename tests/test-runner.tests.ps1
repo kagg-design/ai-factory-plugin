@@ -26,9 +26,10 @@ $poison = @{
 }
 
 $probe = @'
-param($PluginRoot)
+param($PluginRoot, [ValidateSet('All','Orchestration','Worker','Publication')][string]$RuntimeGroup = 'All')
 $ErrorActionPreference = 'Stop'
 $name = [IO.Path]::GetFileName($PSCommandPath).Replace('.tests.ps1','')
+if ($name -eq 'runtime' -and $RuntimeGroup -ne 'All') { $name = "runtime-$($RuntimeGroup.ToLowerInvariant())" }
 $start = [DateTime]::UtcNow.Ticks
 foreach ($key in 'CLAUDECODE','CLAUDE_FACTORY_ORCHESTRATOR','CLAUDE_FACTORY_TASK_ID','CLAUDE_FACTORY_EVENT_ACTOR',
     'FACTORY_ASANA_TOKEN','CLAUDE_FACTORY_TEST_FOO','CLAUDE_FACTORY_CLAUDE_COMMAND','GIT_ALLOW_PROTOCOL','GIT_DIR') {
@@ -55,6 +56,7 @@ Start-Sleep -Milliseconds 120
 @{pid=$PID;home=$own;temp=$temp;start=$start;end=[DateTime]::UtcNow.Ticks} |
     ConvertTo-Json | Set-Content -LiteralPath "$PluginRoot/$name.json"
 Write-Output "stdout from $name"
+if ($name -eq 'runtime-worker' -and (Test-Path "$PluginRoot/fail-worker")) { exit 19 }
 if ($name -eq 'bad') { [Console]::Error.WriteLine('synthetic failure'); exit 7 }
 '@
 foreach ($name in 'a','b','c','bad','scheduler-tick-contention','worker-reply-origin-live') {
@@ -105,7 +107,29 @@ $groups = @(foreach ($group in 'runtime','a','b') {
         ($job.exitCode -ne 0) -eq ($part.failed -gt 0)) "Incorrect group result for $group."
     $part
 })
-$expected = @($report.tests.name) + @('runtime','rock-scheduler-compat','rock-scheduler-compat-inherited-pipe')
-Assert-Runner ($groups[0].total -eq 1 -and $groups[0].tests[0].name -eq 'runtime' -and
+$parts = @('runtime-orchestration','runtime-worker','runtime-publication')
+$expected = @($report.tests.name) + $parts + @('rock-scheduler-compat','rock-scheduler-compat-inherited-pipe')
+Assert-Runner ($groups[0].passed -eq 3 -and $groups[0].peak -eq 2 -and
+    -not (Compare-Object $parts $groups[0].tests.name) -and
     -not (Compare-Object $expected @($groups.tests.name))) 'CI groups omitted or duplicated cases.'
+$runtimeWorkers = @(foreach ($name in $parts) { Read-FactoryJson "$root/$name.json" })
+foreach ($field in 'home','temp','pid') {
+    Assert-Runner (@($runtimeWorkers.$field | Sort-Object -Unique).Count -eq 3) "Runtime groups shared $field."
+}
+$full = Invoke-RunnerFixture full @('-Serial','-Only','runtime')
+$one = Read-FactoryJson "$root/full/summary.json"
+Assert-Runner ($full.exitCode -eq 0 -and $one.total -eq 1 -and $one.tests[0].name -eq 'runtime' -and
+    (Test-Path "$root/runtime.json")) 'Serial mode did not run the single-project runtime suite.'
+$single = Invoke-RunnerFixture single @('-Only','runtime-worker')
+$retry = Read-FactoryJson "$root/single/summary.json"
+Assert-Runner ($single.exitCode -eq 0 -and $retry.total -eq 1 -and $retry.tests[0].name -eq 'runtime-worker' -and
+    (Get-Content -Raw "$root/single/runtime-worker.log") -match 'stdout from runtime-worker') 'Could not replay one runtime group.'
+
+$null = New-Item "$root/fail-worker" -ItemType File
+$failedRun = Invoke-RunnerFixture failed @('-Parallel','3','-Only','tests/runtime.tests.ps1')
+$failures = Read-FactoryJson "$root/failed/summary.json"
+$failedGroup = @($failures.tests | Where-Object status -eq 'failed')[0]
+Assert-Runner ($failedRun.exitCode -ne 0 -and $failures.complete -and $failures.failed -eq 1 -and
+    $failures.passed -eq 2 -and $failedGroup.name -eq 'runtime-worker' -and $failedGroup.exitCode -eq 19 -and
+    $failedGroup.log -eq 'runtime-worker.log') 'The runtime group failure was lost or attributed to a different group.'
 Write-Output 'Bounded pool, isolation, logs, failures, skips, selectors and CI partition passed.'

@@ -20,11 +20,6 @@ function Invoke-FixtureGit([string]$Directory) {
     if ($run.exitCode) { throw $run.output }
     return $run.stdout
 }
-function Invoke-PublicationScript([string]$Script) {
-    $run = Invoke-FactoryNativeProcess pwsh (@('-NoProfile','-File',(Join-Path $PluginRoot "scripts/$Script.ps1"),'-Repository',$repo) + $args)
-    if ($run.exitCode) { throw "$Script failed: $($run.output)" }
-    return $run.stdout | ConvertFrom-Json -DateKind String
-}
 function Get-FixtureTask([string]$Id) { Get-FactoryTask (Read-FactoryJson $context.statePath) $Id }
 function Save-FixtureState($State) {
     $mutex = Enter-FactoryMutex $context.projectKey
@@ -33,8 +28,8 @@ function Save-FixtureState($State) {
 }
 function Get-FixtureTip([string]$Branch = 'develop') { Invoke-FixtureGit $origin rev-parse "refs/heads/$Branch" }
 function New-Advance([string]$Path, [string]$Branch = 'develop', [string]$RenameTo = '', [switch]$Pending) {
-    $null = Invoke-FixtureGit $repo fetch origin $Branch
-    $null = Invoke-FixtureGit $peer switch --detach (Get-FixtureTip $Branch)
+    $null = Invoke-FixtureGit $peer fetch origin $Branch
+    $null = Invoke-FixtureGit $peer switch --detach FETCH_HEAD
     if ($RenameTo) { $null = Invoke-FixtureGit $peer mv $Path $RenameTo }
     else { [IO.File]::WriteAllText((Join-Path $peer $Path), [guid]::NewGuid().ToString()) }
     $null = Invoke-FixtureGit $peer add .
@@ -67,7 +62,7 @@ function New-ReviewedTask([string]$Id, [switch]$BeforeGo, [switch]$Release, [swi
     $config.productionBranch = if ($Release) { 'release' } else { '' }
     Write-FactoryJsonAtomic $context.configPath $config
     $null = Invoke-FixtureGit $repo fetch origin develop
-    $base = Get-FixtureTip
+    $base = Invoke-FixtureGit $repo rev-parse FETCH_HEAD
     $branch = "factory-worker/$Id"
     $worker = Join-Path $context.worktreeRoot $Id
     $null = Invoke-FixtureGit $repo worktree add -b $branch $worker $base
@@ -92,7 +87,9 @@ function New-ReviewedTask([string]$Id, [switch]$BeforeGo, [switch]$Release, [swi
     $state.tasks = @($state.tasks) + @($task)
     Save-FixtureState $state
     $reviewPath = Join-Path $context.sessionsPath "$Id.review.json"
-    $check = 'pwsh -NoProfile -File "' + (Join-Path $root 'probe.ps1') + '" ' + $Id
+    # The check set already launches a fresh isolated PowerShell for each command.
+    $probePath = (Join-Path $root 'probe.ps1').Replace("'", "''")
+    $check = "& '$probePath' $Id"
     Write-FactoryJsonAtomic $reviewPath @{
         commit=$sha; verdict='approved'; summary='Reviewed'; riskNotes=@()
         humanCall=@{required=$true;reason='Fixture requires an operator decision.';categories=@('uncertain')
@@ -100,17 +97,18 @@ function New-ReviewedTask([string]$Id, [switch]$BeforeGo, [switch]$Release, [swi
         integrationTestCommands=@("$check integration")
         releaseTestCommands=$(if ($Release) { ,@("$check release") } else { ,@() })
     }
-    $null = Invoke-PublicationScript record-review -TaskId $Id -ReviewPath $reviewPath
+    $null = & (Join-Path $PluginRoot 'scripts/record-review.ps1') -Repository $repo -TaskId $Id -ReviewPath $reviewPath | ConvertFrom-Json -DateKind String
     if ($BeforeGo) { return Get-FixtureTask $Id }
     return Approve-FixtureTask $Id
 }
 function Approve-FixtureTask([string]$Id) {
-    $null = Invoke-PublicationScript task-action -TaskId $Id -Action go -ClaudeCommand $fake
+    $null = & (Join-Path $PluginRoot 'scripts/task-action.ps1') -Repository $repo -TaskId $Id -Action go -ClaudeCommand $fake | ConvertFrom-Json -DateKind String
     $saved = Get-FixtureTask $Id
     Assert-Advance ($saved.approval.source -eq 'operator' -and $saved.review.humanCall.required) 'Missing operator GO.'
     return $saved
 }
 function Invoke-FixturePublication($Task, [string]$Failure = '') {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $run = Invoke-FactoryNativeProcess pwsh @('-NoProfile','-File',(Join-Path $PluginRoot 'scripts/integrate-task.ps1'),
         '-Repository',$repo,'-TaskId',$Task.id,'-ClaudeCommand',$fake)
     $saved = Get-FixtureTask $Task.id
@@ -125,6 +123,7 @@ function Invoke-FixturePublication($Task, [string]$Failure = '') {
         Assert-Advance ($saved.review.integrationPlan.planHash -ceq $Task.approval.planHash -and
             $saved.integration.approvedAt -ceq $Task.approval.approvedAt -and $saved.integration.taskCommit -ceq $Task.commit) 'Approval was replaced.'
     }
+    Write-Host ('Publication {0} {1:N1}s' -f $Task.id,$clock.Elapsed.TotalSeconds)
     Write-Output $saved
 }
 try {
@@ -142,7 +141,7 @@ try {
     $null = Invoke-FixtureGit $repo remote add origin $origin
     $null = Invoke-FixtureGit $repo push -u origin develop
     $null = Invoke-FixtureGit $repo worktree add --detach $peer HEAD
-    $context = Invoke-PublicationScript project-context -Initialize
+    $context = & (Join-Path $PluginRoot 'scripts/project-context.ps1') -Repository $repo -Initialize | ConvertFrom-Json -DateKind String
     $config = Read-FactoryJson $context.configPath
     $config.developmentBranch = 'develop'
     $config.autoPushDevelopment = $true

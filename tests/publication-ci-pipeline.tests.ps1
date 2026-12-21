@@ -18,10 +18,15 @@ function Invoke-CiGit { param([string]$Directory, [string[]]$Arguments)
     if ($run.exitCode -ne 0) { throw $run.output }; return $run.stdout
 }
 function Invoke-CiScript { param([string]$Name, [string[]]$Arguments = @())
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $run = Invoke-FactoryNativeProcess -Command pwsh -Arguments (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
         (Join-Path $PluginRoot "scripts/$Name"), '-Repository', $repository) + $Arguments)
+    Write-Host ('CI {0} {1} {2:N1}s' -f $Name,$Arguments[1],$clock.Elapsed.TotalSeconds)
     if ($run.exitCode -ne 0) { throw "$Name failed: $($run.output)" }
     return $run.stdout | ConvertFrom-Json -DateKind String
+}
+function Get-CiLeaseStatus {
+    & (Join-Path $PluginRoot 'scripts/test-lease.ps1') -Action status -Repository $repository -ProjectContext $context | ConvertFrom-Json -DateKind String
 }
 function New-CiApprovedTask { param([string]$Id, [string[]]$Checks = @('git diff --check'), [switch]$MyCall, [switch]$FactoryPluginCall, [switch]$AutoGo)
     $branch = "factory-worker/$Id"
@@ -75,7 +80,7 @@ function New-CiApprovedTask { param([string]$Id, [string[]]$Checks = @('git diff
         }
     }
     Write-FactoryJsonAtomic $reviewPath $reviewInput
-    $null = Invoke-CiScript 'record-review.ps1' @('-TaskId', $Id, '-ReviewPath', $reviewPath)
+    $null = & (Join-Path $PluginRoot 'scripts/record-review.ps1') -Repository $repository -TaskId $Id -ReviewPath $reviewPath | ConvertFrom-Json -DateKind String
     $autoGoConfig = Read-FactoryJson $context.configPath
     $autoGoConfig.orchestrator.autoGoApprovedReviews = $true
     $reviewedState = Read-FactoryJson $context.statePath
@@ -108,7 +113,7 @@ function New-CiApprovedTask { param([string]$Id, [string[]]$Checks = @('git diff
         $approved = Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $Id
         Assert-PipelineCi ($approved.status -eq 'approved' -and $approved.approval.source -eq 'auto-go') 'CLI did not forward automatic GO provenance.'
     } else {
-        $null = Invoke-CiScript 'task-action.ps1' @('-TaskId', $Id, '-Action', 'go', '-ClaudeCommand', $fakeClaude)
+        $null = & (Join-Path $PluginRoot 'scripts/task-action.ps1') -Repository $repository -TaskId $Id -Action go -ClaudeCommand $fakeClaude | ConvertFrom-Json -DateKind String
     }
     return $task
 }
@@ -147,7 +152,7 @@ try {
     $result = Invoke-CiScript 'integrate-task.ps1' @('-TaskId', $task.id, '-ClaudeCommand', $fakeClaude)
     Assert-PipelineCi ($result.status -eq 'done') 'Pending CI prevented native local checks/push/cleanup.'
     Assert-PipelineCi ((Read-FactoryCiJournal $context).entries.Count -eq 1) 'Cleanup deleted CI history.'
-    $lease = Invoke-CiScript 'test-lease.ps1' @('-Action', 'status')
+    $lease = Get-CiLeaseStatus
     Assert-PipelineCi ($null -eq $lease.holder) 'Pending CI retained the publication test lease.'
 
     $task = New-CiApprovedTask 'ci-second'
@@ -190,7 +195,7 @@ try {
     Assert-PipelineCi ((Invoke-CiGit $remote @('rev-parse', 'refs/heads/develop')) -eq $before) 'Pre-push gate allowed a known-red publication.'
     $savedTask = Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $task.id
     Assert-PipelineCi ($savedTask.status -eq 'approved' -and $savedTask.integration.status -eq 'validated') 'Pre-push block lost the locally validated approval.'
-    $lease = Invoke-CiScript 'test-lease.ps1' @('-Action', 'status')
+    $lease = Get-CiLeaseStatus
     Assert-PipelineCi ($null -eq $lease.holder) 'Pre-push CI block retained the test lease.'
 
     # Native security gates must prevent publication independently of worker
@@ -262,7 +267,7 @@ try {
     $saved = Get-FactoryTask (Read-FactoryJson $context.statePath) $task.id
     Assert-PipelineCi ($result.status -eq 'source-unpublished' -and $saved.integration.status -eq 'validated' -and
         (Invoke-CiGit $remote @('rev-parse', 'refs/heads/main')) -ceq $base) 'Publication missed a local advance during checks.'
-    Assert-PipelineCi ($null -eq (Invoke-CiScript 'test-lease.ps1' @('-Action', 'status')).holder) 'Waiting for Factory main retained the test lane.'
+    Assert-PipelineCi ($null -eq (Get-CiLeaseStatus).holder) 'Waiting for Factory main retained the test lane.'
 
     # Retrying while still ahead must stop before preparing the integrator.
     $integrator = Join-Path $context.worktreeRoot 'factory-integrator'

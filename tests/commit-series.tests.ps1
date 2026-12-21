@@ -2,6 +2,7 @@
 param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'worker-reconciliation.helpers.ps1')
 . (Join-Path $PSScriptRoot 'test-executable.ps1')
 . (Join-Path $PluginRoot 'scripts\factory-common.ps1')
 . (Join-Path $PluginRoot 'scripts\worker-event.ps1')
@@ -105,7 +106,7 @@ try {
     & git -C $repository add new-base.txt
     & git -C $repository commit -m 'chore: advance develop' | Out-Null
     & git -C $repository push origin develop | Out-Null
-    $lease = Invoke-SeriesScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'series-task', '-Phase', 'verify', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    $lease = Enter-TestWorkerLease $context 'series-task' verify
     try {
         $prepared = Invoke-SeriesScript 'sync-task.ps1' @('-Repository', $repository, '-TaskId', 'series-task', '-Action', 'prepare', '-LeaseToken', [string]$lease.token)
         Assert-Series ($prepared.status -eq 'syncing') 'Multi-commit synchronization did not require fresh validation.'
@@ -118,7 +119,7 @@ try {
         $final = Invoke-SeriesScript 'sync-task.ps1' @('-Repository', $repository, '-TaskId', 'series-task', '-Action', 'finalize', '-TestsPath', $reportPath, '-LeaseToken', [string]$lease.token)
         Assert-Series ($final.status -eq 'awaiting-review') 'Multi-commit synchronization did not finish.'
     } finally {
-        $null = Invoke-SeriesScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$lease.token)
+        Exit-TestWorkerLease $context $lease
     }
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Series (@($task.workerResult.commits).Count -eq 3 -and @($task.workerResult.changedFiles).Count -eq 2 -and @($task.workerResult.commitSizes | Where-Object aboveTarget).Count -eq 1) 'Sync result lost series metadata, changed files, or size guidance.'
@@ -159,8 +160,7 @@ try {
         tests = @([pscustomobject]@{ command = 'git diff --check'; status = 'passed'; summary = 'Clean.' })
     }
     $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId 'series-session' -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($result | ConvertTo-Json -Depth 10))
-    $reconcile = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts\reconcile-worker-sessions.ps1'), '-Repository', $repository, '-ClaudeCommand', 'missing-factory-claude-fixture')
-    Assert-Series ($reconcile.exitCode -eq 0) "Rework reconciliation failed: $($reconcile.output)"
+    $null = Invoke-TestWorkerReconciliation $context
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Series ($task.status -eq 'awaiting-review' -and $task.commit -eq $correctedHead -and @($task.workerResult.commits).Count -eq 4) 'Rework did not append and validate a new commit.'
 
@@ -173,8 +173,7 @@ try {
     try { Write-FactoryJsonAtomic -Path $context.statePath -Value $state }
     finally { Exit-FactoryMutex -Mutex $stateMutex }
     $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId 'unchanged-session' -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($result | ConvertTo-Json -Depth 10))
-    $reconcile = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts\reconcile-worker-sessions.ps1'), '-Repository', $repository, '-ClaudeCommand', 'missing-factory-claude-fixture')
-    Assert-Series ($reconcile.exitCode -eq 0) "Unchanged rework reconciliation failed: $($reconcile.output)"
+    $null = Invoke-TestWorkerReconciliation $context
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Series ($task.status -eq 'failed' -and [string]$task.error -match 'Rework must append') 'Rework accepted an unchanged task HEAD.'
 
@@ -210,8 +209,7 @@ try {
     try { Write-FactoryJsonAtomic -Path $context.statePath -Value $state }
     finally { Exit-FactoryMutex -Mutex $stateMutex }
     $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId 'ci-flake-session' -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($result | ConvertTo-Json -Depth 10))
-    $reconcile = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts\reconcile-worker-sessions.ps1'), '-Repository', $repository, '-ClaudeCommand', 'missing-factory-claude-fixture')
-    Assert-Series ($reconcile.exitCode -eq 0) "CI rework reconciliation failed: $($reconcile.output)"
+    $null = Invoke-TestWorkerReconciliation $context
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Series ($task.status -eq 'awaiting-review' -and $task.commit -eq $correctedHead -and
         $null -eq $task.review -and $null -eq $task.approval -and
@@ -231,8 +229,7 @@ try {
     & git -C $worktree commit -m 'invalid replacement' | Out-Null
     $result.commit = (& git -C $worktree rev-parse HEAD).Trim()
     $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId 'rewrite-session' -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($result | ConvertTo-Json -Depth 10))
-    $reconcile = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts\reconcile-worker-sessions.ps1'), '-Repository', $repository, '-ClaudeCommand', 'missing-factory-claude-fixture')
-    Assert-Series ($reconcile.exitCode -eq 0) "Rewritten history reconciliation failed: $($reconcile.output)"
+    $null = Invoke-TestWorkerReconciliation $context
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Series ($task.status -eq 'failed' -and [string]$task.error -match 'Rework must append') 'Rework accepted rewritten task history.'
 
@@ -259,8 +256,7 @@ try {
     finally { Exit-FactoryMutex -Mutex $stateMutex }
     $result.commit = (& git -C $worktree rev-parse HEAD).Trim()
     $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId 'markerless-rewrite-session' -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($result | ConvertTo-Json -Depth 10))
-    $reconcile = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/reconcile-worker-sessions.ps1'), '-Repository', $repository, '-ClaudeCommand', 'missing-factory-claude-fixture')
-    Assert-Series ($reconcile.exitCode -eq 0) "Markerless rewrite reconciliation failed: $($reconcile.output)"
+    $null = Invoke-TestWorkerReconciliation $context
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Series ($task.status -eq 'failed' -and [string]$task.error -match 'Rework must append') 'Markerless ordinary rewrite was accepted.'
 
@@ -284,19 +280,18 @@ try {
         & git -C $worktree commit -m 'fix: address rework feedback' | Out-Null
         $appendedHead = (& git -C $worktree rev-parse HEAD).Trim()
         Assert-Series ((& git -C $worktree rev-parse 'HEAD^').Trim() -eq $correctedHead) 'Fixture must append directly to the retained PR tip.'
-        $lease = Invoke-SeriesScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'series-task', '-Phase', 'verify', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+        $lease = Enter-TestWorkerLease $context 'series-task' verify
         try {
             $prepared = Invoke-SeriesScript 'sync-task.ps1' @('-Repository', $repository, '-TaskId', 'series-task', '-Action', 'prepare', '-LeaseToken', [string]$lease.token)
         } finally {
-            $null = Invoke-SeriesScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$lease.token)
+            Exit-TestWorkerLease $context $lease
         }
         Assert-Series ($prepared.verificationPrepared -and $prepared.oldCommit -eq $appendedHead -and
             $prepared.baseCommit -eq $newBase -and $prepared.commit -ne $appendedHead) "Factory verification did not rebase the $($case.name) append."
         $recoveryTask = (Read-FactoryJson -Path $context.statePath).tasks[0]
         $result.commit = [string]$prepared.commit
         $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId $task.backgroundSession.sessionId -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($result | ConvertTo-Json -Depth 10))
-        $reconcile = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/reconcile-worker-sessions.ps1'), '-Repository', $repository, '-ClaudeCommand', 'missing-factory-claude-fixture')
-        Assert-Series ($reconcile.exitCode -eq 0) "Rebased $($case.name) reconciliation failed: $($reconcile.output)"
+        $null = Invoke-TestWorkerReconciliation $context
         $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
         Assert-Series ($task.status -eq 'awaiting-review' -and $task.commit -eq $prepared.commit -and
             $task.workerResult.baseCommit -eq $newBase -and @($task.workerResult.commits).Count -eq 5 -and
@@ -312,7 +307,7 @@ try {
         $appendFailure = 'Worker commit series is invalid: Rework must append commits after the retained task history.'
         $recoveryTask.error = $appendFailure
         Save-SeriesTask $context $recoveryTask
-        $null = Invoke-SeriesScript 'reconcile-worker-sessions.ps1' @('-Repository', $repository, '-ClaudeCommand', 'missing-factory-claude-fixture')
+        $null = Invoke-TestWorkerReconciliation $context
         Assert-Series ((Read-FactoryJson -Path $context.statePath).tasks[0].status -eq 'failed') 'Reconciliation adopted the legacy failure without a fresh test report.'
         $developmentFile = "$($case.name)-recovery-base.txt"
         Set-Content -LiteralPath (Join-Path $repository $developmentFile) -Value 'more development work'
@@ -329,7 +324,7 @@ try {
         Assert-Series ($LASTEXITCODE -eq 0) "Replayed $($case.name) fixture has whitespace errors."
         $reportPath = Join-Path $context.sessionsPath "$($case.name)-recovery-tests.json"
         Write-FactoryJsonAtomic -Path $reportPath -Value ([pscustomobject]@{ tests = $result.tests })
-        $lease = Invoke-SeriesScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'series-task', '-Phase', 'review', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+        $lease = Enter-TestWorkerLease $context 'series-task' review
         try {
             $finalizeArgs = @('-Repository', $repository, '-TaskId', 'series-task', '-Action', 'finalize', '-LeaseToken', [string]$lease.token)
             $recoveryTask.error = 'Unrelated worker failure.'
@@ -365,7 +360,7 @@ try {
             & git -C $worktree reset --hard $recoveryHead | Out-Null
             $final = Invoke-SeriesScript 'sync-task.ps1' ($finalizeArgs + @('-TestsPath', $reportPath))
         } finally {
-            $null = Invoke-SeriesScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$lease.token)
+            Exit-TestWorkerLease $context $lease
         }
         $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
         Assert-Series ($final.adoptedResolvedHead -and $task.status -eq 'awaiting-review' -and $task.commit -eq $recoveryHead -and

@@ -33,6 +33,45 @@ Write-Output 'Independent native regression passed.'
     [IO.File]::WriteAllText((Join-Path $source 'tests/incident-fixture.tests.ps1'),$validation)
     [IO.File]::WriteAllText((Join-Path $source 'tests/incident-second.tests.ps1'),"param([string]`$PluginRoot)`nWrite-Output 'Second native validation passed.'")
     [IO.File]::WriteAllText((Join-Path $source 'tests/incident-hang.tests.ps1'),"param([string]`$PluginRoot)`nWrite-Output 'Bearer abcdef-SECRET password=hunter2'`nStart-Sleep -Seconds 20")
+    # The first script waits for the third. Only a pool that reuses the second
+    # slot can finish. Each worktree has its own rendezvous files.
+    $parallelScripts = @('tests/rock-publication.tests.ps1','tests/worker-chat-attention-amend.tests.ps1','tests/powershell7-runtime.tests.ps1')
+    $probe = @'
+param($PluginRoot)
+$ErrorActionPreference = 'Stop'
+$signals = Join-Path $PluginRoot '.factory-incident-private'
+$null = [IO.Directory]::CreateDirectory($signals)
+function Wait-Signal($Name) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [IO.File]::Exists((Join-Path $signals $Name))) {
+        if ($clock.Elapsed.TotalSeconds -gt 15) { throw "Missing $Name" }
+        Start-Sleep -Milliseconds 50
+    }
+}
+if ($env:CLAUDE_FACTORY_HOME -ne (Join-Path $env:TEMP 'home')) { throw 'Incorrect test home' }
+if (Test-Path "$PluginRoot/timeout") { Start-Sleep -Seconds 60 }
+switch ($MyInvocation.MyCommand.Name) {
+    'rock-publication.tests.ps1' {
+        [IO.File]::WriteAllText("$signals/one",$env:TEMP)
+        if (Test-Path "$PluginRoot/fail") { Wait-Signal two; Start-Sleep -Milliseconds 500 }
+        else { Wait-Signal three }
+        'first'
+    }
+    'worker-chat-attention-amend.tests.ps1' {
+        Wait-Signal one
+        if ([IO.File]::ReadAllText("$signals/one") -eq $env:TEMP) { throw 'Shared temp' }
+        [IO.File]::WriteAllText("$signals/two",$env:TEMP)
+        if (Test-Path "$PluginRoot/fail") { exit 17 }
+        'second'
+    }
+    'powershell7-runtime.tests.ps1' {
+        if (-not (Test-Path "$signals/two")) { throw 'Third test started before a slot opened.' }
+        [IO.File]::WriteAllText("$signals/three",$env:TEMP)
+        'third'
+    }
+}
+'@
+    foreach ($scriptName in $parallelScripts) { [IO.File]::WriteAllText((Join-Path $source $scriptName),$probe) }
     & git -C $source add .
     & git -C $source -c user.name=IncidentTest -c user.email=test@example.invalid -c commit.gpgsign=false commit --quiet -m fixture
     if($LASTEXITCODE){throw 'Cannot commit incident fixture.'}
@@ -155,6 +194,46 @@ Write-Output 'Independent native regression passed.'
     $repeatRejected=Add-FactoryIncident $two $report
     Assert-Incident ($repeatRejected.duplicate -and $repeatRejected.id -ceq $twoScript.id -and $repeatRejected.status -eq 'rejected') 'A later report revived a rejected candidate.'
     Assert-Incident ((Invoke-FactoryIncidentRepair $one.runtimeHome $twoScript.id -RepairInvoker {throw 'Rejected candidate redispatched.'}).empty) 'Rejected candidate was automatically repaired.'
+    $parallelPolicy = Read-FactoryJson $policyPath
+    $parallelPolicy.validationScripts = $parallelScripts
+    $parallelPath = Join-Path $fixture 'parallel-policy.json'
+    Write-FactoryJsonAtomic $parallelPath $parallelPolicy
+    $null = Set-FactoryIncidentPolicy $one $parallelPath
+    $report.errorCode = 'two-validation-slots'
+    $parallelItem = Add-FactoryIncident $one $report
+    $parallelResult = Invoke-FactoryIncidentRepair $one.runtimeHome $parallelItem.id -RepairInvoker {
+        param($request)
+        [IO.File]::WriteAllText((Join-Path $request.worktree 'scripts/broken.ps1'), '# fixed')
+        Write-FactoryJsonAtomic $request.resultFile @{version=1;status='candidate';summary='Exercise parallel validation.'}
+    }
+    Assert-Incident ($parallelResult.status -eq 'ready-for-review') "Parallel repair failed: $($parallelResult.error)"
+    $runs = $parallelResult.result.validation
+    Assert-Incident (($runs.script -join ',') -ceq ($parallelScripts -join ',')) 'Completion order changed policy order.'
+    Assert-Incident ($runs[2].startedAt -ge $runs[1].completedAt -and $runs[2].startedAt -lt $runs[0].completedAt) 'The pool did not reuse the free slot.'
+    foreach ($i in 0..2) {
+        $tail = (Read-FactoryJson $runs[$i].outputPath).stdoutTail
+        Assert-Incident ($tail -ceq @('first','second','third')[$i]) 'Parallel output went to another script receipt.'
+    }
+    $parallelRecord = @(Get-FactoryIncidents $one.runtimeHome | Where-Object id -eq $parallelItem.id)[0]
+    $progress = Read-FactoryJson $parallelRecord.validationReceiptPath
+    Assert-Incident ($progress.stage -eq 'validation-passed' -and $progress.runningScripts.Count -eq 0 -and $progress.scripts.Count -eq 3) 'Incomplete parallel receipt.'
+
+    foreach ($mode in 'fail','timeout') {
+        $checkout = Join-Path $fixture $mode
+        $null = New-Item -ItemType Directory -Path "$checkout/tests"
+        foreach ($scriptName in $parallelScripts) { [IO.File]::WriteAllText((Join-Path $checkout $scriptName),$probe) }
+        [IO.File]::WriteAllText("$checkout/$mode",'')
+        if ($mode -eq 'timeout') { $parallelPolicy.timeoutSeconds = 2 }
+        $pattern = if ($mode -eq 'fail') { 'validation failed.*exit code 17' } else { 'validation timed out.*process-exit' }
+        Assert-IncidentThrows { Invoke-FactoryIncidentValidation -Installation -Worktree $checkout -JobDirectory $checkout -Policy $parallelPolicy } $pattern
+        $stopped = Read-FactoryJson "$checkout/installation-validation.json"
+        Assert-Incident ($stopped.scripts.Count -eq 2 -and $stopped.runningScripts.Count -eq 0 -and -not (Test-Path "$checkout/.factory-incident-private/three")) 'Validation launched more work after a failure or lost the active peer.'
+        if ($mode -eq 'fail') {
+            Assert-Incident ($stopped.stage -eq 'validation-failed' -and $stopped.scripts[1].exitCode -eq 17 -and $stopped.scripts[0].status -eq 'passed') 'A successful peer masked the failing script.'
+        } else {
+            Assert-Incident ($stopped.stage -eq 'validation-timeout' -and @($stopped.scripts | Where-Object status -eq 'timeout').Count -eq 2) 'Each child needs its own timeout.'
+        }
+    }
     $hangPolicy=Read-FactoryJson $policyPath
     $hangPolicy.validationScripts=@('tests/incident-hang.tests.ps1')
     $hangPolicyPath=Join-Path $fixture 'hang-policy.json';Write-FactoryJsonAtomic $hangPolicyPath $hangPolicy

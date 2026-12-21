@@ -87,10 +87,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not initialize name fixture.' }
     $null = & (Join-Path $PluginRoot 'scripts\project-context.ps1') -Repository $repository -Initialize
     $fakeCodex = Join-Path $fixtureRoot 'fake-codex.exe'
-    $compile = ". '" + (Join-Path $PSScriptRoot 'test-executable.ps1').Replace("'","''") + "'; " + "Build-FactoryTestExecutable -Path '" + (Join-Path $PluginRoot 'tests\FakeCodex.cs').Replace("'", "''") +
-        "' -OutputAssembly '" + $fakeCodex.Replace("'", "''") + "'"
-    & pwsh -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($compile)))
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile fake Codex for names.' }
+    Build-FactoryTestExecutable -Path (Join-Path $PluginRoot 'tests/FakeCodex.cs') -OutputAssembly $fakeCodex
     $promptPath = Join-Path $fixtureRoot 'prompt.txt'
     [IO.File]::WriteAllText($promptPath, 'FACTORY_TASK {"taskId":"labels-fixture"}', $script:FactoryUtf8NoBom)
     $logPath = Join-Path $fixtureRoot 'requests.tsv'

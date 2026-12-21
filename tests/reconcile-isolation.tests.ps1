@@ -2,6 +2,7 @@
 param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'worker-reconciliation.helpers.ps1')
 . (Join-Path $PluginRoot 'scripts\factory-common.ps1')
 . (Join-Path $PluginRoot 'scripts\publication-ci.ps1')
 . (Join-Path $PluginRoot 'scripts\attention-state.ps1')
@@ -75,7 +76,7 @@ try {
     Save-ReconcileResult -Task $badTask -Sha $fabricated -Worktree $badWorktree
     Save-ReconcileResult -Task $goodTask -Sha $goodHead -Worktree $goodWorktree
 
-    $reconcile = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PluginRoot 'scripts\reconcile-worker-sessions.ps1') -Repository $repository -ClaudeCommand 'missing-factory-claude-fixture') | ConvertFrom-Json -DateKind String
+    $reconcile = Invoke-TestWorkerReconciliation $context
     $state = Read-FactoryJson -Path $context.statePath
     Assert-Reconcile ($reconcile.changed -eq 2) 'Reconcile did not process both tasks.'
     Assert-Reconcile ($state.tasks[0].status -eq 'awaiting-input' -and $state.tasks[0].error -eq "Worker commit is not valid: $fabricated") 'Fabricated SHA was not isolated with the precise validation error.'
@@ -86,7 +87,7 @@ try {
     $state.tasks[1].status = 'running'; $state.tasks[1].resultRecordedAt = $null
     Save-ReconcileState $state
     Save-ReconcileResult -Task $badTask -Sha $badHead -Worktree ("bad" + [char]0 + "path")
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PluginRoot 'scripts\reconcile-worker-sessions.ps1') -Repository $repository -ClaudeCommand 'missing-factory-claude-fixture') | ConvertFrom-Json -DateKind String
+    $null = Invoke-TestWorkerReconciliation $context
     $state = Read-FactoryJson -Path $context.statePath
     Assert-Reconcile ($state.tasks[0].status -eq 'failed' -and $state.tasks[0].error -match 'Reconciliation failed for task') 'Per-task exception escaped or was not recorded.'
     Assert-Reconcile ($state.tasks[1].status -eq 'awaiting-review') 'Per-task exception stopped a later healthy task.'
@@ -101,7 +102,7 @@ try {
         capturedAt = Get-FactoryUtcTimestamp; lastAssistantMessage = 'Please confirm the signing prompt.'
         transcriptPath = ''; payload = $null
     })
-    $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PluginRoot 'scripts\reconcile-worker-sessions.ps1') -Repository $repository -ClaudeCommand 'missing-factory-claude-fixture') | ConvertFrom-Json -DateKind String
+    $null = Invoke-TestWorkerReconciliation $context
     $state = Read-FactoryJson -Path $context.statePath
     $silentAfter = @($state.tasks | Where-Object id -eq 'silent-done')[0]
     Assert-Reconcile ($silentAfter.status -eq 'awaiting-input' -and $silentAfter.backgroundSession.state -eq 'done' -and
@@ -124,7 +125,7 @@ try {
         capturedAt = Get-FactoryUtcTimestamp; lastAssistantMessage = 'Earlier message'
         transcriptPath = ''; payload = $null
     })
-    $repeat = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PluginRoot 'scripts\reconcile-worker-sessions.ps1') -Repository $repository -ClaudeCommand 'missing-factory-claude-fixture') | ConvertFrom-Json -DateKind String
+    $repeat = Invoke-TestWorkerReconciliation $context
     $state = Read-FactoryJson -Path $context.statePath
     Assert-Reconcile ($repeat.changed -eq 0 -and @($state.tasks | Where-Object id -eq 'recorded-plan')[0].status -eq 'planning') 'An already-recorded interactive plan was treated as a new plain-message wait.'
 

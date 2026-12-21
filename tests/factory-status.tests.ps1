@@ -69,10 +69,7 @@ public static class StatusRuntime {
     }
 }
 '@ | Set-Content -LiteralPath $fakeSource -Encoding UTF8
-    $compile = ". '" + (Join-Path $PSScriptRoot 'test-executable.ps1').Replace("'","''") + "'; " + "Build-FactoryTestExecutable -Path '" + $fakeSource.Replace("'", "''") + "' -OutputAssembly '" +
-        $fakeRuntime.Replace("'", "''") + "'"
-    & $pwshPath -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($compile)))
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile status runtime fixture.' }
+    Build-FactoryTestExecutable -Path $fakeSource -OutputAssembly $fakeRuntime
     [IO.File]::WriteAllText($rowsPath, '[]')
     [IO.File]::WriteAllText($callsPath, '')
     $context = (& (Join-Path $PluginRoot 'scripts\project-context.ps1') -Repository $repository -Initialize) | ConvertFrom-Json -DateKind String

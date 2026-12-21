@@ -1604,6 +1604,14 @@ name fails the command.
 in the runner are selectable as `-Only runtime`. The two live Claude probes
 are reported as skipped because they require real accounts or machine state.
 
+With at least two slots the runner splits `runtime` into three cases. Each
+uses one slot from the same pool, a private repository and a separate log.
+Use `-Only runtime-orchestration` for the scheduler, leases, intake and CLI,
+`-Only runtime-worker` for previews, worker sessions, sync, review and cleanup,
+or `-Only runtime-publication` for integration, rejection, fallback and Codex.
+Use `-Serial -Only runtime` to replay the original sequence on one project.
+Calling `tests/runtime.tests.ps1` directly also runs the single-project version.
+
 The runner prints the result directory, one timed result per case and the
 failed file names. It returns a nonzero exit code if any test fails. Each
 case has a log alongside `summary.json` with its exit code, duration and
@@ -1612,7 +1620,7 @@ location. `-KeepTemp` retains test data outside that directory and records
 the paths in the logs. The CI artifact contains only logs and the summary.
 
 The **Factory tests** workflow runs on Windows on pull requests and pushes to
-`main`. One job runs the long runtime test. Jobs `a` and `b` alternate the
+`main`. One job runs all runtime scenarios. Jobs `a` and `b` alternate the
 remaining cases in duration-priority order. All three finish even when one
 fails. Each job shows failure tails and uploads a `factory-test-results-<group>`
 artifact with its logs and JSON summary. Reproduce one job locally with

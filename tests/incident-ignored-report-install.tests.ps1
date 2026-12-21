@@ -72,6 +72,8 @@ if unknown:
     $installed=@(Get-FactoryIncidents $context.runtimeHome|Where-Object id -eq $incident.id)[0]
     Assert-ReportInstall ($installed.status -eq 'resolved' -and $installed.result.installed) "Ignored report prevented installation: $($installed.error)"
     $backup=Join-Path (Get-FactoryIncidentPaths $context.runtimeHome).root "jobs/$($incident.id)/$($record.attemptId)/originating-report.original.md"
+    $installValidation=Read-FactoryJson (Join-Path (Split-Path -Parent $backup) 'installation-validation.json')
+    Assert-ReportInstall ($installValidation.stage -eq 'validation-passed' -and $installValidation.scripts[0].script -eq 'tests/value.tests.ps1') 'Installation did not rerun native validation.'
     Assert-ReportInstall ((Get-Content -LiteralPath $backup -Raw) -ceq $original) 'Original report was not preserved in incident evidence.'
     Assert-ReportInstall ((Get-Content -LiteralPath $reportPath -Raw) -ceq 'Candidate report') 'Reviewed report did not replace the original.'
     Assert-ReportInstall ((Get-Content -LiteralPath $unrelatedPath -Raw) -ceq 'Unrelated ignored report') 'Unrelated ignored report was changed.'

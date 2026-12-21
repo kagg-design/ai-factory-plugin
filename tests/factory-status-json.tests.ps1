@@ -108,11 +108,7 @@ public static class StatusRuntime {
     }
 }
 '@ | Set-Content -LiteralPath $fakeSource -Encoding UTF8
-    # Compile in a child process so this one keeps no handle on the fixture.
-    $compile = ". '" + (Join-Path $PSScriptRoot 'test-executable.ps1').Replace("'", "''") + "'; Build-FactoryTestExecutable -Path '" +
-        $fakeSource.Replace("'", "''") + "' -OutputAssembly '" + $fakeRuntime.Replace("'", "''") + "'"
-    & $pwshPath -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($compile)))
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the status runtime fixture.' }
+    Build-FactoryTestExecutable -Path $fakeSource -OutputAssembly $fakeRuntime
 
     $commit = 'a' * 40
     $self = Get-Process -Id $PID

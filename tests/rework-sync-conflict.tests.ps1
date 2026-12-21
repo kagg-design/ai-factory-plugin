@@ -2,6 +2,7 @@
 param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot), [switch]$IncidentOnly, [switch]$BaseRenameOnly)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'worker-reconciliation.helpers.ps1')
 . (Join-Path $PluginRoot 'scripts/factory-common.ps1')
 . (Join-Path $PluginRoot 'scripts/worker-event.ps1')
 function Assert-Conflict { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
@@ -21,8 +22,7 @@ function Save-ConflictTask {
 }
 function Reconcile-Conflict {
     param($Repository, $Context)
-    $run = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot 'scripts/reconcile-worker-sessions.ps1'), '-Repository', $Repository, '-ClaudeCommand', 'missing-factory-claude-fixture')
-    Assert-Conflict ($run.exitCode -eq 0) "Reconcile failed: $($run.output)"
+    $null = Invoke-TestWorkerReconciliation $Context
     return (Read-FactoryJson -Path $Context.statePath).tasks[0]
 }
 function Invoke-ConflictGuard([string]$Command) {
@@ -270,14 +270,14 @@ try {
     & git -C $worktree add worker-progress.txt
     & git -C $worktree commit -m 'worker progress before sync' | Out-Null
     $progress = (& git -C $worktree rev-parse HEAD).Trim()
-    $workerLease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'conflict-task', '-Phase', 'verify', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    $workerLease = Enter-TestWorkerLease $context 'conflict-task' verify
     try {
         Test-ResumedWorkerConflict $task $workerLease $b2 $progress
         Save-ConflictTask $context $task
         $workerPrepare = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot 'scripts/sync-task.ps1'), '-Repository', $repository, '-TaskId', 'conflict-task', '-Action', 'prepare', '-LeaseToken', [string]$workerLease.token)
         Assert-Conflict ($workerPrepare.exitCode -ne 0 -and $workerPrepare.output -match 'Conflicts: changed.txt') 'Worker-side prepare did not encounter the expected conflict.'
     } finally {
-        $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$workerLease.token)
+        Exit-TestWorkerLease $context $workerLease
     }
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     $workerConflict = Get-FactoryNestedValue -Target $task -Name 'syncConflict'
@@ -331,13 +331,13 @@ try {
     $unrecorded.backgroundSession.sessionId = 'unrecorded-conflict'
     Save-ConflictTask $context $unrecorded
     Assert-Conflict ((Invoke-ConflictGuard "git reset --hard $b2").exitCode -eq 2) 'The guard allowed an unrecorded task to reset without a conflict.'
-    $lease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', $unrecorded.id, '-Phase', 'verify', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    $lease = Enter-TestWorkerLease $context $unrecorded.id verify
     try {
         $prepare = Invoke-FactoryNativeProcess pwsh @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/sync-task.ps1'), '-Repository', $repository, '-TaskId', $unrecorded.id, '-Action', 'prepare', '-LeaseToken', [string]$lease.token)
         Assert-Conflict ($prepare.exitCode -ne 0 -and $prepare.output -match 'Conflicts: changed.txt') "Unrecorded task did not hit the expected conflict: $($prepare.output)"
         Assert-Conflict ($prepare.output -match "git reset --hard[\s|]+$b2") "Unrecorded task did not get the exact recovery command: $($prepare.output)"
     } finally {
-        $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$lease.token)
+        Exit-TestWorkerLease $context $lease
     }
     $unrecorded = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Conflict ($null -eq $unrecorded.commit -and $null -eq $unrecorded.workerResult -and
@@ -420,14 +420,14 @@ try {
     & git -c core.whitespace=cr-at-eol -C $worktree diff --check "$b2..$baseReplay"
     Assert-Conflict ($LASTEXITCODE -eq 0) 'The base-side replay failed its whitespace check.'
     Write-FactoryJsonAtomic $checksPath @{ tests = @(@{ command = 'git diff --check'; status = 'passed'; summary = 'Clean replay.' }) }
-    $lease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', $task.id, '-Phase', 'verify', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    $lease = Enter-TestWorkerLease $context $task.id verify
     try {
         $null = Invoke-ConflictScript 'sync-task.ps1' @('-Repository', $repository, '-TaskId', $task.id, '-Action', 'finalize', '-LeaseToken', $lease.token, '-TestsPath', $checksPath)
         $finalized = (Read-FactoryJson $context.statePath).tasks[0]
         Assert-Conflict ($finalized.status -eq 'awaiting-review' -and $finalized.commit -ceq $baseReplay -and
             ($finalized.workerResult.conflictsResolvedToBase -join ',') -ceq 'changed.txt') 'Finalize lost the base-side resolution.'
     } finally {
-        $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', $lease.token)
+        Exit-TestWorkerLease $context $lease
     }
 
     & git -C $worktree reset --hard $oldCommit | Out-Null
@@ -436,7 +436,7 @@ try {
     Set-FactoryProperty $task 'reworkRequestedAt' $null
     Set-FactoryProperty $task 'syncConflict' $null
     Save-ConflictTask $context $task
-    $lease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'conflict-task', '-Phase', 'review', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    $lease = Enter-TestWorkerLease $context 'conflict-task' review
     try {
         $prepareArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot 'scripts/sync-task.ps1'), '-Repository', $repository, '-TaskId', 'conflict-task', '-Action', 'prepare', '-LeaseToken', [string]$lease.token)
         # A second retained commit conflicts independently, after prepare has already stopped.
@@ -475,7 +475,7 @@ try {
         $prepare = Invoke-FactoryNativeProcess pwsh $prepareArgs
         Assert-Conflict ($prepare.exitCode -ne 0 -and $prepare.output -match 'Conflicts: changed.txt') 'Sync did not produce a recorded conflict.'
     } finally {
-        $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$lease.token)
+        Exit-TestWorkerLease $context $lease
     }
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Conflict ([string]$task.syncConflict.baseCommit -eq $b2) 'Conflict did not record B2.'
@@ -506,12 +506,12 @@ try {
     Assert-Conflict ($task.status -eq 'awaiting-review' -and $task.commit -eq $replacement -and $null -eq $task.review -and $null -eq $task.approval) "B2 replacement was rejected after development advanced to B3: $($task.error)"
     $task.backgroundSession.state = 'done'
     Save-ConflictTask $context $task
-    $lease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'conflict-task', '-Phase', 'review', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    $lease = Enter-TestWorkerLease $context 'conflict-task' review
     try {
         $prepared = Invoke-ConflictScript 'sync-task.ps1' @('-Repository', $repository, '-TaskId', 'conflict-task', '-Action', 'prepare', '-LeaseToken', [string]$lease.token)
         Assert-Conflict ($prepared.status -eq 'syncing') 'Accepted replacement could not sync onto B3.'
     } finally {
-        $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$lease.token)
+        Exit-TestWorkerLease $context $lease
     }
     # An old reconciler recorded the event time when it failed the valid
     # replacement. Rechecking that exact failed result must recover the task.
@@ -771,7 +771,7 @@ try {
     Write-FactoryJsonAtomic -Path $checksPath -Value @{
         tests = @(@{ command = 'git diff --check'; status = 'passed'; summary = 'The rebuilt series passed.' })
     }
-    $lease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', $task.id, '-Phase', 'verify', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    $lease = Enter-TestWorkerLease $context $task.id verify
     try {
         $finalize = @('-Repository', $repository, '-TaskId', $task.id, '-Action', 'finalize', '-LeaseToken', $lease.token, '-TestsPath', $checksPath)
         $finalizeError = try { $null = Invoke-ConflictScript 'sync-task.ps1' $finalize } catch { $_.Exception.Message }
@@ -791,7 +791,7 @@ try {
             & git -C $worktree reset --hard $rebuiltHead | Out-Null
         }
     } finally {
-        $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$lease.token)
+        Exit-TestWorkerLease $context $lease
     }
     Assert-Conflict ($reconciled.status -eq 'awaiting-review' -and $reconciled.commit -ceq $rebuiltHead -and
         $reconciled.workerResult.baseCommit -ceq $newBase -and $null -eq $reconciled.syncConflict -and

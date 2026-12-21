@@ -2,6 +2,7 @@
 param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'worker-reconciliation.helpers.ps1')
 . (Join-Path $PluginRoot 'scripts/factory-common.ps1')
 . (Join-Path $PluginRoot 'scripts/worker-event.ps1')
 function Assert-Conflict { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
@@ -21,8 +22,7 @@ function Save-ConflictTask {
 }
 function Reconcile-Conflict {
     param($Repository, $Context)
-    $run = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot 'scripts/reconcile-worker-sessions.ps1'), '-Repository', $Repository, '-ClaudeCommand', 'missing-factory-claude-fixture')
-    Assert-Conflict ($run.exitCode -eq 0) "Reconcile failed: $($run.output)"
+    $null = Invoke-TestWorkerReconciliation $Context
     return (Read-FactoryJson -Path $Context.statePath).tasks[0]
 }
 
@@ -74,12 +74,12 @@ try {
     Set-Content -LiteralPath (Join-Path $worktree 'worker-progress.txt') -Value 'new worker change'
     & git -C $worktree add worker-progress.txt
     & git -C $worktree commit -m 'worker progress before sync' | Out-Null
-    $workerLease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'conflict-task', '-Phase', 'verify', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    $workerLease = Enter-TestWorkerLease $Context 'conflict-task' verify
     try {
         $workerPrepare = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot 'scripts/sync-task.ps1'), '-Repository', $repository, '-TaskId', 'conflict-task', '-Action', 'prepare', '-LeaseToken', [string]$workerLease.token)
         Assert-Conflict ($workerPrepare.exitCode -ne 0 -and $workerPrepare.output -match 'Conflicts: changed.txt') 'Worker-side prepare did not encounter the expected conflict.'
     } finally {
-        $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$workerLease.token)
+        Exit-TestWorkerLease $Context $workerLease
     }
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     $workerConflict = Get-FactoryNestedValue -Target $task -Name 'syncConflict'
@@ -89,12 +89,12 @@ try {
     $task.backgroundSession.state = 'done'
     Set-FactoryProperty $task 'syncConflict' $null
     Save-ConflictTask $context $task
-    $lease = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'acquire', '-Repository', $repository, '-TaskId', 'conflict-task', '-Phase', 'review', '-OwnerPid', [string]$PID, '-NoHeartbeat')
+    $lease = Enter-TestWorkerLease $Context 'conflict-task' review
     try {
         $prepare = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot 'scripts/sync-task.ps1'), '-Repository', $repository, '-TaskId', 'conflict-task', '-Action', 'prepare', '-LeaseToken', [string]$lease.token)
         Assert-Conflict ($prepare.exitCode -ne 0 -and $prepare.output -match 'Conflicts: changed.txt') 'Sync did not produce a recorded conflict.'
     } finally {
-        $null = Invoke-ConflictScript 'test-lease.ps1' @('-Action', 'release', '-Repository', $repository, '-Token', [string]$lease.token)
+        Exit-TestWorkerLease $Context $lease
     }
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Conflict ([string]$task.syncConflict.baseCommit -eq $b2) 'Conflict did not record B2.'

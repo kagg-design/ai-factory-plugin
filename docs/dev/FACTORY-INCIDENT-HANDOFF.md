@@ -157,6 +157,19 @@ the public mirror policy. It checks the committed file list, modes and text
 without creating a bundle. Review new public paths in `maintenance/public-files.txt`.
 CI and the publication dry run still require Gitleaks.
 
+Both candidate validation and installation run up to two checks at a time.
+Only `rock-publication`, `worker-chat-attention-amend` and `powershell7-runtime`
+can overlap. Each runs in a separate PowerShell process with a private temp
+directory, Factory home and Git configuration. Other entries in
+`validationScripts` wait for running checks and run alone. Each script has
+its own `timeoutSeconds` deadline. After a failure the controller stops starting
+checks and waits for any running check to finish or time out.
+
+The job directory contains `validation.json` for the candidate and
+`installation-validation.json` for the installation. Each lists active checks
+in `runningScripts` and completed checks in `scripts` in policy order. Each
+completed check has its own output file with redacted excerpts.
+
 When `validationScripts` includes `tests/package-portability.tests.ps1`,
 candidate and installation validation also scan the public package before
 commit. The test copies only the reviewed public paths from the working

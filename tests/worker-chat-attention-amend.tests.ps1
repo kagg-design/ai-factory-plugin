@@ -3,6 +3,12 @@ param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 
 . (Join-Path $PSScriptRoot 'test-executable.ps1')
 $ErrorActionPreference = 'Stop'
+$chatTimer = [Diagnostics.Stopwatch]::StartNew()
+function Write-ChatTiming([string]$Phase) {
+    # The repair receipt retains the tail of stdout, even for successful runs.
+    Write-Output ('Chat {0} {1:N1}s' -f $Phase, $chatTimer.Elapsed.TotalSeconds)
+    $chatTimer.Restart()
+}
 . (Join-Path $PluginRoot 'scripts\factory-common.ps1')
 . (Join-Path $PluginRoot 'scripts\worker-event.ps1')
 . (Join-Path $PluginRoot 'scripts\attention-state.ps1')
@@ -18,23 +24,21 @@ function Invoke-ChatScript {
     param([string]$Name, [string[]]$Arguments = @())
     return Invoke-FactoryNativeProcess -Command pwsh -Arguments (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PluginRoot "scripts\$Name")) + $Arguments)
 }
+function Invoke-ChatReconcile {
+    # Only the paths are reused. Each pass reads the current ledger and calls
+    # the fake Claude CLI. A terminating error fails the test directly.
+    $result = & (Join-Path $PluginRoot 'scripts\reconcile-worker-sessions.ps1') -Repository $repository -ClaudeCommand $fakeClaude -ProjectContext $context |
+        ConvertFrom-Json -DateKind String
+    Assert-Chat ($null -ne $result -and $null -ne $result.changed) 'Reconciliation did not return a result.'
+}
 function Invoke-ChatHook {
     param([string]$Name, $Payload, [string[]]$Arguments = @())
-    $start = New-Object Diagnostics.ProcessStartInfo
-    $start.FileName = (Get-Command pwsh).Source
-    $start.Arguments = (@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PluginRoot "scripts\$Name")) + $Arguments | ForEach-Object { ConvertTo-FactoryWindowsArgument $_ }) -join ' '
-    $start.UseShellExecute = $false; $start.CreateNoWindow = $true
-    $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
-    $start.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
-    $start.StandardErrorEncoding = New-Object Text.UTF8Encoding($false)
-    $process = New-Object Diagnostics.Process; $process.StartInfo = $start
+    $hookArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PluginRoot "scripts\$Name")) + $Arguments
+    $json = $Payload | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 20 -Compress
     try {
-        $null = $process.Start()
-        $process.StandardInput.Write(($Payload | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 20 -Compress)); $process.StandardInput.Close()
-        $outTask = $process.StandardOutput.ReadToEndAsync(); $errTask = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(60000)) { $process.Kill(); throw "Hook fixture '$Name/$($Payload.hook_event_name)' exceeded its deadline." }
-        return [pscustomobject]@{ exitCode = $process.ExitCode; stdout = $outTask.Result; stderr = $errTask.Result }
-    } finally { $process.Dispose() }
+        # Bound output capture too, in case a descendant inherits either pipe.
+        Invoke-FactoryNativeProcess pwsh $hookArgs -StandardInputText $json -TimeoutSeconds 60 -KillProcessTreeOnTimeout
+    } catch { throw "Hook fixture '$Name/$($Payload.hook_event_name)' failed: $($_.Exception.Message)" }
 }
 function Save-ChatTask {
     param($Task)
@@ -85,7 +89,8 @@ try {
     & git init --bare $remote | Out-Null
     & git -C $repository remote add origin $remote
     & git -C $repository push origin develop | Out-Null
-    $context = (Invoke-ChatScript 'project-context.ps1' @('-Repository',$repository,'-Initialize')).stdout | ConvertFrom-Json -DateKind String
+    Assert-Chat ($LASTEXITCODE -eq 0) 'Could not push the fixture development branch.'
+    $context = & (Join-Path $PluginRoot 'scripts\project-context.ps1') -Repository $repository -Initialize | ConvertFrom-Json -DateKind String
     $config = Read-FactoryJson -Path $context.configPath
     $config.productionBranch = ''; $config.workerAgent = 'claude'
     Write-FactoryJsonAtomic -Path $context.configPath -Value $config
@@ -97,10 +102,7 @@ try {
     $originalCommit = (& git -C $worktree rev-parse HEAD).Trim()
     $parent = (& git -C $worktree rev-parse 'HEAD^').Trim()
     $fakeClaude = Join-Path $fixtureRoot 'claude-fixture.exe'
-    $build = Join-Path $fixtureRoot 'build.ps1'
-    Set-Content -LiteralPath $build -Value 'param($Source, $Destination) . (Join-Path (Split-Path -Parent $Source) ''test-executable.ps1''); Build-FactoryTestExecutable -Path $Source -OutputAssembly $Destination'
-    $built = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile','-File',$build,(Join-Path $PSScriptRoot 'FakeClaude.cs'),$fakeClaude)
-    Assert-Chat ($built.exitCode -eq 0) "Fake Claude failed to build: $($built.output)"
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakeClaude.cs') -OutputAssembly $fakeClaude
     $env:CLAUDE_FACTORY_CLAUDE_COMMAND = $fakeClaude
     $env:CLAUDE_FACTORY_TEST_AGENT_CWD = $worktree
     $env:CLAUDE_FACTORY_TEST_AGENT_STATUS = 'working'
@@ -117,6 +119,7 @@ try {
     $row = [pscustomobject]@{ id = 'test1234'; sessionId = $sessionId; state = 'working' }
     $task = New-ChatWaitingTask
     Save-ChatTask $task
+    Write-ChatTiming 'setup'
     $payload = @{ session_id = $sessionId; cwd = $worktree; hook_event_name = 'UserPromptSubmit'; source = 'user'; prompt_id = 'operator-reply'; prompt = 'Begin implementation now.' }
     $hook = Invoke-ChatHook 'capture-worker-reply.ps1' $payload
     Assert-Chat ($hook.exitCode -eq 0 -and (Test-Path -LiteralPath $replyPath)) 'Reply hook did not capture the prompt.'
@@ -136,6 +139,7 @@ try {
         $hook = Invoke-ChatHook 'capture-worker-reply.ps1' $automated
         Assert-Chat ($hook.exitCode -eq 0 -and -not (Test-Path -LiteralPath $replyPath)) "Unverified source '$inputSource' became an operator reply."
         $observed = Read-FactoryJson (Join-Path $eventDirectory 'latest-input.json')
+        Assert-Chat ($observed.messageId -ceq $automated.prompt_id -and $observed.inputSource -ceq $inputSource) "Hook lost input from '$inputSource'."
         Assert-Chat ($observed.kind -eq 'input' -and $observed.authorization -eq 'none') 'Informational input acquired continuation authority.'
         Assert-Chat (-not (Resume-FactoryTaskFromInSessionReply -Context $context -Task $waitingTask -SessionRow $row)) 'Agent text resumed a waiting worker.'
         $waitingTask.status = 'blocked'
@@ -198,6 +202,7 @@ try {
     }
     $task = New-ChatWaitingTask; Save-ChatTask $task
     Write-FactoryJsonAtomic $replyPath $reply
+    Write-ChatTiming 'replies'
     # No reconcile between the actual reply and sync prepare.
     $lease = (Invoke-ChatScript 'test-lease.ps1' @('-Repository',$repository,'-TaskId','chat-task','-Action','acquire','-Phase','verify','-OwnerPid',"$PID",'-NoHeartbeat')).stdout | ConvertFrom-Json -DateKind String
     try {
@@ -207,8 +212,7 @@ try {
     $task = (Read-FactoryJson $context.statePath).tasks[0]
     Assert-Chat ($task.status -eq 'running' -and $task.inSessionReply.fromStatus -eq 'awaiting-input' -and $null -eq $task.error -and $null -eq $task.holdReason -and $null -ne $task.plan) 'Reply promotion lost provenance or task artifacts.'
     $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId $sessionId -Worktree $worktree -Message 'Here is a conversational answer.'
-    $run = Invoke-ChatScript 'reconcile-worker-sessions.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude)
-    Assert-Chat ($run.exitCode -eq 0) "Conversational Stop reconcile failed: $($run.output)"
+    Invoke-ChatReconcile
     Assert-Chat ((Read-FactoryJson $context.statePath).tasks[0].status -eq 'awaiting-input') 'Conversational Stop did not return to input.'
     foreach ($kind in @('blocked-result','blocked-timeout','invalid-marker')) {
         $task = New-ChatWaitingTask
@@ -228,13 +232,13 @@ try {
     }
     # Reconcile uses the same shared boundary, including a delayed scheduler tick.
     $task = New-ChatWaitingTask; Save-ChatTask $task
-    $run = Invoke-ChatScript 'reconcile-worker-sessions.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude)
-    Assert-Chat ($run.exitCode -eq 0 -and (Read-FactoryJson $context.statePath).tasks[0].status -eq 'running') "Reply reconciliation failed: $($run.output)"
+    Invoke-ChatReconcile
+    Assert-Chat ((Read-FactoryJson $context.statePath).tasks[0].status -eq 'running') 'Reply reconciliation failed.'
+    Write-ChatTiming 'sync and reconciliation'
 
     # Observe the real wrapper boundary before the fake interactive CLI returns.
     $fakeCodex = Join-Path $fixtureRoot 'codex-fixture.exe'
-    $built = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile','-File',$build,(Join-Path $PSScriptRoot 'FakeCodex.cs'),$fakeCodex)
-    Assert-Chat ($built.exitCode -eq 0) "Fake Codex failed to build: $($built.output)"
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakeCodex.cs') -OutputAssembly $fakeCodex
     $codexTask = New-ChatWaitingTask
     Set-FactoryProperty $codexTask 'testDatabase' $null
     $threadId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
@@ -264,6 +268,7 @@ try {
     Assert-Chat ((Read-FactoryJson $replyPath).source -eq 'codex-resume') 'Codex resume did not persist its reply source.'
     $env:CLAUDE_FACTORY_TEST_RESUME_STATE_PATH = $savedEnvironment.CLAUDE_FACTORY_TEST_RESUME_STATE_PATH
     $env:CLAUDE_FACTORY_TEST_RESUME_STATE_CAPTURE = $savedEnvironment.CLAUDE_FACTORY_TEST_RESUME_STATE_CAPTURE
+    Write-ChatTiming 'Codex resume'
     $task = New-ChatWaitingTask
 
     # Sanctioned amend retains parent/branch and never writes commit into state.
@@ -281,17 +286,36 @@ try {
         tests = @([pscustomobject]@{ command = 'git diff --check'; status = 'passed'; summary = 'Fixture' }) }
     $oldEvent = [pscustomobject]@{ sessionId = $sessionId; capturedAt = (ConvertTo-FactoryUtcDateTime $invalidated).AddSeconds(-1).ToString('o'); kind = 'result'; payload = $oldPayload }
     Write-FactoryJsonAtomic (Join-Path $eventDirectory 'latest-result.json') $oldEvent
-    $null = Invoke-ChatScript 'reconcile-worker-sessions.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude)
+    Invoke-ChatReconcile
     $afterOld = (Read-FactoryJson $context.statePath).tasks[0]
     Assert-Chat ($afterOld.status -ne 'failed' -and $null -eq $afterOld.commit) 'An older result caused a HEAD mismatch after guarded amend.'
     $oldPayload.commit = $amend.commit
     $null = Publish-FactoryWorkerEvent -Context $context -Task $afterOld -SessionId $sessionId -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($oldPayload | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10))
-    $null = Invoke-ChatScript 'reconcile-worker-sessions.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude)
+    Invoke-ChatReconcile
     $afterFinal = (Read-FactoryJson $context.statePath).tasks[0]
     Assert-Chat ($afterFinal.commit -eq $amend.commit -and $afterFinal.workerResult.commit -eq $amend.commit) 'The final amended HEAD was not recorded from a fresh result.'
-    foreach ($guard in @('review','held','wrong-branch','outside','unstaged','untracked','cherry-pick','two-commits','merge-commit','development-head','detached','shim','empty','message-inside')) {
+    Write-ChatTiming 'amend and result freshness'
+    # The successful amends exercise the CLI. Run refusals in this process so
+    # an unrelated startup or Git error cannot pass as the intended guard.
+    $refusals = [ordered]@{
+        'review' = 'amend requires an active worker'
+        'held' = 'amend requires an active worker'
+        'wrong-branch' = 'unsafe worker branch'
+        'outside' = 'outside the configured worktreeRoot'
+        'unstaged' = 'Git diff --quiet -- failed'
+        'untracked' = 'untracked paths'
+        'cherry-pick' = 'CHERRY_PICK_HEAD'
+        'two-commits' = 'Git merge-base --is-ancestor'
+        'merge-commit' = 'single-parent task commit'
+        'development-head' = 'already part of development'
+        'detached' = 'HEAD is detached'
+        'shim' = 'real Git executable'
+        'empty' = 'non-empty staged diff'
+        'message-inside' = 'outside the worker worktree'
+    }
+    foreach ($guard in $refusals.Keys) {
         $task = New-ChatWaitingTask; $task.status = 'running'
-        $args = @('-Repository',$repository,'-TaskId','chat-task')
+        $amendArgs = @{ Repository = $repository; TaskId = 'chat-task' }
         switch ($guard) {
             'review' { $task.status = 'awaiting-review' }
             'held' { $task.status = 'held' }
@@ -312,11 +336,13 @@ try {
             }
             'detached' { $null = Invoke-FactoryNativeProcess -Command git -Arguments @('-C',$worktree,'checkout','--detach','HEAD') }
             'shim' { $shim = Join-Path $fixtureRoot 'git.cmd'; Set-Content -LiteralPath $shim -Value '@echo git version shim'; $env:CLAUDE_FACTORY_REAL_GIT = $shim }
-            'message-inside' { $args += @('-MessageFile',(Join-Path $worktree 'change.txt')) }
+            'message-inside' { $amendArgs.MessageFile = Join-Path $worktree 'change.txt' }
         }
         Save-ChatTask $task
-        $refused = Invoke-ChatScript 'amend-task-commit.ps1' $args
-        Assert-Chat ($refused.exitCode -ne 0) "Unsafe amend '$guard' was accepted."
+        $failure = ''
+        try { $null = & (Join-Path $PluginRoot 'scripts\amend-task-commit.ps1') @amendArgs }
+        catch { $failure = $_.Exception.Message }
+        Assert-Chat ($failure.Contains($refusals[$guard])) "Expected '$guard' to refuse amend with '$($refusals[$guard])', got '$failure'."
         $env:CLAUDE_FACTORY_REAL_GIT = $savedEnvironment.CLAUDE_FACTORY_REAL_GIT
         if ($guard -eq 'unstaged') { & git -C $worktree restore change.txt }
         if ($guard -eq 'untracked') { Remove-Item -LiteralPath (Join-Path $worktree 'untracked.txt') }
@@ -324,6 +350,7 @@ try {
         if ($guard -in @('two-commits','merge-commit','development-head')) { & git -C $worktree reset --hard $amend.commit | Out-Null }
         if ($guard -eq 'detached') { $null = Invoke-FactoryNativeProcess -Command git -Arguments @('-C',$worktree,'switch','factory-worker/chat-task') }
     }
+    Write-ChatTiming 'amend guards'
     $messageFile = Join-Path $fixtureRoot 'amend-message.txt'
     Set-Content -LiteralPath $messageFile -Value 'Synthetic message-only amendment'
     $messageOnly = Invoke-ChatScript 'amend-task-commit.ps1' @('-Repository',$repository,'-TaskId','chat-task','-MessageFile',$messageFile)
@@ -331,8 +358,9 @@ try {
     $task = New-ChatWaitingTask; $task.status = 'running'; Save-ChatTask $task
     $completed = [pscustomobject]@{ taskId = $task.id; status = 'completed'; branch = $task.branch; worktree = $worktree; commit = (& git -C $worktree rev-parse HEAD).Trim(); tests = @(); notes = 'Synthetic completion'; blockingReason = '' }
     $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId $sessionId -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($completed | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10))
-    $run = Invoke-ChatScript 'reconcile-worker-sessions.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude)
-    Assert-Chat ($run.exitCode -eq 0 -and (Read-FactoryJson $context.statePath).tasks[0].status -eq 'awaiting-review') "Same-session completion did not reach review: $($run.output)"
+    Invoke-ChatReconcile
+    Assert-Chat ((Read-FactoryJson $context.statePath).tasks[0].status -eq 'awaiting-review') 'Same-session completion did not reach review.'
+    Write-ChatTiming 'message-only amend and review'
 
     # Claude delivery claims survive a crash; only a later Stop acknowledges.
     $task = New-ChatWaitingTask; $task.status = 'blocked'; $task.error = 'Synthetic blocker'; Save-ChatTask $task
@@ -340,6 +368,7 @@ try {
     Write-FactoryJsonAtomic (Join-Path $context.projectData 'orchestrator-session.json') ([pscustomobject]@{ sessionId = $orchestratorId })
     $scan = Invoke-ChatScript 'factory-scheduler.ps1' @('-Repository',$repository,'-Action','tick','-ClaudeCommand',$fakeClaude)
     Assert-Chat ($scan.exitCode -eq 0) "Claude scheduler tick failed: $($scan.output)"
+    Write-ChatTiming 'scheduler tick'
     $attention = Read-FactoryJson $context.attentionPath
     Assert-Chat (@($attention.events | Where-Object kind -eq 'blocked').Count -eq 1) 'Claude tick did not journal the blocked edge without wait.'
     $input = @{ session_id = $orchestratorId; cwd = $repository; hook_event_name = 'SessionStart' }
@@ -419,6 +448,7 @@ try {
         $record.claudeClaim.status = 'delivered'
         $record.claudeClaim.deliveredAt = [DateTime]::UtcNow.AddMinutes(-6).ToString('o')
     }
+    Write-ChatTiming 'attention hooks and wait'
     $health = Get-FactoryClaudeAttentionHealth -Context $context -Config $config
     Assert-Chat ($health.alive -and $health.needsAction -and $health.staleClaim -and $health.reason.Contains('factory restart')) 'A live consumer masked a stale delivered claim.'
     $status = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile','-File',(Join-Path $PluginRoot 'factory.ps1'),'status','-Repository',$repository,'-NoReconcile')
@@ -451,6 +481,7 @@ try {
     )
     $deliverable = @(Get-FactoryClaudeDeliverableEvents $attention)
     Assert-Chat ($deliverable.Count -eq 2 -and @($deliverable | Where-Object kind -eq 'awaiting-approval').Count -eq 0) 'Human GO entered the Claude default delivery batch.'
+    Write-ChatTiming 'status and doctor'
     # A permission prompt has its own short recovery deadline and exactly one
     # automatic relaunch. A second prompt is a human attention edge.
     Set-Content -LiteralPath $registry -Value "launch`ttest1234`t$worktree`tfactory-chat-task`tblocked`t$sessionId"
@@ -469,14 +500,12 @@ try {
     $recoveryState = Read-FactoryJson $context.statePath
     $recoveryState.active = $true; $recoveryState.paused = $false
     Save-ChatState $recoveryState
-    $early = Invoke-ChatScript 'reconcile-worker-sessions.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude)
-    Assert-Chat ($early.exitCode -eq 0) "Early permission reconciliation failed: $($early.output)"
+    Invoke-ChatReconcile
     Assert-Chat ((Read-FactoryJson $context.statePath).tasks[0].status -eq 'running') 'Permission prompt recovered before the two-minute deadline.'
     $recoveryState = Read-FactoryJson $context.statePath
     $recoveryState.tasks[0].backgroundSession.blockedAt = [DateTime]::UtcNow.AddMinutes(-3).ToString('o')
     Save-ChatState $recoveryState
-    $due = Invoke-ChatScript 'reconcile-worker-sessions.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude)
-    Assert-Chat ($due.exitCode -eq 0) "Due permission reconciliation failed: $($due.output)"
+    Invoke-ChatReconcile
     $dueTask = (Read-FactoryJson $context.statePath).tasks[0]
     Assert-Chat ($dueTask.status -eq 'blocked' -and $dueTask.permissionPromptRecovery.state -eq 'pending' -and $dueTask.error.Contains('Bash')) 'Permission prompt was not queued for a named automatic recovery.'
     $tick = Invoke-ChatScript 'factory-scheduler.ps1' @('-Action','tick','-Repository',$repository,'-ClaudeCommand',$fakeClaude,'-RuntimeHome',$runtime)
@@ -497,12 +526,12 @@ try {
     Set-FactoryProperty $recoveryState.tasks[0].backgroundSession 'blockedAt' ([DateTime]::UtcNow.AddMinutes(-3).ToString('o'))
     Save-ChatState $recoveryState
     Set-Content -LiteralPath $registry -Value "launch`ttest1234`t$worktree`tfactory-chat-task`tblocked`t$sessionId"
-    $again = Invoke-ChatScript 'reconcile-worker-sessions.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude)
-    Assert-Chat ($again.exitCode -eq 0) "Second permission reconciliation failed: $($again.output)"
+    Invoke-ChatReconcile
     $exhaustedState = Read-FactoryJson $context.statePath
     Assert-Chat ($exhaustedState.tasks[0].permissionPromptRecovery.state -eq 'exhausted' -and $exhaustedState.tasks[0].error.Contains('Bash')) 'Repeated permission prompt failed to escalate with its tool name.'
     $events = @(Get-FactoryOperatorActionEvents -State $exhaustedState -Config $config)
     Assert-Chat (@($events | Where-Object { $_.taskId -eq 'chat-task' -and $_.kind -eq 'permission-prompt-exhausted' -and $_.humanDecision -and $_.reason.Contains('Bash') }).Count -eq 1) 'Exhausted prompt did not create a named human attention event.'
+    Write-ChatTiming 'permission recovery'
     Write-Output 'Worker chat, Claude attention, guarded amend, and permission prompt recovery regressions passed.'
 } finally {
     foreach ($entry in $savedEnvironment.GetEnumerator()) { [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process') }

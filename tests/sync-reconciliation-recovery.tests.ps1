@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'worker-reconciliation.helpers.ps1')
 . (Join-Path $PluginRoot 'scripts/factory-common.ps1')
 
 function Invoke-RecoveryGit {
@@ -88,7 +89,7 @@ try {
     Save-RecoveryState
     $reportPath = Join-Path $context.sessionsPath 'fixture-tests.json'
     Write-FactoryJsonAtomic $reportPath @{ tests = $tests }
-    $lease = Invoke-RecoveryScript 'test-lease.ps1' @('-Action', 'acquire', '-TaskId', $task.id, '-Phase', 'review', '-OwnerPid', "$PID", '-NoHeartbeat')
+    $lease = Enter-TestWorkerLease $context $task.id review
     try {
         $finalize = @('-TaskId', $task.id, '-Action', 'finalize', '-LeaseToken', $lease.token, '-TestsPath', $reportPath)
         if ($Case -in @('All', 'Recovery', 'MissingReview', 'LateFailure')) {
@@ -108,8 +109,8 @@ try {
             }
             Set-FactoryProperty $task 'commitSizeCorrection' ([pscustomobject]@{ capturedAt = Get-FactoryUtcTimestamp })
             Save-RecoveryState
-            $reconcile = @('-WorkerStopTaskId', $task.id, '-ClaudeCommand', 'missing-factory-claude-fixture')
-            $null = Invoke-RecoveryScript 'reconcile-worker-sessions.ps1' $reconcile
+            $stopTaskId = $task.id
+            $null = Invoke-TestWorkerReconciliation $context -WorkerStopTaskId $stopTaskId
             $state = Read-FactoryJson $context.statePath
             $task = $state.tasks[0]
             if ($task.status -ne 'failed' -or $task.error -notlike 'Reconciliation failed*sessionId*') {
@@ -118,7 +119,7 @@ try {
             Set-FactoryProperty $task 'commitSizeCorrection' $null
             $task.backgroundSession.state = 'done'
             Save-RecoveryState
-            $null = Invoke-RecoveryScript 'reconcile-worker-sessions.ps1' $reconcile
+            $null = Invoke-TestWorkerReconciliation $context -WorkerStopTaskId $stopTaskId
             $reconciliationError = $task.error
             $task.error = 'Unrelated worker failure.'
             Save-RecoveryState
@@ -211,7 +212,7 @@ try {
                     kind = 'invalid-marker'; transcriptPath = ''; lastAssistantMessage = ''; payload = @{ marker = 'FACTORY_RESULT' }
                 }
                 Write-FactoryJsonAtomic $latestPath $latestEvent
-                $null = Invoke-RecoveryScript 'reconcile-worker-sessions.ps1' $reconcile
+                $null = Invoke-TestWorkerReconciliation $context -WorkerStopTaskId $stopTaskId
                 $state = Read-FactoryJson $context.statePath
                 $task = $state.tasks[0]
                 if ($task.status -ne 'failed' -or $task.error -notlike 'Reconciliation failed*property ''error''*') {
@@ -225,7 +226,7 @@ try {
                 }
                 $latestEvent.payload.error = 'Fixture marker parse error.'
                 Write-FactoryJsonAtomic $latestPath $latestEvent
-                $null = Invoke-RecoveryScript 'reconcile-worker-sessions.ps1' $reconcile
+                $null = Invoke-TestWorkerReconciliation $context -WorkerStopTaskId $stopTaskId
                 $state = Read-FactoryJson $context.statePath
                 $task = $state.tasks[0]
                 if ($task.status -ne 'awaiting-review' -or $task.error -or $null -ne $task.review -or $null -ne $task.approval) {
@@ -282,7 +283,7 @@ try {
             if ($result.commit -ne $replayed) { throw 'Finalize did not retain the replay resolved with the previously accepted content.' }
         }
     } finally {
-        $null = Invoke-RecoveryScript 'test-lease.ps1' @('-Action', 'release', '-Token', $lease.token)
+        Exit-TestWorkerLease $context $lease
     }
     "Sync reconciliation recovery and replay checks passed ($Case)."
 } finally {

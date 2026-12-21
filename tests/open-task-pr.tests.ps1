@@ -38,6 +38,18 @@ $previousHead = $env:FACTORY_TEST_PR_HEAD
 $previousClaudeCommand = $env:CLAUDE_FACTORY_CLAUDE_COMMAND
 $previousSessionRegistry = $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE
 function Assert-PrPilot { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
+# Keep first calls, refusals and deadline checks in child processes. Subsequent
+# successful observations can use script scope while reading the same real refs.
+function Test-PrPilotRetry {
+    $retry = & (Join-Path $PluginRoot 'scripts/open-task-pr.ps1') -Repository $repository -TaskId $taskId | ConvertFrom-Json -DateKind String
+    Assert-PrPilot ($retry.status -eq 'open' -and $retry.number -eq $opened.number -and $retry.commit -ceq $commit) 'Retry lost the reviewed PR identity.'
+}
+function Invoke-PrPilotCheck {
+    # The integration script pins its own actor for its child processes.
+    Invoke-FactoryWithoutEventActor {
+        & (Join-Path $PluginRoot 'scripts/integrate-pr-task.ps1') -Repository $repository -TaskId $taskId | ConvertFrom-Json -DateKind String
+    }
+}
 function Invoke-PrPilotGit { param([string]$Directory, [string[]]$Arguments)
     $run = Invoke-FactoryNativeProcess -Command git -Arguments (@('-C', $Directory) + $Arguments)
     if ($run.exitCode -ne 0) { throw $run.output }
@@ -142,8 +154,8 @@ try {
     $config.orchestrator.autoGoApprovedReviews = $true
     Assert-PrPilot (@(Get-FactoryOperatorActionEvents -State (Read-FactoryJson $context.statePath) -Config $config |
         Where-Object { $_.taskId -eq $taskId -and $_.kind -eq 'auto-go' }).Count -eq 1) 'PR mode did not follow the configured auto-GO policy.'
-    $again = Invoke-FactoryNativeProcess -Command pwsh -Arguments $openArguments
-    Assert-PrPilot ($again.exitCode -eq 0 -and (Get-Content $env:FACTORY_TEST_PR_GH_COUNT -Raw).Trim() -eq '1') 'Retry created another PR.'
+    Test-PrPilotRetry
+    Assert-PrPilot ((Get-Content $env:FACTORY_TEST_PR_GH_COUNT -Raw).Trim() -eq '1') 'Retry created another PR.'
     $mutex = Enter-FactoryMutex $context.projectKey
     try {
         $state = Read-FactoryJson $context.statePath
@@ -183,9 +195,9 @@ try {
         (Get-FactoryTask -State $state -TaskId $taskId).pr.claimedAt = [DateTime]::UtcNow.AddMinutes(-11).ToString('o')
         Write-FactoryJsonAtomic $context.statePath $state
     } finally { Exit-FactoryMutex $mutex }
-    $recovered = Invoke-FactoryNativeProcess -Command pwsh -Arguments $openArguments
+    Test-PrPilotRetry
     $recoveredTask = Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $taskId
-    Assert-PrPilot ($recovered.exitCode -eq 0 -and $recoveredTask.pr.status -eq 'open' -and
+    Assert-PrPilot ($recoveredTask.pr.status -eq 'open' -and
         [DateTimeOffset]::Parse([string]$recoveredTask.pr.claimedAt) -gt [DateTimeOffset]::UtcNow.AddMinutes(-2) -and
         (Get-Content $env:FACTORY_TEST_PR_GH_COUNT -Raw).Trim() -eq '1') 'Interrupted PR creation was not recovered idempotently.'
     $cli = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile', '-File',
@@ -203,8 +215,7 @@ try {
     # Restore the fixture's worker ref, approve the reviewed SHA, and verify
     # the PR pipeline waits for GitHub's PR checks before any merge.
     $null = Invoke-PrPilotGit $repository @('push', '--force', $remote, "${commit}:refs/heads/$branch")
-    $restored = Invoke-FactoryNativeProcess -Command pwsh -Arguments $openArguments
-    Assert-PrPilot ($restored.exitCode -eq 0) "PR recovery failed: $($restored.output)"
+    Test-PrPilotRetry
     $goArguments = @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/task-action.ps1'),
         '-Repository', $repository, '-Action', 'go', '-TaskId', $taskId)
     $tickArguments = @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/factory-scheduler.ps1'),
@@ -348,15 +359,15 @@ try {
     $null = Invoke-PrPilotGit $repository @('push', '--force', $remote, "${base}:refs/heads/develop")
 
     $env:FACTORY_TEST_PR_CHECKS = @(@{name='PHP Tests';bucket='pending';state='IN_PROGRESS';event='pull_request';workflow='CI';link='https://github.com/example/pr-pilot/actions/runs/1'}) | ConvertTo-Json -AsArray -Compress -Depth 8
-    $pendingCi = Invoke-FactoryNativeProcess -Command pwsh -Arguments $pipelineArguments
-    Assert-PrPilot ($pendingCi.exitCode -eq 0 -and ($pendingCi.stdout | ConvertFrom-Json -DateKind String).status -eq 'pr-waiting') "Running PR check did not hold publication: $($pendingCi.output)"
+    $pendingCi = Invoke-PrPilotCheck
+    Assert-PrPilot ($pendingCi.status -eq 'pr-waiting') "Running PR check did not hold publication: $($pendingCi.status)"
     Assert-PrPilot ((Invoke-PrPilotGit $remote @('rev-parse', 'refs/heads/develop')) -eq $base) 'Running CI published development.'
 
     # A neutral check may mean no assessment was made. At least one PR CI check
     # must actually pass before Factory may merge the PR.
     $env:FACTORY_TEST_PR_CHECKS = @(@{name='CI';bucket='skipping';state='NEUTRAL';event='pull_request';workflow='CI';link='https://github.com/example/pr-pilot/actions/runs/1'}) | ConvertTo-Json -AsArray -Compress -Depth 8
-    $neutral = Invoke-FactoryNativeProcess -Command pwsh -Arguments $pipelineArguments
-    Assert-PrPilot ($neutral.exitCode -eq 0 -and ($neutral.stdout | ConvertFrom-Json -DateKind String).status -eq 'blocked') "Neutral CI did not block publication: $($neutral.output)"
+    $neutral = Invoke-PrPilotCheck
+    Assert-PrPilot ($neutral.status -eq 'blocked') "Neutral CI did not block publication: $($neutral.status)"
     Assert-PrPilot ((Invoke-PrPilotGit $remote @('rev-parse', 'refs/heads/develop')) -eq $base) 'Neutral CI published development.'
     $mutex = Enter-FactoryMutex $context.projectKey
     try {
@@ -371,8 +382,8 @@ try {
         @{name='PHP Tests';bucket='pass';state='SUCCESS';event='pull_request';workflow='CI';link='https://github.com/example/pr-pilot/actions/runs/1'},
         @{name='Frontend Type Check';bucket='fail';state='FAILURE';event='pull_request';workflow='CI';link='https://github.com/example/pr-pilot/actions/runs/2'}
     ) | ConvertTo-Json -AsArray -Compress -Depth 8
-    $failedCi = Invoke-FactoryNativeProcess -Command pwsh -Arguments $pipelineArguments
-    Assert-PrPilot ($failedCi.exitCode -eq 0 -and ($failedCi.stdout | ConvertFrom-Json -DateKind String).status -eq 'blocked') "Failed PR check did not block publication: $($failedCi.output)"
+    $failedCi = Invoke-PrPilotCheck
+    Assert-PrPilot ($failedCi.status -eq 'blocked') "Failed PR check did not block publication: $($failedCi.status)"
     Assert-PrPilot ((Invoke-PrPilotGit $remote @('rev-parse', 'refs/heads/develop')) -eq $base) 'Failed PR check published development.'
     $mutex = Enter-FactoryMutex $context.projectKey
     try {
@@ -398,10 +409,9 @@ try {
         Write-FactoryJsonAtomic $context.statePath $state
     } finally { Exit-FactoryMutex $mutex }
     try {
-        $automaticCiRework = Invoke-FactoryNativeProcess -Command pwsh -Arguments $pipelineArguments
+        $automaticCiRework = Invoke-PrPilotCheck
         $reworkTask = Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $taskId
-        Assert-PrPilot ($automaticCiRework.exitCode -eq 0 -and
-            ($automaticCiRework.stdout | ConvertFrom-Json -DateKind String).status -eq 'rework' -and
+        Assert-PrPilot ($automaticCiRework.status -eq 'rework' -and
             $reworkTask.status -eq 'queued' -and $reworkTask.reworkCause -eq 'pr-ci-failure' -and
             $null -eq $reworkTask.review -and $null -eq $reworkTask.approval) 'Failed PR check did not queue review-gated CI rework.'
     } finally {
@@ -427,8 +437,8 @@ try {
     Set-FactoryProperty $config 'repo' 'pr-pilot'
     Set-FactoryProperty $config 'repos' ([pscustomobject]@{ 'pr-pilot' = [pscustomobject]@{ securityCommand = "Write-Output 'raw scanner details'; Write-Output 'Security: vulnerable dependency'; exit 1" } })
     Write-FactoryJsonAtomic $context.configPath $config
-    $securityBlocked = Invoke-FactoryNativeProcess -Command pwsh -Arguments $pipelineArguments
-    Assert-PrPilot ($securityBlocked.exitCode -eq 0 -and ($securityBlocked.stdout | ConvertFrom-Json -DateKind String).status -eq 'blocked') "Failed security gate did not block publication: $($securityBlocked.output)"
+    $securityBlocked = Invoke-PrPilotCheck
+    Assert-PrPilot ($securityBlocked.status -eq 'blocked') "Failed security gate did not block publication: $($securityBlocked.status)"
     $securityTask = Get-FactoryTask -State (Read-FactoryJson $context.statePath) -TaskId $taskId
     Assert-PrPilot ($securityTask.security.status -eq 'failed' -and $securityTask.security.summary -match 'vulnerable dependency' -and
         $securityTask.security.summary -notmatch 'raw scanner details') 'PR security evidence was not recorded safely.'

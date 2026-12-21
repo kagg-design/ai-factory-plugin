@@ -73,9 +73,7 @@ try {
     # first queue item must not consume a slot or starve an independent task.
     $fakeClaude=Join-Path $fixture 'fake-claude.exe'; $fakeCodex=Join-Path $fixture 'fake-codex.exe'
     foreach($compilerInput in @(@{source='FakeClaude.cs';output=$fakeClaude},@{source='FakeCodex.cs';output=$fakeCodex})) {
-        $compile = ". '" + (Join-Path $PSScriptRoot 'test-executable.ps1').Replace("'","''") + "'; " + "Build-FactoryTestExecutable -Path '"+(Join-Path $PluginRoot "tests\$($compilerInput.source)").Replace("'","''")+"' -OutputAssembly '"+$compilerInput.output.Replace("'","''")+"'"
-        $run=Invoke-FactoryNativeProcess pwsh @('-NoProfile','-Command',$compile) -TimeoutSeconds 60
-        Assert-Coord ($run.exitCode -eq 0) "Fake worker compilation failed: $($run.output)"
+        Build-FactoryTestExecutable -Path (Join-Path $PluginRoot "tests/$($compilerInput.source)") -OutputAssembly $compilerInput.output
     }
     Set-CoordFixtureTasks $one @() @('501')
     $nativeConfig=Read-FactoryJson $one.configPath

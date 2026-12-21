@@ -2,6 +2,16 @@
 
 ## Unreleased — 4.0.0
 
+- Run the runtime suite as three isolated groups within the test runner's
+  existing process limit. Select a group with `-Only runtime-orchestration`,
+  `-Only runtime-worker` or `-Only runtime-publication`. Use `-Serial -Only runtime`
+  to keep the original sequence on a single project.
+
+- Run up to two independent repair checks at a time during candidate validation
+  and installation. ROCK publication, worker chat and PowerShell runtime checks
+  use separate temporary directories and Git configurations. Other validation
+  scripts retain their sequential order.
+
 - Add `factory console setup [--port N]`: installs or updates the console in
   one step. It checks Node, the shipped console files and the port before
   changing anything, refuses to run elevated, registers the logon task through

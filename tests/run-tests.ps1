@@ -58,8 +58,20 @@ elseif ($PSBoundParameters.ContainsKey('Only')) {
     if (-not $names.Count -or '' -in $names) { throw 'Pass at least one test name to -Only.' }
 }
 
+# Each runtime group owns a full sandbox and consumes one slot in this pool.
+# Keep the original single-project sequence for serial runs. Named groups
+# remain selectable on their own, including for a serial failure replay.
+$runtimeGroups = @('runtime-orchestration','runtime-worker','runtime-publication')
+$splitRuntime = $Parallel -gt 1 -or @($names | Where-Object { $_ -in $runtimeGroups }).Count -gt 0
+$runtimeCases = if ($splitRuntime) { $runtimeGroups } else { 'runtime' }
+if ($splitRuntime -and 'runtime' -in $names) {
+    $names = @(foreach ($name in $names) {
+        if ($name -eq 'runtime') { $runtimeGroups } else { $name }
+    })
+}
+
 # Honor explicit subset order. For full runs, start the longest files first.
-$priority = @('runtime','publication-base-advance','publication-ci-pipeline','claude-orchestrator-lifecycle',
+$priority = @($runtimeCases) + @('publication-base-advance','publication-ci-pipeline','claude-orchestrator-lifecycle',
     'rework-sync-conflict','open-task-pr','rock-publication','local-file-intake','worker-chat-attention-amend','factory-event-replay',
     'commit-series','project-profile','worker-environment-guard','sync-reconciliation-recovery','scheduler-ledger')
 if ($Only) { $priority = $names }
@@ -68,7 +80,18 @@ $cases = @(foreach ($file in $files) {
     $name = $file.Name -replace '\.tests\.ps1$',''
     if ($name -notmatch '^[a-z0-9][a-z0-9_.-]*$') { throw "Invalid test name '$name'." }
     $options = @()
-    if ($name -eq 'runtime' -and $KeepTemp) { $options += '-KeepTemp' }
+    if ($name -eq 'runtime') {
+        if ($KeepTemp) { $options += '-KeepTemp' }
+        if ($splitRuntime) {
+            foreach ($group in $runtimeGroups) {
+                [pscustomobject]@{
+                    name=$group; file=$file; options=$options + @('-RuntimeGroup', $group.Substring('runtime-'.Length))
+                    skip=''; alone=$false
+                }
+            }
+            continue
+        }
+    }
     if ($name -eq 'state-ledger' -and $NativeLedgerRace) { $options += '-NativeRace' }
     if ($name -eq 'completed-archive' -and $ArchiveBaseline) { $options += '-ObserveBaseline' }
     $reason = $live[$name]
@@ -99,11 +122,11 @@ $pending = @($cases | Sort-Object @{Expression={$_.alone}}, @{Expression={
     if ($index -lt 0) { $priority.Count } else { $index }
 }}, name)
 if ($CiGroup -eq 'runtime') {
-    $pending = @($pending | Where-Object name -eq 'runtime')
+    $pending = @($pending | Where-Object { $_.name -in $runtimeCases })
 } elseif ($CiGroup) {
     # Alternate the ordered cases, including negative controls and the exclusive
     # tail. New tests join the matrix automatically and run on just one machine.
-    $pool = @($pending | Where-Object name -ne 'runtime')
+    $pool = @($pending | Where-Object { $_.name -notin $runtimeCases })
     $pending = @(for ($i = [int]($CiGroup -eq 'b'); $i -lt $pool.Count; $i += 2) { $pool[$i] })
 }
 if (-not $pending.Count) { throw "No tests in CI group '$CiGroup'." }
@@ -163,7 +186,8 @@ function Save-TestResult($Case, [string]$Status, [double]$Seconds, $ExitCode, [s
         name=$Case.name; file=$Case.file.Name; status=$Status; seconds=[Math]::Round($Seconds,2)
         exitCode=$ExitCode; log="$($Case.name).log"; reason=$Reason; exclusive=$Case.alone
     })
-    Write-Host ('{0,-7} {1,8:N2}s  {2}.tests.ps1 {3}' -f $Status.ToUpperInvariant(),$Seconds,$Case.name,$Reason)
+    $label = if ($Case.name -in $runtimeGroups) { $Case.name } else { "$($Case.name).tests.ps1" }
+    Write-Host ('{0,-7} {1,8:N2}s  {2} {3}' -f $Status.ToUpperInvariant(),$Seconds,$label,$Reason)
 }
 
 function Complete-TestFile($Job) {

@@ -28,12 +28,7 @@ try {
     foreach ($path in @($context.repositoryRoot, $context.runtimeHome, $context.worktreeRoot, $context.projectData)) {
         New-Item -ItemType Directory -Path $path -Force | Out-Null
     }
-    # Compile a .NET Framework executable usable by both PowerShell editions.
-    $compile = ". '" + (Join-Path $PSScriptRoot 'test-executable.ps1').Replace("'","''") + "'; " + "Build-FactoryTestExecutable -Path '" + (Join-Path $PluginRoot 'tests\FakeCodex.cs').Replace("'", "''") +
-        "' -OutputAssembly '" + $fakeCodex.Replace("'", "''") + "'"
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($compile))
-    & (Get-FactoryPowerShellCommand) -NoProfile -EncodedCommand $encoded
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile fake Codex.' }
+    Build-FactoryTestExecutable -Path (Join-Path $PluginRoot 'tests/FakeCodex.cs') -OutputAssembly $fakeCodex
     foreach ($entry in $environment.GetEnumerator()) {
         $previous[$entry.Key] = [Environment]::GetEnvironmentVariable($entry.Key, 'Process')
         [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
