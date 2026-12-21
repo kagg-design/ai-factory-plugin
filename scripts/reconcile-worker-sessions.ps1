@@ -646,15 +646,8 @@ $reconcilePass = {
                                             else { [string](Get-FactoryNestedValue $verification 'retainedCommit' ([string]$verification.commit)) }
                                     }
                                     $ancestry = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', [string]$task.worktree, 'merge-base', '--is-ancestor', $anchor, $resolvedCommit) -TimeoutSeconds 10
-                                    $pr = Get-FactoryNestedValue -Target $task -Name 'pr'
-                                    $allowUnchangedCiRework = (
-                                        $anchor -ceq $resolvedCommit -and
-                                        $isCiFailureRework -and
-                                        [string](Get-FactoryNestedValue $task 'publicationMode') -eq 'pr' -and
-                                        [string](Get-FactoryNestedValue $pr 'status') -eq 'open' -and
-                                        [string](Get-FactoryNestedValue $pr 'commit') -ceq $resolvedCommit
-                                    )
-                                    # Verification may have already rebased the appended commit.
+                                    $allowUnchangedCiRework = $anchor -ceq $resolvedCommit -and (Test-FactoryCiReworkAtPrHead $task)
+                                    # Verification may have rebased the PR head or an appended commit.
                                     # Check its replay against the retained task series. A historical
                                     # result reopened for conflict recovery still uses that path.
                                     $retainsHistory = (

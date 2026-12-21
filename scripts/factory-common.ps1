@@ -2472,6 +2472,19 @@ function Get-FactoryTaskCommitSeries {
     }
 }
 
+function Test-FactoryCiReworkAtPrHead {
+    param($Task)
+
+    $pr = Get-FactoryNestedValue $Task 'pr'
+    return (
+        (Get-FactoryNestedValue $Task 'reworkRequestedAt') -and
+        [string](Get-FactoryNestedValue $Task 'reworkCause') -eq 'pr-ci-failure' -and
+        [string](Get-FactoryNestedValue $Task 'publicationMode') -eq 'pr' -and
+        [string](Get-FactoryNestedValue $pr 'status') -eq 'open' -and
+        [string](Get-FactoryNestedValue $pr 'commit') -ceq [string]$Task.commit
+    )
+}
+
 function Test-FactoryReworkRetainsHistory {
     param(
         [Parameter(Mandatory = $true)]$Task,
@@ -2490,7 +2503,18 @@ function Test-FactoryReworkRetainsHistory {
     } catch {
         return $false
     }
-    if ($Series.commits.Count -le $retained.commits.Count) { return $false }
+    if ($Series.commits.Count -lt $retained.commits.Count) { return $false }
+    if ($Series.commits.Count -eq $retained.commits.Count) {
+        # CI rework may report the unchanged PR head. After a base advance,
+        # require the same validated series and prove every replay below.
+        if ($Series.baseCommit -ceq $retained.baseCommit -or
+            -not (Test-FactoryCiReworkAtPrHead $Task) -or
+            [string](Get-FactoryNestedValue $previousResult 'status') -ne 'completed' -or
+            [string](Get-FactoryNestedValue $previousResult 'commit') -cne $retainedCommit -or
+            [string](Get-FactoryNestedValue $previousResult 'baseCommit') -cne $retained.baseCommit) {
+            return $false
+        }
+    }
     if ($Series.baseCommit -ceq $retained.baseCommit) {
         return $Series.commits[$retained.commits.Count - 1] -ceq $retainedCommit
     }
@@ -2500,7 +2524,7 @@ function Test-FactoryReworkRetainsHistory {
     $baseAncestry = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, 'merge-base', '--is-ancestor', $oldParent, $newParent) -TimeoutSeconds 10
     if ($baseAncestry.exitCode -ne 0) { return $false }
     # Replay each retained change onto its new parent and compare exact trees.
-    # The prefix check preserves commit order and requires a separate appended commit.
+    # Comparing every intermediate tree preserves commit order even when the final trees match.
     for ($i = 0; $i -lt $retained.commits.Count; $i++) {
         $oldCommit = $retained.commits[$i]
         $newCommit = $Series.commits[$i]

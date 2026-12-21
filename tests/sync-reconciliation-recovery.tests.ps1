@@ -1,7 +1,7 @@
 #requires -Version 7.6
 param(
     [string]$PluginRoot = (Split-Path -Parent $PSScriptRoot),
-    [ValidateSet('All', 'Recovery', 'MissingReview', 'LateFailure', 'Replay')][string]$Case = 'All'
+    [ValidateSet('All', 'Recovery', 'MissingReview', 'LateFailure', 'Replay', 'CiReplay')][string]$Case = 'All'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,7 +92,7 @@ try {
     $lease = Enter-TestWorkerLease $context $task.id review
     try {
         $finalize = @('-TaskId', $task.id, '-Action', 'finalize', '-LeaseToken', $lease.token, '-TestsPath', $reportPath)
-        if ($Case -in @('All', 'Recovery', 'MissingReview', 'LateFailure')) {
+        if ($Case -ne 'Replay') {
             $reviewPath = Join-Path $context.sessionsPath 'fixture-review.json'
             Write-FactoryJsonAtomic $reviewPath @{
                 commit = $head; verdict = 'approved'; summary = 'Fixture review'; riskNotes = @(); humanCall = @{ required = $false }
@@ -102,6 +102,8 @@ try {
             $state = Read-FactoryJson $context.statePath
             $task = $state.tasks[0]
             $approved = $task | ConvertTo-Json -Depth 50 -Compress
+        }
+        if ($Case -in @('All', 'Recovery', 'MissingReview', 'LateFailure')) {
             $eventDirectory = Join-Path $context.eventsPath $task.id
             $null = New-Item -ItemType Directory -Path $eventDirectory -Force
             Write-FactoryJsonAtomic (Join-Path $eventDirectory 'latest-result.json') @{
@@ -233,6 +235,67 @@ try {
                     throw 'Successful reconciliation did not require fresh review of the newer result.'
                 }
             }
+        }
+
+        if ($Case -in @('All', 'CiReplay')) {
+            # The open PR and accepted result already include the second commit.
+            # A CI rework can have nothing left to change when verification rebases it.
+            $ciTask = $approved | ConvertFrom-Json -DateKind String
+            $ciTask.status = 'running'
+            $ciTask.review = $null
+            $ciTask.approval = $null
+            $ciTask.reworkRequestedAt = Get-FactoryUtcTimestamp
+            Set-FactoryProperty $ciTask 'reworkCause' 'pr-ci-failure'
+            $ciTask.backgroundSession.sessionId = 'ci-replay-session'
+            $state.tasks = @($ciTask)
+            Save-RecoveryState
+            Set-Content -LiteralPath (Join-Path $repository 'advance.txt') -Value 'unrelated development change'
+            $advanced = New-RecoveryCommit $repository 'Advance develop after PR approval'
+            $prepared = Invoke-RecoveryScript 'sync-task.ps1' @('-TaskId', $ciTask.id, '-Action', 'prepare', '-LeaseToken', $lease.token)
+            $series = Get-FactoryTaskCommitSeries $worktree $prepared.commit 'origin/develop'
+            if ($prepared.oldCommit -cne $head -or $series.baseCommit -cne $advanced -or $series.commits.Count -ne 2) {
+                throw 'Expected verification to replay both retained commits on new development.'
+            }
+            $ciTask.reworkCause = $null
+            if (Test-FactoryReworkRetainsHistory $ciTask $series) { throw 'Operator rework accepted a replay without an append.' }
+            $ciTask.reworkCause = 'pr-ci-failure'
+            $ciTask.pr.commit = $first
+            if (Test-FactoryReworkRetainsHistory $ciTask $series) { throw 'CI replay accepted a different PR head.' }
+            $ciTask.pr.commit = $head
+
+            $payload = @{ taskId = $ciTask.id; status = 'completed'; branch = $branch; worktree = $worktree; commit = $prepared.commit; tests = $tests }
+            $eventDirectory = Join-Path $context.eventsPath $ciTask.id
+            $null = New-Item -ItemType Directory -Path $eventDirectory -Force
+            Write-FactoryJsonAtomic (Join-Path $eventDirectory 'latest-result.json') @{
+                sessionId = $ciTask.backgroundSession.sessionId; capturedAt = Get-FactoryUtcTimestamp; payload = $payload
+            }
+            $null = Invoke-RecoveryScript 'reconcile-worker-sessions.ps1' @('-WorkerStopTaskId', $ciTask.id)
+            $reconciled = (Read-FactoryJson $context.statePath).tasks[0]
+            if ($reconciled.status -ne 'awaiting-review') { throw "CI replay rejected by reconciliation. $($reconciled.error)" }
+
+            # Recover a failure recorded by older versions without a verification marker.
+            $ciTask.status = 'failed'
+            $ciTask.backgroundSession.state = 'done'
+            $ciTask.error = 'Worker commit series is invalid: Rework must append commits after the retained task history.'
+            Save-RecoveryState
+            Write-FactoryJsonAtomic $reportPath @{ tests = $tests }
+            # Same final tree and count, but the first commit now contains both changes.
+            $tree = Invoke-RecoveryGit $worktree @('rev-parse', 'HEAD^{tree}')
+            $combined = Invoke-RecoveryGit $worktree @('commit-tree', $tree, '-p', $advanced, '-m', 'Combined changes')
+            $empty = Invoke-RecoveryGit $worktree @('commit-tree', $tree, '-p', $combined, '-m', 'Empty change')
+            $null = Invoke-RecoveryGit $worktree @('reset', '--hard', $empty)
+            Invoke-RecoveryScript 'sync-task.ps1' $finalize -ExpectedError 'requires the retained task series'
+            $null = Invoke-RecoveryGit $worktree @('reset', '--hard', $prepared.commit)
+            $null = Invoke-RecoveryScript 'sync-task.ps1' $finalize
+            $finalized = (Read-FactoryJson $context.statePath).tasks[0]
+            foreach ($after in @($reconciled, $finalized)) {
+                if ($after.status -ne 'awaiting-review' -or $after.commit -cne $prepared.commit -or $after.pr.commit -cne $head -or
+                    $after.workerResult.baseCommit -cne $advanced -or $after.workerResult.commits.Count -ne 2 -or
+                    $after.review -or $after.approval -or $after.error -or $after.reworkCause -or $after.reworkRequestedAt) {
+                    throw 'CI replay did not return the full series to fresh review with the old PR head intact.'
+                }
+            }
+            $state.tasks = @($task)
         }
 
         if ($Case -in @('All', 'Replay')) {
