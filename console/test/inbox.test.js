@@ -9,7 +9,8 @@ test('open records and GO items are grouped by task, newest first', () => {
     const inbox = buildInbox(fixture('status-v1.json'), reads());
     assert.deepEqual(inbox.groups.map((group) => group.key), ['example-0a1b2c3d/T-43', 'example-0a1b2c3d/T-44', 'example-0a1b2c3d/T-42']);
     const [first, second, third] = inbox.groups;
-    assert.equal(first.factory, 'example');
+    assert.equal(first.factory, 'ExampleShop', 'a group names its factory by the status title');
+    assert.equal(first.factoryName, 'example', 'and carries the folder name to show beside it');
     assert.equal(first.title, 'Fix import');
     assert.deepEqual(first.records.map((record) => record.id), ['qr-1f0c9a2b3c4d5e6f']);
     assert.deepEqual(first.records[0].questions.map((question) => question.number), [1, 2], 'questions are numbered in order');
@@ -28,6 +29,16 @@ test('open records and GO items are grouped by task, newest first', () => {
         updatedAt: '2026-12-17T15:00:00Z', version: 'awaiting-approval@2026-12-17T15:00:00Z', actions: ['go', 'reject'],
     });
     assert.deepEqual(inbox.counts, { records: 2, questions: 3, decisions: 1 });
+});
+
+test('an old factory record is not in the inbox; a document without the mark hides nothing', () => {
+    const status = fixture('status-v1.json');
+    assert.equal(buildInbox(status, reads()).groups.some((group) => group.projectId === 'old-55667788'), false);
+    for (const project of status.projects) { delete project.orphaned; delete project.title; }
+    const older = buildInbox(status, reads());
+    const old = older.groups.find((group) => group.projectId === 'old-55667788');
+    assert.equal(old?.decision?.kind, 'go', 'an older status document shows every factory');
+    assert.equal(old.factory, 'old', 'without a title the group is named by name');
 });
 
 test("a record of another factory and a closed record are never shown", () => {

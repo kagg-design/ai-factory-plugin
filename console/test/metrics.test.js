@@ -17,7 +17,9 @@ test('machine metrics read every factory of the status document through the brid
     assert.equal(body.scope, 'all');
     assert.equal(body.error, null);
     assert.equal(body.status.error, null);
-    assert.deepEqual(body.report.factories.map((factory) => factory.projectId), ['example-0a1b2c3d', 'quiet-11223344', 'broken-0badf00d']);
+    assert.deepEqual(body.report.factories.map((factory) => factory.projectId), ['example-0a1b2c3d', 'quiet-11223344', 'broken-0badf00d'], 'an old factory record is not measured');
+    assert.deepEqual(body.report.factories.map((factory) => factory.title), ['ExampleShop', 'quiet', 'broken'], 'each factory is named by its status title');
+    assert.deepEqual(body.report.factories.map((factory) => factory.name), ['example', 'quiet', 'broken'], 'with the folder name to show beside it');
     const [args] = metricsCalls(sources);
     assert.equal(args.weeks, 26, 'the bridge computes the most weeks once');
     assert.equal(body.report.weeks, 8);
@@ -44,6 +46,10 @@ test('one factory, a weeks choice and an unknown factory', () => withConsole({},
     assert.equal(unknown.status, 404);
     assert.match(unknown.body.error.message, /'nope-00000000' is not in the status document/);
     assert.equal(metricsCalls(sources).length, 1, 'nothing is read for an unknown factory');
+    const old = await getJson(url('/api/factories/old-55667788/metrics'));
+    assert.equal(old.status, 404);
+    assert.match(old.body.error.message, /old factory record without a repository/);
+    assert.equal(metricsCalls(sources).length, 1, 'nothing is read for an old factory record');
 }));
 
 test('weeks and factory IDs are validated before any read', () => withConsole({}, async ({ url, sources }) => {

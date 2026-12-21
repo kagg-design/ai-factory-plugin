@@ -4,7 +4,7 @@
 // command through `sources`. Each returns { status, body } for the response.
 
 import { checkAnswerBody, checkDecisionBody, decisionVersion, isDecisionTask, isRecordId } from './answers.js';
-import { checkQuestionList, isTaskId } from './contracts.js';
+import { checkQuestionList, isOrphaned, isTaskId } from './contracts.js';
 
 const refuse = (status, kind, message, extra = {}) => ({ status, body: { error: { kind, message, ...extra } } });
 
@@ -15,6 +15,7 @@ export function createActions({ readModel, sources }) {
         const { project } = await readModel.findProject(projectId);
         // The status document lists only the factories of this machine.
         if (!project) return { refusal: refuse(404, 'unknown-project', `Factory '${projectId}' is not in the status document of this machine.`) };
+        if (isOrphaned(project)) return { refusal: refuse(409, 'orphaned', `Factory '${projectId}' is an old factory record without a repository; nothing is sent to it.`) };
         if (!project.ok || !project.repositoryPath) return { refusal: refuse(409, 'repository-unresolved', `Factory '${projectId}' has no known repository path; decide in the factory.`) };
         return { project };
     }

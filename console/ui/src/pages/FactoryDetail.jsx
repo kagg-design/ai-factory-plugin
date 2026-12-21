@@ -2,10 +2,11 @@ import { useState } from 'react';
 import { Card, SecondaryButton, Stat, StatusBadge } from '../components/base.jsx';
 import GapBanner, { EventReadBanner } from '../components/GapBanner.jsx';
 import SearchPanel from '../components/SearchPanel.jsx';
+import { orphanNotice } from '../factories.js';
 import { useNow, useRefetched } from '../live.js';
 import { paths } from '../routes.js';
 import { ageSince, groupTasks, operatorWaiting } from '../tasks.js';
-import { StatusBanner, WaitingTypes } from './FactoryList.jsx';
+import { FactoryName, OrphanedRecord, StatusBanner, WaitingTypes } from './FactoryList.jsx';
 import TaskPanel from './TaskPanel.jsx';
 
 const GROUPS = [
@@ -65,6 +66,8 @@ export default function FactoryDetail({ projectId, status, readState, eventsVers
     const groups = groupTasks(project, detail?.history ?? [], { statusAt });
     const waiting = project?.ok ? operatorWaiting(project) : null;
     const events = readState ?? detail?.events ?? null;
+    // A direct link to an old record says what it is instead of showing a stopped factory.
+    if (orphanNotice(project)) return <OrphanedRecord project={project} status={status} />;
     return (
         <div className="space-y-4">
             <div className="flex gap-2">
@@ -77,7 +80,7 @@ export default function FactoryDetail({ projectId, status, readState, eventsVers
             {project?.ok && (
                 <Card className="space-y-3 p-4">
                     <div className="flex items-center gap-2">
-                        <h1 className="min-w-0 flex-1 truncate text-lg font-semibold">{project.name}</h1>
+                        <h1 className="min-w-0 flex-1 truncate text-lg font-semibold"><FactoryName project={project} /></h1>
                         {project.paused && <StatusBadge status="paused" />}
                         <StatusBadge status={project.state} />
                     </div>

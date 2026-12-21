@@ -44,7 +44,7 @@ test('tasks are grouped into running with stage, waiting for the operator and qu
     assert.deepEqual(ids(groups.queued), ['T-60']);
     assert.deepEqual(ids(groups.parked), ['T-61']);
     assert.deepEqual(ids(groups.finished), ['T-62']);
-    assert.deepEqual(groupTasks(STATUS.projects[2]), { running: [], waiting: [], ai: [], queued: [], parked: [], finished: [] }, 'an unreadable factory has no tasks');
+    assert.deepEqual(groupTasks(STATUS.projects.find((project) => project.projectId === 'broken-0badf00d')), { running: [], waiting: [], ai: [], queued: [], parked: [], finished: [] }, 'an unreadable factory has no tasks');
 });
 
 test('a task waiting on the orchestrator or CI is its own group, with its reason', () => {

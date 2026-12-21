@@ -4,8 +4,10 @@ import GapBanner from '../components/GapBanner.jsx';
 import MessageItem from '../components/MessageItem.jsx';
 import SearchPanel from '../components/SearchPanel.jsx';
 import SessionNotices from '../components/SessionNotices.jsx';
+import { factoryTitle } from '../factories.js';
 import { getJson } from '../live.js';
 import { backHref, paths } from '../routes.js';
+import { FactoryName } from './FactoryList.jsx';
 
 const PAGE = 50;
 const EMPTY = { messages: [], lo: 0, hi: 0, total: null, meta: null, target: null, error: null, loading: true };
@@ -49,7 +51,9 @@ export default function Conversation({ route, status }) {
     const kept = useRef(null);
     const top = useRef(null);
     const bottom = useRef(null);
-    const task = status?.document?.projects?.find((entry) => entry.projectId === projectId)?.tasks?.find((entry) => entry.taskId === taskId) ?? null;
+    const project = status?.document?.projects?.find((entry) => entry.projectId === projectId) ?? null;
+    const task = project?.tasks?.find((entry) => entry.taskId === taskId) ?? null;
+    const factory = project ? factoryTitle(project) : projectId;
 
     useEffect(() => {
         let live = true;
@@ -114,10 +118,10 @@ export default function Conversation({ route, status }) {
     const target = state.target;
     return (
         <div className="space-y-4">
-            <a href={backHref(route)} className="inline-flex items-center rounded-md border border-input bg-background px-4 py-2 text-xs font-semibold uppercase tracking-widest text-foreground shadow-sm hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2">Back</a>
+            <a href={backHref(route)} className="inline-flex items-center rounded-md border border-input bg-background px-4 py-2 text-xs font-semibold uppercase tracking-widest text-foreground shadow-sm hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2">{backHref(route) === paths.factory(projectId) ? `Back to ${factory}` : 'Back'}</a>
             <Card className="space-y-1 p-4">
                 <h1 className="truncate text-lg font-semibold">{task?.title ?? `Task ${taskId}`}</h1>
-                <p className="text-xs text-muted-foreground">{taskId} - {state.total === null ? 'reading sessions...' : `messages ${state.messages.length ? `${state.lo + 1}-${state.hi}` : 0} of ${state.total} loaded`}</p>
+                <p className="text-xs text-muted-foreground">{project ? <FactoryName project={project} /> : projectId} &middot; {taskId} - {state.total === null ? 'reading sessions...' : `messages ${state.messages.length ? `${state.lo + 1}-${state.hi}` : 0} of ${state.total} loaded`}</p>
             </Card>
             <SearchPanel projectId={projectId} taskId={taskId} from={route.from ?? paths.factory(projectId)} label="Search this conversation" />
             {target && !target.found && (

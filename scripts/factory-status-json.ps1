@@ -275,21 +275,55 @@ function ConvertTo-FactoryStatusItem {
     }
 }
 
+function Get-FactoryStatusTitle {
+    param($Config, [string]$Name)
+
+    # The session-name alias rule: orchestrator.name, but never the old default.
+    # Published as one trimmed line of at most 64 characters.
+    $configured = Get-FactoryNestedValue (Get-FactoryNestedValue $Config 'orchestrator') 'name' $null
+    if ($configured -isnot [string]) { return $Name }
+    $line = ConvertTo-CliLine -Value ($configured -replace '\p{Cc}', ' ')
+    if ($line.Length -gt 64) {
+        $cut = if ([char]::IsHighSurrogate($line[63])) { 63 } else { 64 }
+        $line = $line.Substring(0, $cut).TrimEnd()
+    }
+    if ($line -and $line -cne 'Claude Factory Orchestrator') { return $line }
+    return $Name
+}
+
 function Get-FactoryStatusProject {
     param($Entry, [string]$PluginRoot, [DateTime]$NowUtc)
 
     $name = [string]$Entry.projectKey -replace '-[0-9a-f]{8}$', ''
-    $record = [ordered]@{ projectId = [string]$Entry.projectKey; name = $name; repositoryPath = $null; runtimeHome = [string]$Entry.runtimeHome }
+    $statePath = Join-Path ([string]$Entry.projectData) 'state.json'
+    $configPath = Join-Path ([string]$Entry.projectData) 'config.json'
+    # The title needs only the config, so an unreadable state keeps it.
+    $config = $null
+    $configError = $null
+    if (Test-Path -LiteralPath $configPath -PathType Leaf) {
+        try { $config = Read-FactoryJson -Path $configPath -RetryCount 2 } catch { $configError = $_ }
+    }
+    $record = [ordered]@{
+        projectId = [string]$Entry.projectKey; name = $name; title = Get-FactoryStatusTitle -Config $config -Name $name
+        repositoryPath = $null; runtimeHome = [string]$Entry.runtimeHome; orphaned = $false; orphanReason = $null
+    }
+    $orphanReason = $null
     try {
-        $statePath = Join-Path ([string]$Entry.projectData) 'state.json'
-        $configPath = Join-Path ([string]$Entry.projectData) 'config.json'
         if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) { throw 'state.json is missing.' }
         if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { throw 'config.json is missing.' }
         $state = Read-FactoryJson -Path $statePath -RetryCount 2
         if ($null -eq $state -or $null -eq $state.PSObject.Properties['tasks']) { throw 'state.json has no task list.' }
-        $config = Read-FactoryJson -Path $configPath -RetryCount 2
+        if ($null -ne $configError) { throw $configError }
         $repository = if ($Entry.repositoryRoot) { [string]$Entry.repositoryRoot } else { Resolve-FactoryStatusRepository -ProjectKey $Entry.projectKey -ProjectData $Entry.projectData -State $state }
-        if ($repository) { $record.repositoryPath = $repository; $record.name = Split-Path $repository -Leaf }
+        if ($repository) {
+            $record.repositoryPath = $repository; $record.name = Split-Path $repository -Leaf
+            $record.title = Get-FactoryStatusTitle -Config $config -Name $record.name
+        }
+        # A record whose repository is unknown or gone is an old factory record.
+        # A stopped scheduler or an old state never makes one. It is marked only
+        # once the whole read succeeds: an ok:false entry stays a visible error.
+        if (-not $repository) { $orphanReason = 'repository-unknown' }
+        elseif (-not (Test-Path -LiteralPath $repository -PathType Container)) { $orphanReason = 'repository-missing' }
         $context = New-FactoryStatusContext -Entry $Entry -RepositoryRoot $repository -PluginRoot $PluginRoot
         $summary = Get-CliStatusSummary -Context $context -Config $config -State $state
         $events = @{}
@@ -310,6 +344,10 @@ function Get-FactoryStatusProject {
         # Exactly the events behind the text "human decisions" and "AI actions" counts.
         $operatorItems = @($summary.humanDecisions | ForEach-Object { ConvertTo-FactoryStatusItem -Attention $_ -Records $records })
         $orchestratorItems = @($summary.aiActions | ForEach-Object { ConvertTo-FactoryStatusItem -Attention $_ -Records $records })
+        $failures = Get-FactoryAutopilotFailures -ProjectData ([string]$Entry.projectData) -State $state
+        $intakeNotice = Get-FactoryAutopilotNotice -Config $config
+        $record.orphaned = [bool]$orphanReason
+        $record.orphanReason = $orphanReason
         $record.ok = $true
         $record.error = $null
         # A worker holds its slot even while the factory is paused.
@@ -326,8 +364,6 @@ function Get-FactoryStatusProject {
             operatorItems = $operatorItems.Count; orchestratorItems = $orchestratorItems.Count
         }
         # The text status's board intake lines, as data: ticket ids, no text.
-        $failures = Get-FactoryAutopilotFailures -ProjectData ([string]$Entry.projectData) -State $state
-        $intakeNotice = Get-FactoryAutopilotNotice -Config $config
         $record.boardIntake = [ordered]@{ notice = $(if ($intakeNotice) { $intakeNotice } else { $null })
             failedPickups = [ordered]@{ count = [int]$failures.count; claimed = [int]$failures.claimed; latestTicketIds = @($failures.latestTicketIds) } }
         $record.tasks = $tasks
@@ -335,6 +371,8 @@ function Get-FactoryStatusProject {
         $record.orchestratorItems = $orchestratorItems
     } catch {
         $record.ok = $false
+        $record.orphaned = $false
+        $record.orphanReason = $null
         $record.error = [ordered]@{ message = ConvertTo-CliLine -Value $_.Exception.Message -Fallback 'Unknown project error.' }
     }
     return $record
@@ -359,6 +397,7 @@ function Get-FactoryStatusDocument {
         machine = [ordered]@{
             pluginVersion = $version; runtimeHomes = @($RuntimeHomes); shadowedProjects = @($Shadowed)
             projectCount = $projects.Count; errorCount = $projects.Count - $healthy.Count
+            orphanedCount = @($projects | Where-Object { $_.orphaned }).Count
             runningCount = @($healthy | Where-Object { $_.state -eq 'running' }).Count
             idleCount = @($healthy | Where-Object { $_.state -eq 'idle' }).Count
             activeWorkers = [int](($healthy | ForEach-Object { $_.capacity.activeWorkers } | Measure-Object -Sum).Sum)

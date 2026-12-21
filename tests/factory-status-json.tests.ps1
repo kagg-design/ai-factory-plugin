@@ -128,7 +128,7 @@ public static class StatusRuntime {
     $rockFile = Join-Path $fixtureRoot 'rock.json'
     $rockConfig = @{ rocks = [pscustomobject]@{ enabled = $true; configPath = $rockFile } }
 
-    $alpha = New-JsonFixtureProject -Name 'alpha' -Concurrency 1 -Active $true -Scheduler $alive -Config $rockConfig -Tasks @(
+    $alpha = New-JsonFixtureProject -Name 'alpha' -Concurrency 1 -Active $true -Scheduler $alive -Config ($rockConfig + @{ orchestrator = [pscustomobject]@{ name = ' AlphaTitle ' } }) -Tasks @(
         (New-JsonTask 'run' 'running' @{ backgroundSession = [pscustomobject]@{ id = 'session-run'; runtime = 'claude'; state = 'working' } }),
         (New-JsonTask 'queue' 'queued'),
         (New-JsonTask 'input' 'awaiting-input' @{ plan = [pscustomobject]@{ questions = @('Which API version?') } }),
@@ -156,7 +156,7 @@ public static class StatusRuntime {
     )
     Write-FactoryJsonAtomic -Path (Join-Path $beta.projectData 'orchestrator-session.json') -Value ([pscustomobject]@{ version = 1; repositoryRoot = $beta.repositoryRoot })
     $stale = @{ status = 'running'; pid = $PID; processStartTimeUtc = $started; heartbeatAt = [DateTime]::UtcNow.AddHours(-1).ToString('o') }
-    $gamma = New-JsonFixtureProject -Name 'gamma' -Concurrency 2 -Active $true -Paused $true -Scheduler $stale -Config @{ orchestrator = [pscustomobject]@{ autoGoApprovedReviews = $true } } -Tasks @(
+    $gamma = New-JsonFixtureProject -Name 'gamma' -Concurrency 2 -Active $true -Paused $true -Scheduler $stale -Config @{ orchestrator = [pscustomobject]@{ autoGoApprovedReviews = $true; name = 'Claude Factory Orchestrator' } } -Tasks @(
         (New-JsonTask 'work' 'running' @{ backgroundSession = [pscustomobject]@{ id = 'session-work'; runtime = 'claude'; state = 'working' } }),
         (New-JsonTask 'perm' 'running' @{ backgroundSession = [pscustomobject]@{ id = 'session-perm'; runtime = 'claude'; state = 'blocked'; blockedReason = 'waitingFor: permission prompt' } }),
         (New-JsonTask 'gate' 'approved' ($result + @{ mergeGate = [pscustomobject]@{ commit = $commit; requestedAt = [DateTime]::UtcNow.ToString('o') } })),
@@ -171,11 +171,22 @@ public static class StatusRuntime {
         Set-FactoryProperty (Get-FactoryTask $gammaState 'autogo').review 'baseCommit' ((& git -C $gamma.repositoryRoot rev-parse HEAD).Trim())
         Write-FactoryJsonAtomic -Path $gamma.statePath -Value $gammaState
     } finally { Exit-FactoryMutex -Mutex $mutex }
+    # A stopped scheduler with its repository is a real factory; a removed repository is an old record.
+    $delta = New-JsonFixtureProject -Name 'delta' -Concurrency 1 -Active $false -Scheduler @{ status = 'stopped' } -Tasks @()
+    $gone = New-JsonFixtureProject -Name 'gone' -Concurrency 1 -Active $false -Scheduler @{ status = 'stopped' } -Config @{ orchestrator = [pscustomobject]@{ name = 'GoneTitle' } } -Tasks @()
+    foreach ($project in @($delta, $gone)) {
+        Write-FactoryJsonAtomic -Path (Join-Path $project.projectData 'orchestrator-session.json') -Value ([pscustomobject]@{ version = 1; repositoryRoot = $project.repositoryRoot })
+    }
+    Remove-Item -LiteralPath $gone.repositoryRoot -Recurse -Force
     $orphanState = @{ version = 1; active = $false; paused = $false; scheduler = @{ status = 'stopped' }; tasks = @((New-JsonTask '801' 'queued' @{ rockId = '100' })) } | ConvertTo-Json -Depth 10
     $orphanKey = 'orphan-' + '0a1b2c3d'
     New-RawProject -RuntimeHome $runtime -Key $orphanKey -State $orphanState -Config ($rockConfig | ConvertTo-Json -Depth 5)
-    New-RawProject -RuntimeHome $runtime -Key 'broken-0badf00d' -State '{ not json' -Config '{}'
-    New-RawProject -RuntimeHome $runtime -Key 'empty-12345678' -State $null -Config '{}'
+    New-RawProject -RuntimeHome $runtime -Key 'broken-0badf00d' -State '{ not json' -Config '{ not json either'
+    New-RawProject -RuntimeHome $runtime -Key 'empty-12345678' -State $null -Config '{ "orchestrator": { "name": " \r\n\t " } }'
+    # No repository, and a later step of the read fails: an error, never an old record.
+    $longName = "Old`r`nschema`t  title " + ('x' * 80)
+    $oldSchemaConfig = @{ codingConcurrency = 'lots'; orchestrator = @{ name = $longName } } | ConvertTo-Json -Depth 5
+    New-RawProject -RuntimeHome $runtime -Key 'oldschema-1a2b3c4d' -State $orphanState -Config $oldSchemaConfig
     New-RawProject -RuntimeHome $runtime -Key 'noconfig-12345679' -State $orphanState -Config $null
     New-RawProject -RuntimeHome $runtime -Key '.pre-rebind-copy' -State $orphanState -Config '{}'
     New-RawProject -RuntimeHome $legacy -Key 'legacy-0c0d0e0f' -State ($orphanState -replace '"801"', '"901"') -Config '{}'
@@ -206,16 +217,34 @@ public static class StatusRuntime {
 
     Assert-Json ($document.schemaVersion -eq 1 -and $document.scope -eq 'all') 'missing schema version or scope.'
     Assert-Json ([DateTime]::Parse($document.generatedAt).Kind -ne [DateTimeKind]::Unspecified -and $document.generatedAt.EndsWith('Z')) 'generatedAt is not UTC.'
-    $ids = @($alpha.projectKey, $beta.projectKey, $gamma.projectKey, $orphanKey, 'broken-0badf00d', 'empty-12345678', 'noconfig-12345679', 'legacy-0c0d0e0f')
+    $ids = @($alpha.projectKey, $beta.projectKey, $gamma.projectKey, $delta.projectKey, $gone.projectKey, $orphanKey, 'broken-0badf00d', 'empty-12345678', 'noconfig-12345679', 'oldschema-1a2b3c4d', 'legacy-0c0d0e0f')
     Assert-Json ((@($document.projects.projectId | Sort-Object) -join ',') -ceq (@($ids | Sort-Object) -join ',')) "unexpected projects $(@($document.projects.projectId) -join ',')."
     Assert-Json ((@($document.machine.runtimeHomes) -join '|') -ieq "$runtime|$legacy") "runtime homes $(@($document.machine.runtimeHomes) -join '|')."
     $shadow = @($document.machine.shadowedProjects)
     Assert-Json ($shadow.Count -eq 1 -and $shadow[0].projectId -eq $alpha.projectKey -and $shadow[0].runtimeHome -ieq $legacy -and $shadow[0].shadowedBy -ieq $runtime) 'duplicate project was not shadowed.'
     Assert-Json ((Get-Project $document 'legacy-0c0d0e0f').ok -and (Get-Project $document 'legacy-0c0d0e0f').runtimeHome -ieq $legacy) 'legacy home was not scanned.'
-    Assert-Json ($document.machine.projectCount -eq 8 -and $document.machine.errorCount -eq 3 -and $document.machine.runningCount -eq 2 -and $document.machine.idleCount -eq 3) "wrong machine counts $($document.machine | ConvertTo-Json -Compress)."
+    Assert-Json ($document.machine.projectCount -eq 11 -and $document.machine.errorCount -eq 4 -and $document.machine.runningCount -eq 2 -and $document.machine.idleCount -eq 5 -and $document.machine.orphanedCount -eq 3) "wrong machine counts $($document.machine | ConvertTo-Json -Compress)."
     Assert-Json ((Get-Project $document 'broken-0badf00d').error.message -match 'JSON') 'corrupt project was not reported.'
     Assert-Json ((Get-Project $document 'empty-12345678').error.message -match 'state\.json is missing') 'missing state was not reported.'
     Assert-Json ((Get-Project $document 'noconfig-12345679').error.message -match 'config\.json is missing') 'missing config was not reported.'
+    $failed = Get-Project $document 'oldschema-1a2b3c4d'
+    Assert-Json (-not $failed.ok -and $failed.error.message -and $null -eq $failed.repositoryPath -and $failed.orphaned -eq $false -and $null -eq $failed.orphanReason) "a failed read of a repository-less project is marked: $($failed | ConvertTo-Json -Compress)."
+    # Titles: orchestrator.name as one trimmed line of at most 64 characters, else
+    # the repository folder name, else the name from the key.
+    $capped = ('Old schema title ' + ('x' * 80)).Substring(0, 64)
+    $titles = @{ $alpha.projectKey = 'AlphaTitle'; $beta.projectKey = 'beta'; $gamma.projectKey = 'gamma'; $gone.projectKey = 'GoneTitle'; 'broken-0badf00d' = 'broken'; 'noconfig-12345679' = 'noconfig'; 'empty-12345678' = 'empty'; 'oldschema-1a2b3c4d' = $capped }
+    foreach ($key in $titles.Keys) { Assert-Json ((Get-Project $document $key).title -ceq $titles[$key]) "title of $key is '$((Get-Project $document $key).title)'." }
+    Assert-Json ((Get-Project $document $alpha.projectKey).name -ceq 'alpha' -and (Get-Project $document $alpha.projectKey).projectId -ceq $alpha.projectKey) 'a title changed name or projectId.'
+    # Old records: an unknown or removed repository, never a stopped or dead scheduler.
+    $orphans = @{ $orphanKey = 'repository-unknown'; 'legacy-0c0d0e0f' = 'repository-unknown'; $gone.projectKey = 'repository-missing' }
+    foreach ($project in @($document.projects)) {
+        $reason = $orphans[[string]$project.projectId]
+        Assert-Json ([bool]$project.orphaned -eq [bool]$reason -and $project.orphanReason -ceq $reason) "orphaned of $($project.projectId) is $($project.orphaned)/$($project.orphanReason)."
+    }
+    $d = Get-Project $document $delta.projectKey
+    Assert-Json ($d.ok -and $d.repositoryPath -ieq $delta.repositoryRoot -and $d.scheduler.health -eq 'stopped' -and $d.title -ceq 'delta') 'a stopped factory with its repository is wrong.'
+    $removed = Get-Project $document $gone.projectKey
+    Assert-Json ($removed.ok -and $removed.repositoryPath -ieq $gone.repositoryRoot -and $removed.name -ceq 'gone') 'a removed repository is not named.'
 
     $a = Get-Project $document $alpha.projectKey
     Assert-Json ($a.ok -and $a.state -eq 'running' -and $a.repositoryPath -ieq $alpha.repositoryRoot -and $a.name -eq 'alpha' -and $a.runtimeHome -ieq $runtime) 'alpha identity or state is wrong.'

@@ -1,6 +1,8 @@
 import { Card, NavBadge, Stat, StatusBadge } from '../components/base.jsx';
 import GapBanner, { EventReadBanner } from '../components/GapBanner.jsx';
+import { factorySubtitle, factoryTitle, orphanNotice, orphanReasonText, overview } from '../factories.js';
 import { useNow } from '../live.js';
+import { paths } from '../routes.js';
 import { ageSince, operatorWaiting } from '../tasks.js';
 
 export function StatusBanner({ status, loadError }) {
@@ -24,6 +26,53 @@ export function WaitingTypes({ waiting }) {
     );
 }
 
+// The status title, with the folder name beside it when the two differ: "Payments · billing-service".
+export function FactoryName({ project }) {
+    const subtitle = factorySubtitle(project);
+    return (
+        <>
+            {factoryTitle(project)}
+            {subtitle && <span className="ms-1.5 text-xs font-normal text-muted-foreground" data-testid="factory-folder">&middot; {subtitle}</span>}
+        </>
+    );
+}
+
+// A direct link to an old record, or to one of its tasks: what it is, and the way back.
+export function OrphanedRecord({ project, status }) {
+    const notice = orphanNotice(project);
+    return (
+        <div className="space-y-4">
+            <StatusBanner status={status} />
+            <Card className="space-y-2 p-4" data-testid="factory-orphaned">
+                <h1 className="truncate text-lg font-semibold">{notice.title}: <FactoryName project={project} /></h1>
+                <p className="break-words text-sm text-muted-foreground">{notice.text}</p>
+                <a className="inline-block text-sm font-medium text-primary hover:underline" href={paths.overview()}>Back to the factories</a>
+            </Card>
+        </div>
+    );
+}
+
+// The old records the overview leaves out, listed on demand and read-only, so
+// a factory taken for one by mistake can still be found.
+function HiddenRecords({ records }) {
+    if (!records.length) return null;
+    const count = records.length;
+    return (
+        <details className="text-xs text-muted-foreground" data-testid="hidden-records">
+            <summary className="cursor-pointer select-none">
+                {count === 1 ? 'One old factory record' : `${count} old factory records`} without a repository {count === 1 ? 'is' : 'are'} not shown.
+            </summary>
+            <ul className="mt-1.5 space-y-1 ps-4" data-testid="hidden-record-list">
+                {records.map((record) => (
+                    <li key={record.projectId} className="break-words" data-testid="hidden-record">
+                        <span className="font-medium text-foreground">{record.title}</span> &middot; <span className="font-mono">{record.projectId}</span> &middot; {orphanReasonText(record.orphanReason)}
+                    </li>
+                ))}
+            </ul>
+        </details>
+    );
+}
+
 // The newest event of the factory's log, so a change shows before the next status read.
 // It comes with /api/factories and then with each `events` message of the stream.
 function LastEvent({ event: last, now }) {
@@ -41,7 +90,7 @@ function FactoryCard({ project, readState, lastEvent, now, onOpen }) {
         return (
             <Card className="border border-danger/30 p-4" data-testid="factory-error">
                 <div className="flex items-center justify-between gap-2">
-                    <h2 className="truncate font-semibold text-foreground">{project.name}</h2>
+                    <h2 className="truncate font-semibold text-foreground"><FactoryName project={project} /></h2>
                     <StatusBadge status="error" label="unreadable" />
                 </div>
                 <p className="mt-1 break-words text-sm text-danger">{project.error?.message ?? 'The factory could not be read.'}</p>
@@ -54,7 +103,7 @@ function FactoryCard({ project, readState, lastEvent, now, onOpen }) {
         <Card as="button" type="button" onClick={onOpen} className="block w-full p-4 text-left transition hover:ring-2 hover:ring-primary/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary" data-testid="factory-card">
             <div className="flex items-center gap-2">
                 <h2 className="min-w-0 flex-1 truncate font-semibold text-foreground">
-                    {project.name}
+                    <FactoryName project={project} />
                     <NavBadge count={waiting.total} label={`${waiting.total} waiting on you`} />
                 </h2>
                 {project.paused && <StatusBadge status="paused" />}
@@ -78,11 +127,11 @@ function FactoryCard({ project, readState, lastEvent, now, onOpen }) {
     );
 }
 
+// Every factory of the status document but old records without a repository.
 export default function FactoryList({ status, loadError, readStates, lastEvents = {}, onOpen }) {
     const now = useNow();
     const document = status?.document;
-    const projects = document?.projects ?? [];
-    const machine = document?.machine;
+    const { projects, hiddenRecords, machine } = overview(document);
     return (
         <div className="space-y-4">
             <StatusBanner status={status} loadError={loadError} />
@@ -95,6 +144,7 @@ export default function FactoryList({ status, loadError, readStates, lastEvents 
             )}
             {!status && !loadError && <p className="text-sm text-muted-foreground">Reading factory status...</p>}
             {document && projects.length === 0 && <p className="text-sm text-muted-foreground">No factories on this machine.</p>}
+            <HiddenRecords records={hiddenRecords} />
             {projects.map((project) => (
                 <FactoryCard key={project.projectId} project={project} readState={readStates[project.projectId]} lastEvent={lastEvents[project.projectId]} now={now} onOpen={() => onOpen(project.projectId)} />
             ))}

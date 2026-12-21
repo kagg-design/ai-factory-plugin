@@ -32,6 +32,9 @@ function send(response, status, body, headers = {}) {
 }
 
 const notFound = (response, what = 'Not found.') => send(response, 404, { error: { kind: 'not-found', message: what } });
+// A route below an old factory record (docs/status-json.md): nothing of it is read.
+const orphanedRecord = (response, projectId, what = 'nothing of it is read') => send(response, 404,
+    { error: { kind: 'orphaned', message: `Factory '${projectId}' is an old factory record without a repository; ${what}.` } });
 
 function pageNumber(value, fallback, min, max) {
     if (value === null) return fallback;
@@ -223,17 +226,20 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
             if (!isRecordId(taskId)) return send(response, 400, { error: { kind: 'record-id', message: 'A record ID is qr- and 16 lower-case hexadecimal characters.' } });
             const anchor = await readModel.getQuestionAnchor(projectId, taskId);
             if (!anchor) return notFound(response, `Factory '${projectId}' is not in the status document.`);
+            if (anchor.orphaned) return orphanedRecord(response, projectId);
             return anchor.unknownRecord ? notFound(response, `Factory '${projectId}' has no open question record ${taskId}.`) : send(response, 200, anchor);
         }
         if (section !== 'tasks' || !taskId || parts.length !== 5) return notFound(response);
         if (!isTaskId(taskId)) return send(response, 400, { error: { kind: 'task-id', message: 'A task ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.' } });
         if (leaf === 'events') {
             const events = await readModel.getTaskEvents(projectId, taskId);
+            if (events?.orphaned) return orphanedRecord(response, projectId);
             return events ? send(response, 200, events) : notFound(response, `Factory '${projectId}' is not in the status document.`);
         }
         if (leaf === 'decision') {
             const details = await readModel.getDecisionDetails(projectId, taskId);
             if (!details) return notFound(response, `Factory '${projectId}' is not in the status document.`);
+            if (details.orphaned) return orphanedRecord(response, projectId);
             return details.notWaiting ? notFound(response, `Task '${taskId}' does not wait for GO or MY CALL.`) : send(response, 200, details);
         }
         if (leaf === 'conversation') {
@@ -244,6 +250,7 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
             const opening = conversationTarget(url.searchParams);
             if (typeof opening === 'string') return badRequest(response, 'target', opening);
             const conversation = await readModel.getConversation(projectId, taskId, { offset, limit, ...opening });
+            if (conversation?.orphaned) return orphanedRecord(response, projectId);
             if (conversation?.unknownTask) return notFound(response, `Task '${taskId}' is not in the status document of '${projectId}'.`);
             return conversation ? send(response, 200, conversation) : notFound(response, `Factory '${projectId}' is not in the status document.`);
         }
@@ -255,6 +262,7 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
         const weeks = pageNumber(url.searchParams.get('weeks'), 8, 1, 26);
         if (Number.isNaN(weeks)) return send(response, 400, { error: { kind: 'weeks', message: 'weeks must be a whole number from 1 to 26.' } });
         const result = await readModel.getMetrics({ weeks, projectId });
+        if (result?.orphaned) return orphanedRecord(response, projectId, 'it has no metrics');
         return result ? send(response, 200, result) : notFound(response, `Factory '${projectId}' is not in the status document.`);
     }
 
@@ -270,6 +278,7 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
         if (Number.isNaN(offset) || Number.isNaN(limit)) return badRequest(response, 'paging', 'offset must be from 0 to 100000 and limit from 1 to 100.');
         const found = await readModel.search(projectId, { query, taskId, offset, limit });
         if (!found) return notFound(response, `Factory '${projectId}' is not in the status document.`);
+        if (found.orphaned) return orphanedRecord(response, projectId);
         if (found.unknownTask) return notFound(response, `Task '${taskId}' is not in the status document of '${projectId}'.`);
         return send(response, 200, found);
     }

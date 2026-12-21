@@ -57,6 +57,18 @@ export function statusFingerprint(document) {
     return JSON.stringify(document, (key, value) => (VOLATILE.has(key) ? undefined : value));
 }
 
+// docs/status-json.md: an old factory record whose repository is unknown or
+// gone. The console hides it; a document without the field marks none, and an
+// unreadable entry (ok: false) is never one.
+// Keep in sync with isOrphaned in console/ui/src/factories.js.
+export const isOrphaned = (project) => project?.orphaned === true && project.ok !== false;
+
+// The name the console shows: the status title, else the name, else the ID.
+// Keep in sync with factoryTitle in console/ui/src/factories.js.
+export function factoryTitle(project) {
+    return [project?.title, project?.name, project?.projectId].find((value) => typeof value === 'string' && value) ?? '';
+}
+
 const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 export function isProjectId(value) {
     return typeof value === 'string' && value.length <= 200 && PROJECT_ID.test(value);

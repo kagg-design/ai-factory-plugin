@@ -53,6 +53,30 @@ files, the recorded task worktrees, and the repository next to the
 `.claude-factory-worktrees/<key>` container. If no candidate matches,
 `repositoryPath` is `null`, and the name comes from the project key.
 
+## Titles
+
+`title` is the name to show for a factory. It follows the session-name alias
+rule: `orchestrator.name` of the project's `config.json` when it is a string
+other than the old default `Claude Factory Orchestrator`; otherwise the
+repository folder name; otherwise `name`. The configured name is published as
+one line: control characters and line breaks become spaces, runs of spaces
+collapse, the ends are trimmed and it is cut to at most 64 characters. A name
+that is empty after that, and a missing or unreadable `config.json`, give the
+fallback title. `name` and `projectId` keep their
+meaning, so readers that do not know `title` are unaffected.
+
+## Old factory records
+
+A readable project whose repository path cannot be determined, or whose
+repository folder no longer exists, is an old factory record: `orphaned` is
+`true` and `orphanReason` is `repository-unknown` or `repository-missing`. It
+stays in the document, with all its fields, so tools can still see it. A stopped
+or dead scheduler, or an old state, never makes a record orphaned. A project
+with `ok: false` is never marked: its state could not be checked, so it stays a
+visible error, even when its repository is unknown: an entry is marked only
+after its whole read succeeds. The status only reports this; it never removes a
+record.
+
 ## Schema version 1
 
 `schemaVersion` changes only when a field is removed or renamed, or when its
@@ -78,15 +102,19 @@ ignore fields they do not know.
 | `shadowedProjects` | array | `projectId`, `runtimeHome` and `shadowedBy` (the home that won) of each duplicate project key. |
 | `projectCount` | integer | Number of project entries, including errors. |
 | `errorCount` | integer | Entries with `ok: false`. |
+| `orphanedCount` | integer | Entries with `orphaned: true`. They are also counted in the other machine fields. |
 | `runningCount`, `idleCount` | integer | Readable projects by `state`. |
 | `activeWorkers` | integer | Sum of `capacity.activeWorkers`. |
 | `operatorItems`, `orchestratorItems` | integer | Sums of the projects' items. |
 
 ### Project entry
 
-Every entry has `projectId` (the runtime directory name), `name`,
-`repositoryPath` (string or null), `runtimeHome`, `ok` and `error`. When `ok` is
-`false`, `error.message` explains the failure and no other fields are present.
+Every entry has `projectId` (the runtime directory name), `name`, `title`
+(see [Titles](#titles)), `repositoryPath` (string or null), `runtimeHome`,
+`orphaned` (boolean), `orphanReason` (`repository-unknown`,
+`repository-missing` or null; see [Old factory records](#old-factory-records)),
+`ok` and `error`. When `ok` is `false`, `error.message` explains the failure and
+no other fields are present.
 A readable project also has these fields:
 
 | Field | Type | Meaning |
@@ -230,11 +258,11 @@ events, such as a stopped scheduler or attention consumer, have no `taskId`.
   "generatedAt": "2026-12-17T15:25:22.1033541Z",
   "scope": "all",
   "machine": { "pluginVersion": "4.0.0", "runtimeHomes": ["C:\\FactoryRuntime", "C:\\src\\ai-factory-plugin\\runtime"],
-    "shadowedProjects": [], "projectCount": 2, "errorCount": 1, "runningCount": 0, "idleCount": 1,
+    "shadowedProjects": [], "projectCount": 2, "errorCount": 1, "orphanedCount": 0, "runningCount": 0, "idleCount": 1,
     "activeWorkers": 0, "operatorItems": 1, "orchestratorItems": 0 },
   "projects": [
-    { "projectId": "example-0a1b2c3d", "name": "example", "repositoryPath": "C:\\src\\example",
-      "runtimeHome": "C:\\FactoryRuntime", "ok": true, "error": null,
+    { "projectId": "example-0a1b2c3d", "name": "example", "title": "Example", "repositoryPath": "C:\\src\\example",
+      "runtimeHome": "C:\\FactoryRuntime", "orphaned": false, "orphanReason": null, "ok": true, "error": null,
       "state": "idle", "activity": "idle", "active": true, "paused": false,
       "scheduler": { "recordedStatus": "running", "health": "healthy", "alive": true, "pid": 4242, "activity": "idle",
         "lastTickAt": "2026-12-17T15:25:20Z", "heartbeatAt": "2026-12-17T15:25:20Z", "heartbeatAgeSeconds": 2,
@@ -254,8 +282,8 @@ events, such as a stopped scheduler or attention consumer, have no `taskId`.
         "reason": "The current commit has an approved review and is waiting for the operator's go decision.",
         "command": "factory go 42" } ],
       "orchestratorItems": [] },
-    { "projectId": "broken-0badf00d", "name": "broken", "repositoryPath": null,
-      "runtimeHome": "C:\\FactoryRuntime", "ok": false,
+    { "projectId": "broken-0badf00d", "name": "broken", "title": "broken", "repositoryPath": null,
+      "runtimeHome": "C:\\FactoryRuntime", "orphaned": false, "orphanReason": null, "ok": false,
       "error": { "message": "state.json is missing." } }
   ]
 }

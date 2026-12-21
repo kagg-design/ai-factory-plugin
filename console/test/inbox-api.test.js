@@ -67,6 +67,8 @@ test('every refused answer runs no command', async () => {
             ['option record ID', answerPath('-Command'), { auth }, 400, 'record-id'],
             ['unknown project', answerPath(RECORD, 'nope-00000000'), { auth }, 404, 'unknown-project'],
             ['no repository', answerPath(RECORD, 'quiet-11223344'), { auth }, 409, 'repository-unresolved'],
+            ['old factory record', answerPath(RECORD, 'old-55667788'), { auth }, 409, 'orphaned'],
+            ['GO to an old factory record', '/api/factories/old-55667788/tasks/T-90/decision', { auth, body: { decision: 'go', expectedVersion: 'awaiting-approval@2026-11-08T10:00:00Z' } }, 409, 'orphaned'],
             ['unknown record', answerPath('qr-9999999999999999'), { auth }, 404, 'unknown-record'],
             ['closed record', answerPath('qr-4c4c4c4c4c4c4c4c'), { auth, body: { answers: [{ number: 1, choice: 'yes' }], expectedVersion: list.records[1].updatedAt } }, 409, 'record-closed'],
             ['foreign record', answerPath('qr-3b3b3b3b3b3b3b3b'), { auth }, 403, 'ownership'],

@@ -6,8 +6,8 @@
 import { EventEmitter } from 'node:events';
 import { decisionVersion, isDecisionTask } from './answers.js';
 import {
-    checkQuestionList, checkStatusDocument, conversationNotices, conversationProblems, findSequenceGaps, gapsWithin,
-    isTaskId, lastSequence, projectDataPath, statusFingerprint, summarizeTasks,
+    checkQuestionList, checkStatusDocument, conversationNotices, conversationProblems, factoryTitle, findSequenceGaps, gapsWithin,
+    isOrphaned, isTaskId, lastSequence, projectDataPath, statusFingerprint, summarizeTasks,
 } from './contracts.js';
 import {
     ConversationStore, describeMatch, findMatches, FULL_PAGE, locateMessage, pageFits, pageOf, readWholeConversation,
@@ -45,6 +45,9 @@ export function createLimiter(limit) {
     };
     return (job) => new Promise((resolve, reject) => { waiting.push({ job, resolve, reject }); next(); });
 }
+
+// The factories the console shows and watches: every one but old records without a repository.
+const liveProjects = (document) => (document?.projects ?? []).filter((project) => !isOrphaned(project));
 
 const projectPrints = (document) => new Map((document?.projects ?? []).map((project) => [project?.projectId, statusFingerprint(project)]));
 
@@ -139,7 +142,7 @@ export class ReadModel extends EventEmitter {
     async getOverview() {
         const snapshot = await this.getStatus();
         const lastEvents = {};
-        for (const project of snapshot.document?.projects ?? []) {
+        for (const project of liveProjects(snapshot.document)) {
             const entry = this.projects.get(project?.projectId);
             if (entry) lastEvents[project.projectId] = entry.events.at(-1) ?? null;
         }
@@ -150,6 +153,13 @@ export class ReadModel extends EventEmitter {
         const snapshot = await this.getStatus();
         const project = (snapshot.document?.projects ?? []).find((entry) => entry?.projectId === projectId) ?? null;
         return { snapshot, project };
+    }
+
+    // A task route of an old record answers { orphaned: true }: nothing of it
+    // is read, reconciled or inspected.
+    async findLiveProject(projectId) {
+        const found = await this.findProject(projectId);
+        return { ...found, orphaned: isOrphaned(found.project) };
     }
 
     // One whole-project read; gaps are only meaningful across the whole log.
@@ -255,7 +265,7 @@ export class ReadModel extends EventEmitter {
 
     async getInbox() {
         const snapshot = await this.getStatus();
-        const projects = (snapshot.document?.projects ?? []).filter((project) => project?.ok && project.repositoryPath);
+        const projects = liveProjects(snapshot.document).filter((project) => project?.ok && project.repositoryPath);
         // The limiter runs these one or two at a time.
         await Promise.all(projects.map((project) => this.projectQuestions(project)));
         return {
@@ -267,8 +277,9 @@ export class ReadModel extends EventEmitter {
 
     // The conversation anchor where an open record's question arose, or null.
     async getQuestionAnchor(projectId, recordId) {
-        const { project } = await this.findProject(projectId);
+        const { project, orphaned } = await this.findLiveProject(projectId);
         if (!project) return null;
+        if (orphaned) return { orphaned: true };
         const entry = project.ok && project.repositoryPath ? await this.projectQuestions(project) : null;
         const record = entry?.records.find((item) => item?.id === recordId && item.projectId === projectId);
         if (!record) return { unknownRecord: true };
@@ -282,8 +293,9 @@ export class ReadModel extends EventEmitter {
 
     // Plan, review risks and My Call of a GO or MY CALL task, per shown version.
     async getDecisionDetails(projectId, taskId) {
-        const { project } = await this.findProject(projectId);
+        const { project, orphaned } = await this.findLiveProject(projectId);
         if (!project) return null;
+        if (orphaned) return { orphaned: true };
         const task = (project.tasks ?? []).find((item) => item?.taskId === taskId);
         if (!task || !isDecisionTask(task)) return { notWaiting: true };
         const version = decisionVersion(task);
@@ -313,9 +325,12 @@ export class ReadModel extends EventEmitter {
     async getFactory(projectId) {
         const { snapshot, project } = await this.findProject(projectId);
         if (!project) return null;
+        const status = { fetchedAt: snapshot.fetchedAt, stale: snapshot.stale, error: snapshot.error };
+        // A direct link to an old record shows a notice; its log is not read.
+        if (isOrphaned(project)) return { status, project, orphaned: true, events: null, history: [] };
         const entry = await this.projectEvents(project);
         return {
-            status: { fetchedAt: snapshot.fetchedAt, stale: snapshot.stale, error: snapshot.error },
+            status,
             project,
             events: { ...readState(entry), replayedStatuses: entry.replayedStatuses, recent: entry.events.slice(-50) },
             history: summarizeTasks(entry.events),
@@ -323,8 +338,9 @@ export class ReadModel extends EventEmitter {
     }
 
     async getTaskEvents(projectId, taskId) {
-        const { project } = await this.findProject(projectId);
+        const { project, orphaned } = await this.findLiveProject(projectId);
         if (!project) return null;
+        if (orphaned) return { orphaned: true };
         const whole = await this.projectEvents(project);
         let read;
         try {
@@ -343,7 +359,8 @@ export class ReadModel extends EventEmitter {
     }
 
     // Weekly metrics of every factory, or of one (null when it is not in the
-    // status document). Computed by the bridge from Read-FactoryEvents; the
+    // status document, { orphaned: true } for an old record without a repository).
+    // Old records are never measured. Computed by the bridge from Read-FactoryEvents; the
     // status document only names the factories and the ledger statuses that
     // the replay is checked against. The bridge always computes the most weeks
     // and a request gets its last `weeks` of them. Concurrent requests share
@@ -352,7 +369,8 @@ export class ReadModel extends EventEmitter {
     async getMetrics({ weeks = 8, projectId = null } = {}) {
         const snapshot = await this.getStatus();
         const listed = snapshot.document?.projects ?? [];
-        const projects = projectId === null ? listed : listed.filter((entry) => entry?.projectId === projectId);
+        if (projectId !== null && listed.some((entry) => entry?.projectId === projectId && isOrphaned(entry))) return { orphaned: true };
+        const projects = liveProjects(snapshot.document).filter((entry) => projectId === null || entry?.projectId === projectId);
         if (projectId !== null && projects.length === 0) return null;
         const status = { fetchedAt: snapshot.fetchedAt, stale: snapshot.stale, error: snapshot.error };
         if (!snapshot.document) return { status, scope: projectId === null ? 'all' : 'factory', projectId, report: null, error: null };
@@ -363,7 +381,7 @@ export class ReadModel extends EventEmitter {
             this.metrics.set(key, cached);
         }
         const result = await cached.result;
-        return { status, ...result, report: sliceMetrics(result.report, weeks) };
+        return { status, ...result, report: withTitles(sliceMetrics(result.report, weeks), projects) };
     }
 
     readMetrics(key, projects, projectId) {
@@ -444,8 +462,9 @@ export class ReadModel extends EventEmitter {
     // target: { anchor } or { session, at } opens the page that holds that message; tail opens the last page.
     // A page that a fresh whole read holds comes from memory, without another `factory sessions` run.
     async getConversation(projectId, taskId, { offset = 0, limit = 100, target = null, tail = false } = {}) {
-        const { project } = await this.findProject(projectId);
+        const { project, orphaned } = await this.findLiveProject(projectId);
         if (!project) return null;
+        if (orphaned) return { orphaned: true };
         const repositoryPath = project.repositoryPath;
         if (!repositoryPath) {
             return { projectId, taskId, conversation: null, problems: [], notices: [], reconcile: null, error: { kind: 'repository-unresolved', message: 'The factory has no known repository path; its sessions cannot be read.' } };
@@ -506,8 +525,9 @@ export class ReadModel extends EventEmitter {
     // status document lists. Reads that outlast the budget keep running in the
     // search job, so asking again finds them there.
     async search(projectId, { query, taskId = null, offset = 0, limit = 20, budgetMs = this.searchBudgetMs }) {
-        const { project } = await this.findProject(projectId);
+        const { project, orphaned } = await this.findLiveProject(projectId);
         if (!project) return null;
+        if (orphaned) return { orphaned: true };
         const listed = (project.tasks ?? []).map((task) => task?.taskId).filter(isTaskId);
         if (taskId !== null && !listed.includes(taskId)) return { unknownTask: true };
         const answer = (fields) => ({ projectId, query, taskId, results: [], paging: { offset, limit, returned: 0, total: 0, nextOffset: null }, tasks: [], complete: true, error: null, ...fields });
@@ -561,7 +581,7 @@ export class ReadModel extends EventEmitter {
 
     // State and log files are only stat-ed by the bridge, as change triggers.
     async tick() {
-        const projects = this.status.document?.projects ?? [];
+        const projects = liveProjects(this.status.document);
         const targets = projects.map((project) => ({ projectId: project.projectId, projectData: projectDataPath(project) }))
             .filter((target) => target.projectData);
         const homes = this.status.document?.machine?.runtimeHomes ?? [];
@@ -585,13 +605,13 @@ export class ReadModel extends EventEmitter {
         statusRead?.catch(() => {});
         const eventsChanged = (project) => !this.projects.has(project.projectId) || !before || !probe ||
             before.projects?.[project.projectId]?.events !== probe.projects?.[project.projectId]?.events;
-        for (const project of this.status.document?.projects ?? []) {
+        for (const project of liveProjects(this.status.document)) {
             if (eventsChanged(project)) await this.readProjectEvents(project);
         }
         if (!statusRead) return;
         await statusRead;
         // A factory the status read just found gets its first event read now.
-        for (const project of this.status.document?.projects ?? []) {
+        for (const project of liveProjects(this.status.document)) {
             if (!this.projects.has(project.projectId)) await this.readProjectEvents(project);
         }
     }
@@ -619,6 +639,16 @@ function metricsRequest(project, ledgerAt) {
         if (typeof task?.taskId === 'string' && task.taskId) ledgerStatuses[task.taskId] = String(task.status ?? '');
     }
     return { ...identity, projectData, ledgerStatuses, ledgerAt };
+}
+
+// The bridge names a factory by its folder name; the report shows its status title.
+function withTitles(report, projects) {
+    if (!Array.isArray(report?.factories)) return report;
+    const byId = new Map(projects.map((project) => [project?.projectId, project]));
+    return { ...report, factories: report.factories.map((factory) => {
+        const project = byId.get(factory?.projectId);
+        return { ...factory, title: (project && factoryTitle(project)) || factory?.name || factory?.projectId, name: project?.name || factory?.name || null };
+    }) };
 }
 
 export function readState(entry) {

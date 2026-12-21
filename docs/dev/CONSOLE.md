@@ -206,6 +206,16 @@ The service reads factory data only through these, and nothing else:
    document, and the page shows a red banner instead of guessing what the
    fields mean. A failed read keeps the last good document with
    `stale: true`, and the page says so.
+   - A factory is named by its `title` (the orchestrator alias, else the
+     repository folder name); `projectId` stays in every URL. A document
+     without `title` falls back to `name`, then `projectId`.
+   - An entry with `orphaned: true` is an old factory record without a
+     repository ([status-json.md](../status-json.md#old-factory-records)).
+     `/api/factories` still passes it on in the document, but the service
+     never probes its files, reads its event log or questions, or measures
+     it, and the interface leaves it out of the overview, the machine
+     figures, the inbox and the metrics. A stopped or dead scheduler, or an
+     old state, hides nothing. A document without the field marks none.
 2. **Event log**: `Read-FactoryEvents -Detailed`, with `-TaskId` for one task,
    and `Get-FactoryReplayedTaskStatuses`
    ([FACTORY-EVENT-LOG.md](FACTORY-EVENT-LOG.md)). The factory's data directory
@@ -323,7 +333,13 @@ No route serves the write token over a GET.
 A task ID outside the pattern in [Child processes](#child-processes) is
 refused with 400 (`error.kind = "task-id"`) on the task routes and as the
 search `taskId`, a record ID outside `qr-` and 16 hexadecimal characters with
-400 (`record-id`). Other invalid parameters are 400 with `error.kind` `paging`,
+400 (`record-id`). For an old factory record (`orphaned: true`),
+`GET /api/factories/<projectId>` answers `{ status, project, orphaned: true,
+events: null, history: [] }` without reading its log. Every route below it
+(task events, conversation, decision details, question anchor, search and
+metrics) is a 404 with `error.kind = "orphaned"` that says it is an old
+record, and reads, reconciles or inspects nothing; both writes refuse it with
+409 `orphaned`. Other invalid parameters are 400 with `error.kind` `paging`,
 `query` or `target`. A refused request starts no child process. On the
 metrics routes, a factory ID that does not match
 `^[A-Za-z0-9][A-Za-z0-9._-]*$` (at most 200 characters) is refused with 400
@@ -344,9 +360,10 @@ factories of this machine. `#/inbox?task=<projectId>/<taskId>` shows one task.
 Entries are grouped by task; each group lists its records newest first, and
 groups are ordered by their newest record or decision. A record shows the
 factory, the task, its context, the numbered questions with their proposed
-answers, and `answeredBefore` with the earlier answer when present. A factory
-whose questions cannot be read, including one without a repository path, is
-listed as a problem.
+answers, and `answeredBefore` with the earlier answer when present. A group
+names its factory by the status title. A factory whose questions cannot be
+read, including one without a repository path, is listed as a problem; an old
+factory record (`orphaned: true`) is neither listed nor a problem.
 
 - **Answers.** Each question takes Yes, No or Other with text, and the record
   takes an optional overall note. Nothing is preselected: the console never
@@ -587,7 +604,16 @@ artifact differ, the app wins. The theme follows the system unless chosen in
 the header, and is set before the first paint.
 
 - **Header**: the name, the Metrics and Inbox links (the inbox with the
-  waiting count), the live connection state and the theme switch.
+  waiting count of the factories the overview shows), the live connection
+  state and the theme switch. The browser tab title names the screen, the
+  factory by its title and a conversation's task (`pageTitle` in
+  `console/ui/src/factories.js`).
+- **Factory names**: everywhere a factory is named (cards, factory screen,
+  metrics, inbox groups and the conversation header) the page shows its
+  status `title`, with the folder `name` beside it in smaller text when the
+  two differ, such as "Payments · billing-service". Inbox groups and problems
+  carry it as `factoryName`, metrics factories as `name`. The conversation's
+  back link names the title alone. URLs keep the `projectId`.
 - **Overview** (`#/`): one card per factory with `running` or `idle`, paused,
   the scheduler health and phrase, active workers and capacity, the count of
   items waiting for the operator with their types (`counts.operatorItems` and
@@ -595,7 +621,11 @@ the header, and is set before the first paint.
   event of its log (`lastEvents` of `/api/factories`, then `lastEvent` of each
   `events` message; the overview reads no factory on its own). A factory
   that cannot be read is a red card with its error. A card opens the factory
-  screen.
+  screen. Old factory records (`orphaned: true`) get no card and are not
+  counted in the machine figures; a line says how many are left out, and a
+  click on it lists each one read-only with its title, `projectId` and
+  reason, so a factory taken for an old record by mistake can still be
+  found.
 - **Factory screen** (`#/factory/<projectId>`): status, freshness, the event
   log read state and the tasks in groups: waiting for you (with what each
   waits on), running (with stage), in progress with an AI action or CI (with
@@ -616,7 +646,10 @@ the header, and is set before the first paint.
   log inside its range; an event with a session links to the conversation at
   that session. Above the groups, a search covers the conversations of the
   tasks the status document lists. Its Metrics button opens the factory's
-  weeks.
+  weeks. A direct link to an old factory record, or to the conversation of
+  one of its tasks, shows only a notice that it is an old record without a
+  repository, with the reason, and a link back to the overview, instead of a
+  factory or task screen; nothing of it is read.
 - **Conversation** (`screens/conversation.jsx`, `Conversation.jsx`):
   `#/factory/<projectId>/task/<taskId>/conversation?anchor=<anchor>&from=<route>`.
   The messages of every session of the task in order, each with its speaker
@@ -753,6 +786,12 @@ The build fails while the lock file holds any host but the npm registry.
   intervals while the status read is held back; event reads that do not wait
   for a slow status read; task summaries from the event log; the task groups
   and the waiting-for-operator counts against `test/fixtures/status-v1.json`;
+  factory titles and folder names, the old record left out of the overview
+  (and listed on demand), the machine figures, the inbox, the probes, event
+  and question reads and the metrics, every task route and write of it
+  refused, its direct link and its notice, the server and interface rules in
+  step, and the tab titles (`factories.test.js`, `api.test.js`,
+  `inbox.test.js`, `inbox-api.test.js`, `metrics.test.js`);
   the route table with the conversation route and its `from` back link
   check; the inbox grouping and order, a foreign or closed record, a repeated
   question merged into its open record shown once, the anchor and inspect

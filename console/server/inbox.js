@@ -1,8 +1,10 @@
 // The inbox: every open question record and every GO or MY CALL decision of
-// the factories in the status document, grouped by task, newest first. Pure
+// the factories in the status document, but for old factory records without a
+// repository, grouped by task, newest first. Pure
 // functions over what the read model already holds; nothing here reads.
 
 import { decisionVersion, isDecisionTask, isRecordId } from './answers.js';
+import { factoryTitle, isOrphaned } from './contracts.js';
 
 const time = (value) => {
     const parsed = Date.parse(value ?? '');
@@ -41,20 +43,24 @@ export function buildInbox(document, reads = new Map()) {
     const problems = [];
     const seen = new Set();
     for (const project of document?.projects ?? []) {
-        if (!project?.ok || typeof project.projectId !== 'string') continue;
+        // An old factory record without a repository asks nothing of the operator.
+        if (!project?.ok || typeof project.projectId !== 'string' || isOrphaned(project)) continue;
+        const factory = factoryTitle(project);
+        // The folder name, shown small beside the title when the two differ.
+        const factoryName = typeof project.name === 'string' && project.name ? project.name : null;
         const tasks = new Map((project.tasks ?? []).map((task) => [task?.taskId, task]));
         const group = (taskId) => {
             const key = `${project.projectId}/${taskId}`;
             if (!groups.has(key)) {
                 const task = tasks.get(taskId);
-                groups.set(key, { key, projectId: project.projectId, factory: project.name ?? project.projectId, taskId,
+                groups.set(key, { key, projectId: project.projectId, factory, factoryName, taskId,
                     title: task?.title ?? null, stage: task?.stage ?? null, label: task?.label ?? null, records: [], decision: null });
             }
             return groups.get(key);
         };
         const read = reads.get(project.projectId);
-        if (!project.repositoryPath) problems.push({ projectId: project.projectId, factory: project.name, kind: 'repository-unresolved', message: 'The factory has no known repository path; its questions cannot be read.' });
-        else if (read?.error) problems.push({ projectId: project.projectId, factory: project.name, ...read.error });
+        if (!project.repositoryPath) problems.push({ projectId: project.projectId, factory, factoryName, kind: 'repository-unresolved', message: 'The factory has no known repository path; its questions cannot be read.' });
+        else if (read?.error) problems.push({ projectId: project.projectId, factory, factoryName, ...read.error });
         for (const record of read?.records ?? []) {
             // A record of another factory is never shown here: it is answered where it belongs.
             if (record?.status !== 'open' || !isRecordId(record.id) || record.projectId !== project.projectId) continue;

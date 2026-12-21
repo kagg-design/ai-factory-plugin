@@ -5,7 +5,7 @@ import GapBanner from '../components/GapBanner.jsx';
 import QuestionRecord from '../components/QuestionRecord.jsx';
 import { getJson, usePairing } from '../live.js';
 import { paths } from '../routes.js';
-import { StatusBanner } from './FactoryList.jsx';
+import { FactoryName, StatusBanner } from './FactoryList.jsx';
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 // The inbox, or one task of it from ?task=<projectId>/<taskId>, through the shared route table.
@@ -20,7 +20,7 @@ function TaskGroup({ group, from, onChanged, canWrite }) {
             <header className="flex items-start gap-2 p-4">
                 <div className="min-w-0 flex-1">
                     <h2 className="truncate font-semibold text-foreground">{group.title ?? group.taskId}</h2>
-                    <p className="truncate text-xs text-muted-foreground">{group.factory} &middot; {group.taskId}</p>
+                    <p className="truncate text-xs text-muted-foreground"><FactoryName project={{ projectId: group.projectId, title: group.factory, name: group.factoryName }} /> &middot; {group.taskId}</p>
                 </div>
                 {group.label && <StatusBadge status="paused" label={group.label} />}
             </header>

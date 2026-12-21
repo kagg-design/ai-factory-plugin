@@ -17,8 +17,9 @@ test('all factories come from factory status --json schema v1', () => withConsol
     assert.equal(status, 200);
     assert.equal(body.error, null);
     assert.equal(body.document.schemaVersion, 1);
-    assert.deepEqual(body.document.projects.map((project) => project.projectId), ['example-0a1b2c3d', 'quiet-11223344', 'broken-0badf00d']);
-    assert.equal(body.document.projects[2].error.message, 'state.json is missing.');
+    // The document is passed on whole, old records included: the interface hides them.
+    assert.deepEqual(body.document.projects.map((project) => project.projectId), ['example-0a1b2c3d', 'quiet-11223344', 'old-55667788', 'broken-0badf00d']);
+    assert.equal(body.document.projects[3].error.message, 'state.json is missing.');
     await getJson(url('/api/factories'));
     assert.equal(sources.calls.filter(([name]) => name === 'status').length, 1, 'a fresh status is served from memory');
 }));
@@ -36,6 +37,56 @@ test('the overview carries the newest event of each factory log already read, wi
         assert.deepEqual(Object.keys(body.lastEvents), ['example-0a1b2c3d']);
         assert.equal(body.lastEvents['example-0a1b2c3d'].seq, 2);
         assert.equal(body.lastEvents['example-0a1b2c3d'].taskId, 'T-43');
+    });
+});
+
+test('an old factory record is not watched, asked or read, and its direct link says what it is', async () => {
+    const OLD_DATA = path.join('C:\\FactoryRuntime', 'projects', 'old-55667788');
+    const events = { [OLD_DATA]: { complete: true, passes: 1, events: [event(1, 'T-90', 'task.queued', { toStatus: 'queued' })] } };
+    const sources = fakeSources({ events });
+    await withConsole({ sources }, async ({ url, readModel }) => {
+        const inbox = await getJson(url('/api/inbox'));
+        assert.equal(inbox.status, 200);
+        assert.equal(inbox.body.groups.some((group) => group.projectId === 'old-55667788'), false, 'its GO task is not in the inbox');
+        assert.equal(inbox.body.problems.some((problem) => problem.projectId === 'old-55667788'), false, 'nor is it an inbox problem');
+        assert.equal(sources.calls.some(([name, repository]) => name === 'questions' && repository === 'C:\\src\\old'), false, 'its questions are not read');
+        await readModel.tick();
+        const [probe] = sources.calls.filter(([name]) => name === 'probe').map(([, args]) => args);
+        assert.equal(probe.projects.some((target) => target.projectId === 'old-55667788'), false, 'its files are not probed');
+        const { status, body } = await getJson(url('/api/factories/old-55667788'));
+        assert.equal(status, 200);
+        assert.equal(body.orphaned, true);
+        assert.equal(body.project.orphanReason, 'repository-missing');
+        assert.equal(body.events, null);
+        assert.equal(sources.calls.some(([name, projectData]) => name === 'events' && projectData === OLD_DATA), false, 'its log is not read');
+        assert.equal(Object.hasOwn((await getJson(url('/api/factories'))).body.lastEvents, 'old-55667788'), false);
+    });
+});
+
+test('every task route of an old factory record refuses without reading, reconciling or inspecting it', async () => {
+    const sources = fakeSources();
+    sources.state.questions['C:\\src\\old'] = { schemaVersion: 1, projectId: 'old-55667788', records: [] };
+    await withConsole({ sources }, async ({ url }) => {
+        await getJson(url('/api/factories'));
+        const before = sources.calls.length;
+        for (const route of [
+            '/api/factories/old-55667788/tasks/T-90/events',
+            '/api/factories/old-55667788/tasks/T-90/conversation',
+            '/api/factories/old-55667788/tasks/T-90/conversation?tail=1',
+            '/api/factories/old-55667788/tasks/T-90/decision',
+            '/api/factories/old-55667788/questions/qr-1f0c9a2b3c4d5e6f/anchor',
+            '/api/factories/old-55667788/search?q=export',
+            '/api/factories/old-55667788/search?q=export&taskId=T-90',
+            '/api/factories/old-55667788/metrics',
+        ]) {
+            const { status, body } = await getJson(url(route));
+            assert.equal(status, 404, route);
+            assert.equal(body.error.kind, 'orphaned', route);
+            assert.match(body.error.message, /'old-55667788' is an old factory record without a repository/, route);
+        }
+        assert.deepEqual(sources.calls.slice(before), [], 'nothing of the old record is read');
+        // The same routes of a live factory still read it.
+        assert.equal((await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-42/events'))).status, 200);
     });
 });
 
@@ -59,7 +110,7 @@ test('a failed status read keeps the last document and marks it stale', async ()
         assert.equal(body.stale, true);
         assert.equal(body.error.kind, 'status-read');
         assert.match(body.error.message, /exited with code 1/);
-        assert.equal(body.document.projects.length, 3);
+        assert.equal(body.document.projects.length, 4);
     });
 });
 

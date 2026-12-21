@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Card, SecondaryButton, Stat } from '../components/base.jsx';
 import GapBanner from '../components/GapBanner.jsx';
 import { getJson } from '../live.js';
-import { StatusBanner } from './FactoryList.jsx';
+import { FactoryName, StatusBanner } from './FactoryList.jsx';
 
 // Metrics computed only from each factory's event log (docs/dev/FACTORY-METRICS.md):
 // the current week per factory and in total against the fixed board baseline, and a
@@ -131,7 +131,7 @@ function CurrentWeek({ report, onOpen }) {
                 return (
                     <Card key={factory.projectId} className="space-y-2 p-4" data-testid="metrics-factory">
                         <div className="flex items-center gap-2">
-                            <h2 className="min-w-0 flex-1 truncate font-semibold">{factory.name || factory.projectId}</h2>
+                            <h2 className="min-w-0 flex-1 truncate font-semibold"><FactoryName project={factory} /></h2>
                             <SecondaryButton onClick={() => onOpen(factory.projectId)}>By week</SecondaryButton>
                         </div>
                         <Summary measures={own.measures} gaps={gapsOf(own.gaps, factory.gaps)} />
@@ -145,7 +145,7 @@ function CurrentWeek({ report, onOpen }) {
 function FactoryWeeks({ factory, baseline }) {
     return (
         <>
-            <h2 className="text-lg font-semibold">{factory.name || factory.projectId}, by week (UTC)</h2>
+            <h2 className="text-lg font-semibold"><FactoryName project={factory} />, by week (UTC)</h2>
             {factory.read && <p className="text-xs text-muted-foreground">{factory.read.events} events read{factory.read.complete ? '' : ', read incomplete'}.</p>}
             {[...factory.weeks].reverse().map((week) => (
                 <Card key={week.start} className="space-y-2 p-4" data-testid="metrics-week">
