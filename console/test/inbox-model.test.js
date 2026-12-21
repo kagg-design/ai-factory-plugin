@@ -55,18 +55,28 @@ test('question lists and inspect reads run at most two at a time', async () => {
     assert.equal(sources.calls.filter(([name]) => name === 'inspect').length, 5);
 });
 
-test('a factory reads its questions again no sooner than the minimum interval', async () => {
+test('a factory reads its questions again no sooner than the minimum interval', async (t) => {
+    // The clock and the interval timer are driven by the test, not by wall time:
+    // a slow runner neither skips the interval nor waits on an unref'd timer.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let clock = Date.parse('2026-12-17T16:00:00Z');
     const sources = fakeSources();
-    const readModel = model(sources, { questionMinIntervalMs: 300 });
+    const readModel = model(sources, { questionMinIntervalMs: 300, now: () => clock });
     try {
         await readModel.getInbox();
         const announced = new Promise((resolve) => readModel.once('questions', resolve));
         sources.state.questions['C:\\src\\example'].records[0].questions.push({ number: 3, id: 'q-3c3c3c3c3c3c3c3c', text: 'Warm the cache?', proposedAnswer: 'Yes' });
         readModel.invalidateQuestions('example-0a1b2c3d');
+        clock += 299;
         const early = await readModel.getInbox();
         await readModel.getInbox();
         assert.equal(questionReads(sources).length, 1, 'the stale list is served inside the interval');
         assert.equal(early.groups[0].records[0].questions.length, 2);
+        t.mock.timers.tick(0);
+        await Promise.resolve();
+        assert.equal(questionReads(sources).length, 1, 'no read before the interval ends');
+        clock += 1;
+        t.mock.timers.tick(1);
         assert.deepEqual(await announced, { projectId: 'example-0a1b2c3d' }, 'one read at the end of the interval announces the change');
         assert.equal(questionReads(sources).length, 2);
         assert.equal((await readModel.getInbox()).groups[0].records[0].questions.length, 3);

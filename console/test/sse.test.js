@@ -80,7 +80,10 @@ test('status changes and new events reach a subscriber without a reload', async 
     }
 });
 
-test('a new task event reaches a subscriber within the status throttle window', { timeout: 15_000 }, async () => {
+// The wait for the event is bounded by the throttle window itself, not by wall
+// time: under parallel load a probe tick can come late, but it must still beat
+// the throttled status read.
+test('a new task event reaches a subscriber within the status throttle window', { timeout: STATUS_CHANGE_MIN_MS + 15_000 }, async () => {
     const events = { [EXAMPLE_DATA]: { complete: true, passes: 1, events: [event(1, 'T-42', 'task.queued', { toStatus: 'queued' })] } };
     const probe = (n) => ({ projects: { 'example-0a1b2c3d': { state: `s${n}`, events: `e${n}` } }, homes: { 'C:\\FactoryRuntime': 'a' } });
     const sources = fakeSources({ events, probe: probe(1) });
@@ -89,20 +92,21 @@ test('a new task event reaches a subscriber within the status throttle window', 
     // A page that stays open keeps polling on its timer; a new connection would start an immediate tick.
     let open = null;
     try {
-        open = readStream(consoleApp.port, { count: 99, timeoutMs: 8_000 }).catch(() => null);
-        const initial = await readStream(consoleApp.port, { count: 4 });
+        open = readStream(consoleApp.port, { count: 99, timeoutMs: 2 * STATUS_CHANGE_MIN_MS }).catch(() => null);
+        // The open page's first tick may publish before this connection is made:
+        // replaying from the start of the run gets those messages either way.
+        const initial = await readStream(consoleApp.port, { lastEventId: 'run1-0', count: 4 });
         await wait(300);
         const statusReads = sources.calls.filter(([name]) => name === 'status').length;
-        const next = readStream(consoleApp.port, { lastEventId: initial.at(-1).id, count: 1, timeoutMs: 5_000 });
+        const next = readStream(consoleApp.port, { lastEventId: initial.at(-1).id, count: 1, timeoutMs: STATUS_CHANGE_MIN_MS });
         const written = Date.now();
         events[EXAMPLE_DATA].events.push(event(2, 'T-44', 'task.queued', { toStatus: 'queued' }));
         sources.state.probe = probe(2);
         const pushed = (await next).find((message) => message.type === 'events');
         const elapsed = Date.now() - written;
         assert.deepEqual(pushed.data.events.map((item) => item.taskId), ['T-44']);
-        assert.ok(elapsed <= 5_000, `the event arrived after ${elapsed} ms`);
+        assert.ok(elapsed < STATUS_CHANGE_MIN_MS, `the event arrived after ${elapsed} ms`);
         assert.equal(sources.calls.filter(([name]) => name === 'status').length, statusReads, 'the status throttle still holds the status read back');
-        assert.ok(STATUS_CHANGE_MIN_MS > elapsed);
     } finally {
         await consoleApp.close();
         await open;

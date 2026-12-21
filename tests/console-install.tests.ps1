@@ -54,6 +54,9 @@ $env:CLAUDE_FACTORY_CONSOLE_HOME = Join-Path $root 'console'
 $env:CLAUDE_FACTORY_CONSOLE_PORT = [string](Get-FreePort)
 $env:CLAUDE_FACTORY_CONSOLE_TASK_NAME = "AI Factory Console test $([Guid]::NewGuid().ToString('N'))"
 $env:CLAUDE_FACTORY_TAILSCALE = Join-Path $root 'missing-tailscale.exe'
+# As on the CI runners, no 'factory' is on PATH, whatever this machine has.
+$basePath = @($saved.PATH -split [IO.Path]::PathSeparator | Where-Object { $_ -and -not [IO.File]::Exists((Join-Path $_ 'factory.ps1')) }) -join [IO.Path]::PathSeparator
+$env:PATH = $basePath
 $paths = Get-FactoryConsolePaths
 $taskName = $env:CLAUDE_FACTORY_CONSOLE_TASK_NAME
 $tools = [IO.Directory]::CreateDirectory((Join-Path $root 'tools')).FullName
@@ -70,13 +73,13 @@ try {
     # Prerequisites and a busy port fail before anything changes: no task, no console, no files.
     $busyPort = Get-FreePort
     $failures = [ordered]@{
-        'a missing CLAUDE_FACTORY_NODE' = @{ node = (Join-Path $tools 'missing-node.exe'); path = $saved.PATH; root = $PluginRoot; pattern = 'Node\.js 20\.11\.0 or newer.*CLAUDE_FACTORY_NODE names a missing file' }
+        'a missing CLAUDE_FACTORY_NODE' = @{ node = (Join-Path $tools 'missing-node.exe'); path = $basePath; root = $PluginRoot; pattern = 'Node\.js 20\.11\.0 or newer.*CLAUDE_FACTORY_NODE names a missing file' }
         'node not on PATH' = @{ node = $null; path = $empty; root = $PluginRoot; pattern = "'node' was not found" }
-        'a too-old Node' = @{ node = $oldNode; path = $saved.PATH; root = $PluginRoot; pattern = "Node\.js 20\.11\.0 or newer.*found '18\.19\.0'" }
-        'an incomplete folder' = @{ node = $saved.CLAUDE_FACTORY_NODE; path = $saved.PATH; root = $incomplete; pattern = 'console files are missing.*MANIFEST\.json.*does not build the interface' }
-        'only console/dist missing' = @{ node = $saved.CLAUDE_FACTORY_NODE; path = $saved.PATH; root = $noDist; pattern = "console files are missing from '[^']+': console/dist/[^,]+(, console/dist/[^,]+)*\. Use" }
-        'an elevated session' = @{ node = $saved.CLAUDE_FACTORY_NODE; path = $saved.PATH; root = $PluginRoot; elevated = $true; pattern = "must not run elevated.*only 'factory console install --port N' may ever run elevated" }
-        'a busy port' = @{ node = $saved.CLAUDE_FACTORY_NODE; path = $saved.PATH; root = $PluginRoot; options = @('--port', [string]$busyPort); pattern = "Port $busyPort is in use" }
+        'a too-old Node' = @{ node = $oldNode; path = $basePath; root = $PluginRoot; pattern = "Node\.js 20\.11\.0 or newer.*found '18\.19\.0'" }
+        'an incomplete folder' = @{ node = $saved.CLAUDE_FACTORY_NODE; path = $basePath; root = $incomplete; pattern = 'console files are missing.*MANIFEST\.json.*does not build the interface' }
+        'only console/dist missing' = @{ node = $saved.CLAUDE_FACTORY_NODE; path = $basePath; root = $noDist; pattern = "console files are missing from '[^']+': console/dist/[^,]+(, console/dist/[^,]+)*\. Use" }
+        'an elevated session' = @{ node = $saved.CLAUDE_FACTORY_NODE; path = $basePath; root = $PluginRoot; elevated = $true; pattern = "must not run elevated.*only 'factory console install --port N' may ever run elevated" }
+        'a busy port' = @{ node = $saved.CLAUDE_FACTORY_NODE; path = $basePath; root = $PluginRoot; options = @('--port', [string]$busyPort); pattern = "Port $busyPort is in use" }
     }
     $busy = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $busyPort)
     $busy.Start()
@@ -84,8 +87,9 @@ try {
         $env:CLAUDE_FACTORY_NODE = $case.Value.node
         $env:PATH = $case.Value.path
         $script:elevated = [bool]$case.Value['elevated']
-        try { $message = Get-SetupFailure { Invoke-Setup -Options @($case.Value['options'] | Where-Object { $_ }) -Root $case.Value.root } }
-        finally { $env:PATH = $saved.PATH; $env:CLAUDE_FACTORY_NODE = $saved.CLAUDE_FACTORY_NODE; $script:elevated = $false }
+        # Under the strictest mode an empty lookup must not turn into an index error.
+        try { $message = Get-SetupFailure { Set-StrictMode -Version Latest; Invoke-Setup -Options @($case.Value['options'] | Where-Object { $_ }) -Root $case.Value.root } }
+        finally { $env:PATH = $basePath; $env:CLAUDE_FACTORY_NODE = $saved.CLAUDE_FACTORY_NODE; $script:elevated = $false }
         Assert-Setup ($message -match $case.Value.pattern -and $message -match 'Nothing was changed\.') "$($case.Key) fails clearly: $message"
         Assert-Setup ($script:registrations -eq 0 -and -not (Test-Path -LiteralPath $paths.directory)) "$($case.Key) registers no task and writes no console file"
     }
@@ -98,6 +102,7 @@ try {
     Assert-Setup ($script:registrations -eq 1 -and $task.Principal.RunLevel -eq 'Limited' -and $task.Actions[0].Arguments -match " $port$") 'a fresh install registers one limited logon task on the port'
     Assert-Setup ($status.state -eq 'running' -and $status.healthy -and $status.port -eq $port) 'a fresh install starts the console'
     Assert-Setup ($fresh -match 'Autostart installed' -and $fresh -match 'Console started\.' -and $fresh -match 'Tailscale: not configured') "fresh install output: $fresh"
+    Assert-Setup ($fresh -match "Note: 'factory' on PATH is not this folder") "a factory missing from PATH is noted: $fresh"
     Assert-Setup ($fresh.Contains('factory console tailscale set <owner-login> <machine>.<tailnet>.ts.net') -and $fresh.Contains('factory console tailscale command') -and
         $fresh.Contains("factory console status   shows 'Funnel: off' and 'Phone access: ready'") -and $fresh -match 'not through an AI agent') 'the next Tailscale steps are printed'
     Assert-Setup ($fresh -notmatch 'tailscale serve --bg|tailscale funnel --') 'setup prints no serve command'

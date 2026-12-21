@@ -80,7 +80,8 @@ function Test-FactoryConsoleSetupPrerequisites {
         if (-not [IO.File]::Exists($env:CLAUDE_FACTORY_NODE)) { throw "Node.js $minimum or newer is required for the console; CLAUDE_FACTORY_NODE names a missing file. $advice" }
         $env:CLAUDE_FACTORY_NODE
     } else {
-        @(Get-Command node -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object Source)[0]
+        # First match only; an empty result is $null, not an index error under strict mode.
+        Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
     }
     if (-not $node) { throw "Node.js $minimum or newer is required for the console; 'node' was not found on PATH. $advice" }
     try { $versionText = ((& $node --version) | Out-String).Trim() } catch { $versionText = '' }
@@ -187,7 +188,7 @@ function Invoke-FactoryConsoleSetup {
     }
     $status = Get-FactoryConsoleStatus
     $status.autostart = Get-FactoryConsoleAutostart
-    $onPath = @(Get-Command factory.ps1 -CommandType ExternalScript -ErrorAction SilentlyContinue | ForEach-Object Source)[0]
+    $onPath = Get-Command factory.ps1 -CommandType ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
     return [ordered]@{
         schemaVersion = 1; pluginRoot = $PluginRoot; node = $prerequisites.node; nodeVersion = $prerequisites.nodeVersion
         autostart = $autostart; console = [ordered]@{ action = $action; reason = $reason }
