@@ -331,6 +331,22 @@ Failed/interrupted jobs never retry themselves. Retry requires an available
 attempt budget; a running reservation excludes other repair jobs across projects.
 When no event is queued, no model is called. No Runtime directory is cleaned.
 
+If a reviewed installation stopped at the **initial** clean-main check, inspect
+`factory incident status ID`. The failed installation has an empty worktree
+and `failureStage: initial-checkout`. Older records can qualify without the
+stage when they contain the same checkout failure and an explicitly empty
+worktree. Restore clean Factory `main`, then run `factory incident retry ID`.
+This command retries installation immediately under the current policy,
+including any configured automatic push. It needs automatic installation
+enabled and an unused repair attempt.
+
+The controller rechecks the approved attempt, patch, candidate worktree and
+every reporting origin's review. It retains the prior failure in
+`installationHistory`, runs installation checks in isolation and keeps the
+same repair attempt and hash. No model is called. A conflicting patch, missing
+approval or unsuitable checkout blocks the retry without spending an attempt.
+The same checkout error after integration began still requires inspection.
+
 If a reviewed patch applies cleanly but an independent edit to the same file
 changes its final content, installation stops before updating main. Inspect
 `factory incident status ID`. With `installation.stalePath` and an attempt left,

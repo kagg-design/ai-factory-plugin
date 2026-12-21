@@ -50,15 +50,28 @@ if($Action -eq 'retry'){
     if(-not $Id){throw 'Incident retry requires an exact ID.'}
     $policy=Get-FactoryIncidentPolicy $incidentHome
     if($null -eq $policy){throw 'Incident handoff is disabled.'}
+    $checkoutRetry=$null
     $mutex=Enter-FactoryMutex $paths.mutex
     try{
         $path=Join-Path $paths.queue "$Id.json";$item=Read-FactoryJson $path
-        if(($item.status -notin @('failed','interrupted') -and -not ($item.status -eq 'needs-human' -and
-            (Get-FactoryNestedValue (Get-FactoryNestedValue $item 'installation') 'stalePath'))) -or
-            [int]$item.attempts -ge [int]$policy.maxAttempts){throw 'Only an inspected failed, interrupted or stale-base attempt within the configured budget may be retried.'}
-        if($item.status -eq 'needs-human'){Reset-FactoryIncidentForNewBase $item $policy}
-        $item.status='queued';Write-FactoryJsonAtomic $path $item
+        if([int]$item.attempts -ge [int]$policy.maxAttempts){throw 'Incident retry budget exhausted.'}
+        if($item.status -eq 'needs-human' -and (Test-FactoryIncidentCheckoutFailure $item)){
+            $checkoutRetry=$item
+        }else{
+            if($item.status -eq 'needs-human' -and (Get-FactoryNestedValue (Get-FactoryNestedValue $item 'installation') 'stalePath')){
+                Reset-FactoryIncidentForNewBase $item $policy
+            }elseif($item.status -notin @('failed','interrupted')){
+                throw 'Retry requires a failed or interrupted repair, an initial checkout failure or a stale base.'
+            }
+            $item.status='queued';Write-FactoryJsonAtomic $path $item
+        }
     }finally{Exit-FactoryMutex $mutex}
+    if($checkoutRetry){
+        # Installation locks the installer before the queue. Never invert that order
+        # or expose a ready-for-review record between the two acquisitions.
+        Install-FactoryIncidentCandidate $incidentHome $Id -CheckoutRetry $checkoutRetry | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10
+        return
+    }
     Start-FactoryIncidentService $incidentHome
     return
 }

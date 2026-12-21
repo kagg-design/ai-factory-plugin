@@ -363,13 +363,77 @@ function Assert-FactoryIncidentCandidateIntegrity {
     if($candidateDiff.exitCode -or (Get-FactoryTextSha256 ($candidateDiff.stdout+"`n")) -cne [string]$Item.result.patchHash){throw 'Candidate worktree no longer matches its immutable patch.'}
 }
 
+$script:FactoryIncidentCleanMainError='Automatic installation requires a clean Factory main checkout.'
+
 function Get-FactoryIncidentCleanMain {
     param([string]$Repository)
     $branch=Invoke-FactoryNativeProcess git @('-C',$Repository,'branch','--show-current') -TimeoutSeconds 30
     $status=Invoke-FactoryNativeProcess git @('-C',$Repository,'status','--porcelain=v1','--untracked-files=all') -TimeoutSeconds 30
     $head=Invoke-FactoryNativeProcess git @('-C',$Repository,'rev-parse','HEAD') -TimeoutSeconds 30
-    if($branch.exitCode -or $branch.stdout -cne 'main' -or $status.exitCode -or $status.stdout.Trim() -or $head.exitCode -or $head.stdout -cnotmatch '^[a-f0-9]{40}$'){throw 'Automatic installation requires a clean Factory main checkout.'}
+    if($branch.exitCode -or $branch.stdout -cne 'main' -or $status.exitCode -or $status.stdout.Trim() -or $head.exitCode -or $head.stdout -cnotmatch '^[a-f0-9]{40}$'){throw $script:FactoryIncidentCleanMainError}
     return $head.stdout
+}
+
+function Test-FactoryIncidentCheckoutFailure {
+    param($Item)
+    $failure=Get-FactoryNestedValue $Item 'installation'
+    # Older receipts have no stage. Only the first check records an explicitly
+    # empty worktree. The last check can produce the very same error message.
+    return ($Item.status -ceq 'needs-human' -and $null -ne $failure -and
+        (Get-FactoryNestedValue $failure 'status') -ceq 'failed' -and $failure.PSObject.Properties['worktree'] -and
+        $failure.worktree -is [string] -and $failure.worktree.Length -eq 0 -and
+        -not $failure.PSObject.Properties['stalePath'] -and
+        (-not $failure.PSObject.Properties['failureStage'] -or $failure.failureStage -ceq 'initial-checkout') -and
+        (Get-FactoryNestedValue $failure 'error') -ceq $script:FactoryIncidentCleanMainError -and
+        (Get-FactoryNestedValue $Item 'error') -ceq "Automatic installation requires inspection: $($failure.error)")
+}
+
+function Assert-FactoryIncidentCheckoutRetry {
+    # Called inside the install and queue locks before replacing the failure record.
+    param($Item,$Policy,$Requested)
+    $failed=$Item.installation
+    $reviewRequest=Get-FactoryNestedValue $Item 'reviewRequest'
+    if(-not (Test-FactoryIncidentCheckoutFailure $Item) -or
+        [int]$Item.attempts -lt 1 -or [int]$Item.attempts -ge [int]$Policy.maxAttempts -or
+        $Item.attemptId -cnotmatch '^[a-f0-9]{32}$' -or $Item.result.patchHash -cnotmatch '^[a-f0-9]{64}$' -or
+        $Item.attemptId -cne $Requested.attemptId -or $Item.result.patchHash -cne $Requested.result.patchHash -or
+        $failed.failedAt -cne $Requested.installation.failedAt -or
+        $failed.attemptId -cne $Item.attemptId -or $failed.patchHash -cne $Item.result.patchHash -or
+        ($reviewRequest -and ($reviewRequest.attemptId -cne $Item.attemptId -or $reviewRequest.patchHash -cne $Item.result.patchHash)) -or
+        ($Item.result.PSObject.Properties['status'] -and $Item.result.status -cne 'ready-for-review') -or
+        $Item.result.installed -isnot [bool] -or $Item.result.installed -or -not $Item.result.validation -or
+        @($Item.result.validation | Where-Object { $_.status -cne 'passed' }).Count){
+        throw 'Checkout retry requires the original validated attempt and an available repair budget.'
+    }
+    if(-not $Item.origins -or @($Item.reviews).Count -ne @($Item.origins).Count){
+        throw 'Checkout retry requires a current approval from every reporting origin.'
+    }
+    foreach($origin in $Item.origins){
+        $matching=@($Item.reviews | Where-Object {
+            $_.projectKey -ceq $origin.projectKey -and (Test-FactorySamePath $_.repository $origin.repository) -and
+            $_.verdict -ceq 'approved' -and $_.attemptId -ceq $Item.attemptId -and $_.patchHash -ceq $Item.result.patchHash
+        })
+        if($matching.Count -ne 1){throw 'Checkout retry requires a current approval from every reporting origin.'}
+    }
+    $source=$Policy.sourceRepository
+    $head=Get-FactoryIncidentRetryHead $Item $source
+    if($head -cne $Item.baseCommit){
+        $check=Invoke-FactoryNativeProcess git @('-C',$source,'apply','--cached','--check',$Item.result.patchPath) -TimeoutSeconds 60
+        if($check.exitCode){throw 'Candidate patch conflicts with current Factory main.'}
+    }
+}
+
+function Get-FactoryIncidentRetryHead {
+    param($Item,[string]$Source)
+    Assert-FactoryIncidentCandidateIntegrity $Item
+    $base=Invoke-FactoryNativeProcess git @('-C',$Item.worktree,'rev-parse','HEAD') -TimeoutSeconds 30
+    if($base.exitCode -or $base.stdout -cne $Item.baseCommit){throw 'Reviewed candidate base has changed.'}
+    $head=Get-FactoryIncidentCleanMain $Source
+    if($head -cne $Item.baseCommit){
+        $ancestor=Invoke-FactoryNativeProcess git @('-C',$Source,'merge-base','--is-ancestor',$Item.baseCommit,$head) -TimeoutSeconds 30
+        if($ancestor.exitCode){throw 'Factory main no longer contains the reviewed candidate base.'}
+    }
+    return $head
 }
 
 function Reset-FactoryIncidentForNewBase {
@@ -381,14 +445,10 @@ function Reset-FactoryIncidentForNewBase {
         -not (Test-FactorySamePath $Item.sourceRepository $Policy.sourceRepository)){
         throw 'Stale installation does not match the reviewed attempt.'
     }
-    Assert-FactoryIncidentCandidateIntegrity $Item
-    $originalHead=Invoke-FactoryNativeProcess git @('-C',$Item.worktree,'rev-parse','HEAD') -TimeoutSeconds 30
-    if($originalHead.exitCode -or $originalHead.stdout -cne $Item.baseCommit){throw 'Reviewed candidate base has changed.'}
     $source=$Policy.sourceRepository
-    $head=Get-FactoryIncidentCleanMain $source
-    $ancestor=Invoke-FactoryNativeProcess git @('-C',$source,'merge-base','--is-ancestor',$Item.baseCommit,$head) -TimeoutSeconds 30
+    $head=Get-FactoryIncidentRetryHead $Item $source
     $changed=Invoke-FactoryNativeProcess git (@('-C',$source,'diff','--name-only','--no-renames',$Item.baseCommit,$head,'--')+@($Item.result.changedFiles)) -TimeoutSeconds 30
-    if($ancestor.exitCode -or $changed.exitCode -or ($changed.stdout -split '\r?\n') -cnotcontains $installation.stalePath){
+    if($changed.exitCode -or ($changed.stdout -split '\r?\n') -cnotcontains $installation.stalePath){
         throw 'Retry requires an advance of Factory main in the mismatched candidate path.'
     }
     $check=Invoke-FactoryNativeProcess git @('-C',$source,'apply','--cached','--check',$Item.result.patchPath) -TimeoutSeconds 60
@@ -1453,30 +1513,39 @@ function Submit-FactoryIncidentReview {
 }
 
 function Install-FactoryIncidentCandidate {
-    param([string]$RuntimeHome,[string]$Id)
-    $policy=Get-FactoryIncidentPolicy $RuntimeHome
-    if($null -eq $policy -or -not [bool](Get-FactoryNestedValue $policy 'autoInstall' $false)){throw 'Automatic incident installation is disabled.'}
+    param([string]$RuntimeHome,[string]$Id,$CheckoutRetry)
     $paths=Get-FactoryIncidentPaths $RuntimeHome
     $installMutex=Enter-FactoryMutex ($paths.mutex+'-install')
-    $item=$null;$installWorktree='';$stalePath=''
+    $item=$null;$installWorktree='';$stalePath='';$checkingCheckout=$false
     try{
+        $policy=Get-FactoryIncidentPolicy $RuntimeHome
+        if($null -eq $policy -or -not [bool](Get-FactoryNestedValue $policy 'autoInstall' $false)){throw 'Automatic incident installation is disabled.'}
         $queueMutex=Enter-FactoryMutex $paths.mutex
         try{
             $item=Read-FactoryJson (Join-Path $paths.queue "$Id.json")
             $required=@($item.origins|ForEach-Object {$_.projectKey}|Sort-Object -Unique)
             $approved=@((Get-FactoryNestedValue $item 'reviews' @())|Where-Object { $_.verdict -ceq 'approved' -and $_.attemptId -ceq $item.attemptId -and $_.patchHash -ceq $item.result.patchHash }|ForEach-Object {$_.projectKey}|Sort-Object -Unique)
-            if($item.status -ne 'ready-for-review' -or -not (Get-FactoryNestedValue $item 'reviewApprovedAt') -or @($required|Where-Object {$approved -cnotcontains $_}).Count){throw 'Candidate lacks current approval from every reporting origin.'}
+            $expectedStatus=if($CheckoutRetry){'needs-human'}else{'ready-for-review'}
+            if($item.id -cne $Id -or $item.status -cne $expectedStatus -or -not (Get-FactoryNestedValue $item 'reviewApprovedAt') -or
+                @($required|Where-Object {$approved -cnotcontains $_}).Count){throw 'Candidate lacks current approval from every reporting origin.'}
             if(-not (Test-FactorySamePath $item.sourceRepository $policy.sourceRepository)){throw 'Incident source differs from the current installation policy.'}
             $installation=Get-FactoryNestedValue $item 'installation'
             if([string](Get-FactoryNestedValue $installation 'status') -eq 'running' -and (Test-FactoryRecordedProcess $installation.runner)){return [pscustomobject]@{started=$false;busy=$true;id=$Id}}
-            if([string](Get-FactoryNestedValue $installation 'status') -eq 'failed'){throw 'A failed installation requires inspection before another attempt.'}
+            if($CheckoutRetry){
+                Assert-FactoryIncidentCheckoutRetry $item $policy $CheckoutRetry
+                Set-FactoryProperty $item 'installationHistory' @(@(Get-FactoryNestedValue $item 'installationHistory' @())+@($installation))
+                $item.status='ready-for-review'
+                $item.error=''
+            }elseif([string](Get-FactoryNestedValue $installation 'status') -eq 'failed'){throw 'A failed installation requires inspection before another attempt.'}
             Set-FactoryProperty $item 'installation' ([ordered]@{status='running';attemptId=$item.attemptId;patchHash=$item.result.patchHash;startedAt=(Get-FactoryUtcTimestamp);runner=[pscustomobject]@{pid=$PID;processStartTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')}})
             Write-FactoryJsonAtomic (Join-Path $paths.queue "$Id.json") $item
         }finally{Exit-FactoryMutex $queueMutex}
         try{
             $patch=[string]$item.result.patchPath
             Assert-FactoryIncidentCandidateIntegrity $item
+            $checkingCheckout=$true
             $sourceHead=Get-FactoryIncidentCleanMain $policy.sourceRepository
+            $checkingCheckout=$false
             # Keep Git's administrative path below Windows MAX_PATH even when
             # the shared runtime home itself is nested deeply.
             $installWorktree=Join-Path $paths.root ('worktrees/i-'+(Get-FactoryTextSha256 "$Id/$($item.attemptId)").Substring(0,24))
@@ -1565,6 +1634,9 @@ function Install-FactoryIncidentCandidate {
                 if($current.status -eq 'ready-for-review' -and $current.attemptId -ceq $item.attemptId){
                     $current.status='needs-human';$current.error="Automatic installation requires inspection: $failure"
                     $failedInstall=[pscustomobject][ordered]@{status='failed';attemptId=$item.attemptId;patchHash=$item.result.patchHash;worktree=$installWorktree;error=$failure;failedAt=(Get-FactoryUtcTimestamp)}
+                    if($checkingCheckout -and $failure -ceq $script:FactoryIncidentCleanMainError){
+                        Set-FactoryProperty $failedInstall 'failureStage' 'initial-checkout'
+                    }
                     if($stalePath -and [int]$current.attempts -lt [int]$policy.maxAttempts){
                         Set-FactoryProperty $failedInstall 'stalePath' $stalePath
                         $current.error+=" Inspect the main advance, then run factory incident retry $Id for a new validated candidate and fresh reviews."

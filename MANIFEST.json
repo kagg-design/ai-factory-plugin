@@ -73,6 +73,7 @@
     "tests/factory-incident-event-loop.tests.ps1",
     "tests/incident-ignored-report-install.tests.ps1",
     "tests/incident-auto-push.tests.ps1",
+    "tests/incident-checkout-retry.tests.ps1",
     "tests/incident-queue-recovery.tests.ps1",
     "tests/incident-stale-base.tests.ps1",
     "tests/factory-incident-notification-ack.tests.ps1",

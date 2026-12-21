@@ -2,6 +2,11 @@
 
 ## Unreleased — 4.0.0
 
+- Allow an explicit `factory incident retry ID` after a dirty checkout or a
+  different branch blocked installation before integration began. On clean
+  `main`, recheck the original candidate and all approvals, preserve the
+  failure record and run installation validation again.
+
 - Run the runtime suite as three isolated groups within the test runner's
   existing process limit. Select a group with `-Only runtime-orchestration`,
   `-Only runtime-worker` or `-Only runtime-publication`. Use `-Serial -Only runtime`
