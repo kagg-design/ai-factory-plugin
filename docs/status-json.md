@@ -59,10 +59,13 @@ files, the recorded task worktrees, and the repository next to the
 rule: `orchestrator.name` of the project's `config.json` when it is a string
 other than the old default `Claude Factory Orchestrator`; otherwise the
 repository folder name; otherwise `name`. The configured name is published as
-one line: control characters and line breaks become spaces, runs of spaces
-collapse, the ends are trimmed and it is cut to at most 64 characters. A name
-that is empty after that, and a missing or unreadable `config.json`, give the
-fallback title. `name` and `projectId` keep their
+one line: control characters, line breaks, the line and paragraph separators
+(U+2028, U+2029) and the bidirectional embeddings, overrides and isolates
+(U+202A-U+202E, U+2066-U+2069) become spaces, runs of spaces collapse, the ends
+are trimmed and it is cut to at most 64 characters. A name that is empty after
+that or has no letter, digit, symbol or punctuation left (for example only
+U+200B or U+FEFF), and a missing or unreadable `config.json`, give the fallback
+title. `name` and `projectId` keep their
 meaning, so readers that do not know `title` are unaffected.
 
 ## Old factory records
@@ -75,7 +78,13 @@ or dead scheduler, or an old state, never makes a record orphaned. A project
 with `ok: false` is never marked: its state could not be checked, so it stays a
 visible error, even when its repository is unknown: an entry is marked only
 after its whole read succeeds. The status only reports this; it never removes a
-record.
+record. To remove one, use `factory purge record <projectId>` (README, "Safe
+cleanup"): it previews first, refuses a record with a live process, needs
+`-AllCopies` when `machine.shadowedProjects` lists a copy of the same ID,
+`-Force` when any copy's state was written within the last 7 days (whatever its
+`orphanReason`: a repository on an unplugged drive reads as missing), and
+`-IncludePluginRuntime` for a copy in a home that `machine.pluginRuntimeHomes`
+lists.
 
 ## Schema version 1
 
@@ -99,7 +108,8 @@ ignore fields they do not know.
 | --- | --- | --- |
 | `pluginVersion` | string or null | Version from `MANIFEST.json`. |
 | `runtimeHomes` | array of strings | Runtime homes that were searched. |
-| `shadowedProjects` | array | `projectId`, `runtimeHome` and `shadowedBy` (the home that won) of each duplicate project key. |
+| `pluginRuntimeHomes` | array of strings | The runtime homes that lie in a plugin checkout (its `runtime/` folder), which the plugin repository protects. |
+| `shadowedProjects` | array | `projectId`, `runtimeHome` and `shadowedBy` (the home that won) of each duplicate project key, with `orphanReason` (`repository-unknown`, `repository-missing` or `null`, also when it cannot be read) and `stateWrittenAt` (UTC ISO 8601, `null` without a `state.json`) of that copy. |
 | `projectCount` | integer | Number of project entries, including errors. |
 | `errorCount` | integer | Entries with `ok: false`. |
 | `orphanedCount` | integer | Entries with `orphaned: true`. They are also counted in the other machine fields. |
@@ -111,6 +121,8 @@ ignore fields they do not know.
 
 Every entry has `projectId` (the runtime directory name), `name`, `title`
 (see [Titles](#titles)), `repositoryPath` (string or null), `runtimeHome`,
+`configRepo` (the `repo` of its `config.json` as one line, or null when it is
+empty, missing or unreadable),
 `orphaned` (boolean), `orphanReason` (`repository-unknown`,
 `repository-missing` or null; see [Old factory records](#old-factory-records)),
 `ok` and `error`. When `ok` is `false`, `error.message` explains the failure and
@@ -128,6 +140,7 @@ A readable project also has these fields:
 | `counts` | object | `unfinished`, `nativeRunnable`, `blocked`, `aiActions`, `humanDecisions`, `operatorItems`, `orchestratorItems`. |
 | `boardIntake` | object | The text status's `board intake` lines as data. `notice` (string or null): no working board intake, or an autopilot setting that refuses pickup. `failedPickups`: `count` of autopilot pickups that ended as `intake.failed` and were not added by hand since, `claimed` (how many of them have a board marker and nothing queued) and `latestTicketIds` (at most three Asana ticket ids, newest first; never ticket text). |
 | `tasks` | array | Every unfinished task (status other than `done`). |
+| `finishedTasks` | array | The newest 50 finished tasks, newest first: the done tasks of the ledger and the rows of the completed archive (`archive/completed-tasks.jsonl`, tasks cleaned up or rejected). Each has `taskId`, `title` (one line of at most 220 characters), `status` (`done` or `rejected`) and `finishedAt` (UTC time or null). A ledger task wins over an archive row of the same ID. An unreadable archive leaves the ledger's tasks. |
 | `operatorItems` | array | Attention events the operator decides, below. |
 | `orchestratorItems` | array | Attention events the AI orchestrator handles, below. |
 
@@ -258,7 +271,7 @@ events, such as a stopped scheduler or attention consumer, have no `taskId`.
   "generatedAt": "2026-12-17T15:25:22.1033541Z",
   "scope": "all",
   "machine": { "pluginVersion": "4.0.0", "runtimeHomes": ["C:\\FactoryRuntime", "C:\\src\\ai-factory-plugin\\runtime"],
-    "shadowedProjects": [], "projectCount": 2, "errorCount": 1, "orphanedCount": 0, "runningCount": 0, "idleCount": 1,
+    "pluginRuntimeHomes": ["C:\\src\\ai-factory-plugin\\runtime"], "shadowedProjects": [], "projectCount": 2, "errorCount": 1, "orphanedCount": 0, "runningCount": 0, "idleCount": 1,
     "activeWorkers": 0, "operatorItems": 1, "orchestratorItems": 0 },
   "projects": [
     { "projectId": "example-0a1b2c3d", "name": "example", "title": "Example", "repositoryPath": "C:\\src\\example",

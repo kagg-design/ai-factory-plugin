@@ -37,6 +37,7 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "codex-orchestrator.ps1")
 . (Join-Path $PSScriptRoot "publication-ci.ps1")
 . (Join-Path $PSScriptRoot "factory-status-json.ps1")
+. (Join-Path $PSScriptRoot 'factory-record-purge.ps1')
 . (Join-Path $PSScriptRoot 'session-transcripts.ps1')
 . (Join-Path $PSScriptRoot 'console-control.ps1')
 . (Join-Path $PSScriptRoot 'console-autostart.ps1')
@@ -2223,6 +2224,7 @@ function Write-CliHelp {
             "  factory wait [timeout-seconds]",
             "  factory pause|resume|stop",
             "  factory purge [-Yes] [-Force]",
+            "  factory purge record <project-id> [-AllCopies] [-Force] [-IncludePluginRuntime] [-ExpectedFolder <folder>]... [-Yes] [--json]  (old factory record without a repository)",
             "  factory help [command]",
             "",
             "Orchestrator native shell mode (Claude or Codex):",
@@ -2545,8 +2547,16 @@ function Write-CliHelp {
         "purge" {
             @(
                 "factory purge [-Yes] [-Force]",
+                "factory purge record <project-id> [-AllCopies] [-Force] [-IncludePluginRuntime] [-ExpectedFolder <folder>]... [-Yes] [--json]",
                 "Previews removal of this project's entire private runtime and all factory worktrees.",
-                "-Yes performs guarded cleanup; -Force additionally permits dirty/unpublished worktree loss."
+                "-Yes performs guarded cleanup; -Force additionally permits dirty/unpublished worktree loss.",
+                "purge record removes, from any folder, the runtime folder of one old factory record whose repository is unknown or gone",
+                "(orphaned in factory status --json). It refuses a live factory, an unreadable one and one with a live process,",
+                "and records the removal in <runtime home>\removed-records.jsonl. Without -Yes it only previews.",
+                "A record with copies in more than one runtime home needs -AllCopies, which removes every copy only when each is old and idle.",
+                "One whose state was written within 7 days needs -Force: an unknown repository, or one on an unplugged drive, does not prove it is old.",
+                "A copy in a plugin checkout's runtime folder needs -IncludePluginRuntime. A task that is starting, planning or running refuses it.",
+                "-ExpectedFolder, once per folder, refuses unless the folders that would go are exactly those folders."
             ) | Write-Output
         }
         { $_ -in @("tick", "pause", "resume", "stop") } {
@@ -2816,6 +2826,28 @@ if ($normalizedCommand -eq 'question') {
         default { throw 'Use: factory help question' }
     }
     & (Join-Path $PSScriptRoot 'question-record.ps1') @questionArgs
+    exit 0
+}
+if ($normalizedCommand -eq 'purge' -and $Target -ieq 'record') {
+    # Machine-wide: an old record has no repository to take a project context from.
+    $recordUsage = 'Use: factory purge record <project-id> [-AllCopies] [-Force] [-IncludePluginRuntime] [-ExpectedFolder <folder>]... [-Yes] [--json]'
+    $recordJson = $false; $recordAllCopies = $false; $recordPluginRuntime = $false
+    $recordFolders = [Collections.Generic.List[string]]::new()
+    $recordIds = [Collections.Generic.List[string]]::new()
+    for ($index = 0; $index -lt $remainingValues.Count; $index++) {
+        $value = [string]$remainingValues[$index]
+        if ($value -ceq '--json') { $recordJson = $true }
+        elseif ($value -ieq '-AllCopies' -or $value -ceq '--all-copies') { $recordAllCopies = $true }
+        elseif ($value -ieq '-IncludePluginRuntime' -or $value -ceq '--include-plugin-runtime') { $recordPluginRuntime = $true }
+        elseif ($value -ieq '-ExpectedFolder' -or $value -ceq '--expected-folder') {
+            if ($index + 1 -ge $remainingValues.Count -or -not [string]$remainingValues[$index + 1]) { throw $recordUsage }
+            $recordFolders.Add([string]$remainingValues[++$index])
+        } else { $recordIds.Add($value) }
+    }
+    if ($recordIds.Count -ne 1 -or $recordIds[0].StartsWith('-') -or $Keep -or $startOptionsUsed -or $fileOptionUsed) { throw $recordUsage }
+    $recordActor = if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { 'orchestrator' } else { 'operator' }
+    Invoke-FactoryRecordPurge -PluginRoot $pluginRoot -ProjectId ([string]$recordIds[0]) -Confirm:([bool]$Yes) -Json:$recordJson -Actor $recordActor `
+        -AllCopies:$recordAllCopies -Force:([bool]$Force) -IncludePluginRuntime:$recordPluginRuntime -ExpectedFolder $recordFolders.ToArray() | Write-Output
     exit 0
 }
 $context = Get-CliContext

@@ -6,7 +6,8 @@ report, holds no factory lock, writes no factory state itself and is not
 needed by any factory or scheduler. Stopping it, or a crash, changes nothing
 for them. Its only writes are existing operator commands run for the operator
 from the inbox: `factory question answer`, `factory go` and
-`factory reject -Keep` ([Inbox](#inbox)), and only from a browser page paired
+`factory reject -Keep` ([Inbox](#inbox)), and from the overview
+`factory purge record` for an old factory record, and only from a browser page paired
 with `factory console pair` ([Writes and pairing](#writes-and-pairing)).
 
 It has the service, its API and live stream, the factories overview,
@@ -172,9 +173,13 @@ reconciliation read that takes over 2 minutes is ended.
 Every value from a request reaches the factory CLI as one `-Name:value`
 argument (`-Target:<task-id>`, `-Repository:<path>`), which `pwsh -File`
 binds as that parameter's value even when it starts with `-`. Before that,
-the API accepts only task IDs matching `^[A-Za-z0-9][A-Za-z0-9._-]*$` (at
-most 128 characters) and starts nothing for a task the status document does
-not list.
+the API accepts only task IDs in the forms Factory stores, matching
+`^(?:(?:local|incident|github|asana):)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`: a
+source ID such as `9221713007953041`, or the name of a native adapter, one
+colon and the adapter's ID, such as `local:20260913-153041-6d37f6b0` or
+`incident:<id>`. Anything else is
+refused with 400 (`task-id`) on every route and write, and nothing is started
+for a task the factory does not know.
 
 The writes and the free text in them follow the same rule. A record ID must
 match `^qr-[0-9a-f]{16}$`, an answer choice is `yes`, `no` or `other`, and the
@@ -313,8 +318,8 @@ All routes answer JSON with `Cache-Control: no-store`. Errors have the form
 | `GET /api/factories` | `{ fetchedAt, stale, error, document, lastEvents }`: the status document of every factory, or `null` with an error. `lastEvents` maps the `projectId` of each factory whose event log the service has already read to its newest event, or `null` for an empty log; this request reads no event log itself. |
 | `GET /api/factories/<projectId>` | `{ status, project, events, history }`. `events` has `complete`, `passes`, `gaps`, `error`, `count`, `lastSeq`, `readAt`, `replayedStatuses` and the 50 most recent events. `history` has one entry per task of the event log, newest activity first, at most 100: `taskId`, `status` (replayed from its `task.*` events, `removed` after `task.removed`), `lastType`, `firstAt`, `lastAt`, `lastSeq`, `count`. 404 when the factory is not in the status document. |
 | `GET /api/factories/<projectId>/tasks/<taskId>/events` | `events`, `complete`, `passes`, `error`, `replayedStatus`, `projectComplete`, `projectGaps`, `gapsInTaskRange`. |
-| `GET /api/factories/<projectId>/tasks/<taskId>/conversation?offset=0&limit=100` | `{ conversation, anchor, problems, notices, reconcile, error }`. `conversation` is the `factory sessions` document; `limit` is 1-1000 and `offset` 0-2147483647. 404 when the task is not in the status document. Instead of `offset`, at most one of: `anchor=<anchor>` (1-300 characters), `session=<sessionId>[&at=<time>]` (an event's session: its last message at or before the time, else its first; `at` is ISO 8601 with seconds and a zone, such as `2026-12-01T10:00:00Z`) or `tail=1` (the last page). With `anchor` or `session` the answer is the page that holds the message, aligned to `limit`, and `anchor` is `{ anchor or session/at, found, message }`; a message that is not found opens the first page. When the whole conversation cannot be read, the first page is read instead and `anchor` also has `error`. |
-| `GET /api/factories/<projectId>/search?q=<text>[&taskId=<id>][&offset=0][&limit=20]` | `{ query, taskId, results, paging, tasks, complete, error }`. `q` is 1-200 characters, matched as literal text, case-insensitively, in message text and tool step summaries; it is never a pattern. Without `taskId`, every task the status document lists is searched. `limit` is 1-100 and `offset` 0-100000. Each result has `taskId`, `sessionId`, `anchor`, `role`, `sessionRole`, `timestamp`, `field` (`text` or `tool`) and a one-line `snippet` of about 120 characters around the match. `tasks` gives each task's `state` (`searched`, `pending` or `error`), message count, `truncated` and match count. 404 for an unknown factory or a `taskId` it does not list. |
+| `GET /api/factories/<projectId>/tasks/<taskId>/conversation?offset=0&limit=100` | `{ conversation, anchor, problems, notices, reconcile, error }`. `conversation` is the `factory sessions` document; `limit` is 1-1000 and `offset` 0-2147483647. 404 when the factory does not know the task: it opens any task of the status document, one of its `finishedTasks` or a task its event log names, so the conversation of a finished task opens too. Instead of `offset`, at most one of: `anchor=<anchor>` (1-300 characters), `session=<sessionId>[&at=<time>]` (an event's session: its last message at or before the time, else its first; `at` is ISO 8601 with seconds and a zone, such as `2026-12-01T10:00:00Z`) or `tail=1` (the last page). With `anchor` or `session` the answer is the page that holds the message, aligned to `limit`, and `anchor` is `{ anchor or session/at, found, message }`; a message that is not found opens the first page. When the whole conversation cannot be read, the first page is read instead and `anchor` also has `error`. |
+| `GET /api/factories/<projectId>/search?q=<text>[&taskId=<id>][&offset=0][&limit=20]` | `{ query, taskId, results, paging, tasks, complete, error }`. `q` is 1-200 characters, matched as literal text, case-insensitively, in message text and tool step summaries; it is never a pattern. Without `taskId`, every unfinished task the status document lists and its 10 most recently finished tasks (`finishedTasks`) are searched; with it, any task the factory knows. `limit` is 1-100 and `offset` 0-100000. Each result has `taskId`, `sessionId`, `anchor`, `role`, `sessionRole`, `timestamp`, `field` (`text` or `tool`) and a one-line `snippet` of about 120 characters around the match. `tasks` names every task searched, with its `title`, `finished` (true for a finished task), `state` (`searched`, `pending` or `error`), message count, `truncated` and match count. 404 for an unknown factory or a `taskId` it does not know. |
 | `GET /api/metrics?weeks=8` | `{ status, scope: "all", projectId: null, report, error }`: the weekly report of every factory in the status document and their total ([FACTORY-METRICS.md](FACTORY-METRICS.md)). `weeks` is 1-26. `report` is `null` with `error.kind = "metrics-read"` when the bridge failed, and `null` without an error when the status document itself is unusable (see `status.error`). |
 | `GET /api/factories/<projectId>/metrics?weeks=8` | The same for one factory (`scope: "factory"`). 404 when the factory is not in the status document. |
 | `GET /api/inbox` | `{ generatedAt, status, groups, problems, counts }`, below. |
@@ -322,6 +327,8 @@ All routes answer JSON with `Cache-Control: no-store`. Errors have the form
 | `GET /api/factories/<projectId>/tasks/<taskId>/decision` | `{ version, details, error }` with `planSummary`, `planApproach`, `review`, `reviewSummary`, `myCall`, `risks` and `rollback` of a task waiting for GO or MY CALL; 404 for any other task. |
 | `POST /api/factories/<projectId>/questions/<recordId>/answer` | Answers an open record; see [Inbox](#inbox). Paired page only. |
 | `POST /api/factories/<projectId>/tasks/<taskId>/decision` | GO or reject for a task waiting for GO or MY CALL. Paired page only. |
+| `GET /api/factories/<projectId>/tasks/<taskId>/details` | `{ version, details, error }` with `state`, `reason`, `branch`, `commit`, `worktree`, `review`, `reviewSummary` and `reviewFailed` from `factory inspect -NoReconcile`, read once per status of the task; 404 for a task the factory does not know. |
+| `POST /api/factories/<projectId>/remove-record` | `{ folder, copies?, force?, pluginRuntimeFolders? }`: runs `factory purge record <projectId> -ExpectedFolder <folder>... [-AllCopies] [-Force] [-IncludePluginRuntime] -Yes --json`, one `-ExpectedFolder` per folder, for an old factory record (`orphaned: true`) after reading the status again. `folder` must be its runtime folder and `copies` every folder of its ID (its own, then each copy in `machine.shadowedProjects`) exactly as the overview showed them; with more than one the command runs with `-AllCopies` (409 `changed` otherwise, 409 `not-orphaned` for any other factory). When any copy was written within 7 days (its `stateWrittenAt`, whatever the orphan reason) it needs `force: true`, sent only after the confirmation showed that warning (409 `recent`), and runs with `-Force`. Every copy in a home of `machine.pluginRuntimeHomes` must be named in `pluginRuntimeFolders`, sent only after a second confirmation named those folders (409 `plugin-runtime`), and runs with `-IncludePluginRuntime`. The command itself refuses a record with a live process or a folder set that changed (409 `cli`). Paired page on this computer only: 403 `local-only` for the phone. |
 | `POST /api/console/pairing` | Used by `factory console pair`: `{ code, expiresAt, ttlSeconds, url }`. Needs the `X-Console-Token` header from `console.json` and refuses a request with `Origin` or `Sec-Fetch-Site`. |
 | `POST /api/console/pair` | `{ code }` from the console page: sets the paired cookie and returns `{ paired, writeToken, instanceId }`, the only answer that carries the write token; 403 `pairing` for a used, expired, replaced or unknown code. |
 | `POST /api/console/session` | `{ paired, instanceId }` when the paired cookie and its `X-Console-Write-Token` still pair the page; 401 `unpaired` or 403 `token` otherwise. Never returns the token. |
@@ -364,6 +371,17 @@ answers, and `answeredBefore` with the earlier answer when present. A group
 names its factory by the status title. A factory whose questions cannot be
 read, including one without a repository path, is listed as a problem; an old
 factory record (`orphaned: true`) is neither listed nor a problem.
+
+Every other operator item of the status document (`operatorItems`: a review,
+a blocked or failed task, a merge gate, a handoff, a question without an open
+record, or a factory's own item without a task, such as an orchestrator
+attention item) is listed read-only in its task's group, or in the factory's
+group (`taskId: null`, key `<projectId>/`), with its type, reason and command,
+so everything the status counts as waiting on the operator is shown. A GO or
+MY CALL item is shown as its decision and a question item as its open records.
+`counts` is `{ records, questions, decisions, other, waiting }`: `waiting` is
+`records + decisions + other`, exactly the entries listed, and the header's
+Inbox badge shows it.
 
 - **Answers.** Each question takes Yes, No or Other with text, and the record
   takes an optional overall note. Nothing is preselected: the console never
@@ -614,38 +632,77 @@ the header, and is set before the first paint.
   two differ, such as "Payments · billing-service". Inbox groups and problems
   carry it as `factoryName`, metrics factories as `name`. The conversation's
   back link names the title alone. URLs keep the `projectId`.
-- **Overview** (`#/`): one card per factory with `running` or `idle`, paused,
-  the scheduler health and phrase, active workers and capacity, the count of
-  items waiting for the operator with their types (`counts.operatorItems` and
-  `operatorItems[].type` of the status document), AI actions and the newest
+- **Overview** (`#/`): one card per factory, the ones that need a look first:
+  factories waiting on the operator or with a problem (unreadable, a failing
+  or stale scheduler, a dead one with runnable work), then those with work in
+  progress or AI actions, then idle ones, by title within each group
+  (`byNeed` in `console/ui/src/factories.js`). Each card has `running` or `idle`, paused,
+  the scheduler health and phrase, active workers and capacity, how much waits
+  for the operator: the number of rows its factory screen's "Waiting for you"
+  section shows, with the items by type (`operatorItems[].type` of the status
+  document), "AI or CI": the number of rows of its factory screen's AI
+  section, and the newest
   event of its log (`lastEvents` of `/api/factories`, then `lastEvent` of each
-  `events` message; the overview reads no factory on its own). A factory
+  `events` message; the overview reads no factory on its own), its type as
+  words ("Task baseline") and its task by title with the ID beside it. A
+  scheduler whose health is `dead` while nothing is runnable
+  (`actionRequired` false and no `counts.nativeRunnable`) keeps its phrase but
+  shows a grey "stopped, nothing to do" badge; red stays for a dead scheduler
+  with runnable work. A factory
   that cannot be read is a red card with its error. A card opens the factory
   screen. Old factory records (`orphaned: true`) get no card and are not
-  counted in the machine figures; a line says how many are left out, and a
-  click on it lists each one read-only with its title, `projectId` and
-  reason, so a factory taken for an old record by mistake can still be
-  found.
+  counted in the machine figures; a line below the cards says how many are left out, and a
+  click on it lists each one with its title, `projectId`, runtime folder,
+  runtime home, configured repo (`configRepo`), recorded repository, when its
+  state was last written and the reason, so a factory taken for an old record
+  by mistake can still be found, and the PowerShell commands that preview and
+  remove it (`factory purge record <projectId>`, then with `-Yes`). On this
+  computer's paired page each one also has a Remove button; its confirmation
+  names every folder (each copy of the ID in another runtime home goes too,
+  with `-AllCopies`) and, for each copy whose state was written within 7 days,
+  that time and why it may still be a live factory (`-Force`); a copy in a
+  plugin checkout's `runtime/` folder gets a second confirmation naming that
+  folder (`-IncludePluginRuntime`); the console runs the same command through
+  `POST /api/factories/<projectId>/remove-record`. The phone never gets it.
 - **Factory screen** (`#/factory/<projectId>`): status, freshness, the event
   log read state and the tasks in groups: waiting for you (with what each
   waits on), running (with stage), in progress with an AI action or CI (with
-  its reason), queued, parked (`held`, `rejected`) and the recent done,
-  removed and failed tasks, newest first. A task whose owner is the operator
+  its reason and command), failed, queued, parked (`held`, `rejected`) and the
+  recently finished tasks (done, removed, and failed ones only the event log
+  names), newest first. A task whose owner is the operator
   waits for you, one whose owner is `orchestrator` or `ci` is an AI action
-  (blocked, a review without reviewer, PR checks), and a failed task the
-  operator does not own is finished. The finished group keeps every task the
-  status document still lists and the 10 newest from the event log. Done
-  tasks are not in the status document, so they come from `history`. A task
-  event newer than the status document wins: a task the status read has not
-  caught up with is shown from its events and marked so, and a task finished
-  since moves to the finished group. Each task
+  (blocked, a review without reviewer, PR checks). The AI section also has a
+  row for every orchestrator item (`orchestratorItems`) whose task is not
+  there, such as a factory item without a task or the item of a failed or
+  running task, with its reason and command. A failed task the ledger still
+  holds and the operator does not own is in Failed, never among the finished
+  ones, with its reason (`reason`, else its item's reason or `stateText`) and
+  what to do (`nextAction`, else its item's command, else `factory inspect`).
+  The finished group keeps the 10 newest from the event log. Done
+  tasks are not in the status document's task list, so they come from
+  `history` and are named by its `finishedTasks`, which also adds finished
+  tasks the event log read does not name. A task event newer than the status
+  document wins: an unfinished task the status read has not caught up with is
+  shown from its events and marked so, and a task finished since moves to the
+  finished group without that mark. Each task
   shows its age and the time since its last change, and links to its
-  questions (`#/inbox?task=<projectId>/<taskId>`) and its conversation
-  (`#/factory/<projectId>/task/<taskId>/conversation`), which opens at the
-  latest message. Expanded, it shows its event history with the gaps of the
-  log inside its range; an event with a session links to the conversation at
-  that session. Above the groups, a search covers the conversations of the
-  tasks the status document lists. Its Metrics button opens the factory's
+  conversation and, when the inbox holds something of it, to its inbox entry
+  (`#/inbox?task=<projectId>/<taskId>`): "Questions (N)" with its open
+  questions, else "Decision in the inbox" or "In the inbox"; a task with
+  nothing there, such as a running one, has no inbox link. "Waiting for you"
+  has a row for every operator item: an item whose task is not listed there,
+  or a factory item without a task, is a row of its own with its reason and
+  command, and "Waiting on you" counts those rows. Its conversation
+  (`#/factory/<projectId>/task/<taskId>/conversation`) opens at the latest
+  message. A click on a task card expands it: its details (state, reason,
+  next command, and from `factory inspect -NoReconcile` through
+  `/api/factories/<projectId>/tasks/<taskId>/details` its commit, branch,
+  worktree and review verdict, read once per status of the task and only for
+  a task the factory knows), then its event history by event label and local
+  time with the gaps of the log inside its range; an event with a session
+  links to the conversation at that session. Above the groups, a search covers the conversations of the
+  unfinished tasks and the 10 most recently finished ones, and lists the tasks
+  it searched. Its Metrics button opens the factory's
   weeks. A direct link to an old factory record, or to the conversation of
   one of its tasks, shows only a notice that it is an old record without a
   repository, with the reason, and a link back to the overview, instead of a
@@ -662,7 +719,16 @@ the header, and is set before the first paint.
   Earlier and later pages load as the reader scrolls. A found anchor is
   scrolled to and highlighted; an unknown one shows a notice and the page
   opens at the start. A search box searches the whole conversation, not only
-  the loaded pages. Session problems and notices are banners.
+  the loaded pages. Session problems and notices are banners. Text the agent
+  runtime injects into a user turn (`<system-reminder>`,
+  `<tools-used-before-summary>`, a local command's caveat and output) is
+  shown collapsed as injected system text, open when a search link points at
+  that message, and a turn of nothing else is labelled `system`, never
+  orchestrator, operator or user. A slash command the operator typed
+  (`command-name` and `command-args`) is shown as their text, for example
+  `/factory go 123`, labelled `operator`. An assistant turn that quotes such
+  tags is shown as written. A conversation that
+  cannot be read shows its error, says so in its header and offers no paging.
 - **Back link**: `from` is used only when it is an in-app hash route: it
   starts with `#/` and has no `//`, backslash, white space or control
   character, so it can name no scheme or host and is no open redirect.
@@ -670,7 +736,7 @@ the header, and is set before the first paint.
   to a question's message with `anchor` and `from=#/inbox...`; these
   parameter names are a contract (`paths.conversation` and `safeFrom` in
   `console/ui/src/routes.js`).
-- **Metrics** (`#/metrics`, `Metrics.jsx`): the fixed board baseline with its
+- **Metrics** (`#/metrics`, `Metrics.jsx`): the read time in local time, the fixed board baseline with its
   source and period, then the current UTC week in total and per factory:
   tasks done, creation and pickup to done, the operator wait by kind, the share
   done without operator input, failures and escaped defects (`not recorded`).

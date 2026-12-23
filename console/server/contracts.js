@@ -6,12 +6,18 @@ import path from 'node:path';
 
 export const STATUS_SCHEMA_VERSION = 1;
 
-// A task ID the console passes to the factory CLI. It never starts with '-',
-// so PowerShell can never read it as a parameter name.
-const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+// A task ID the console passes to the factory CLI, in the forms Factory
+// stores: a source ID ('9221713007953041') or an adapter name, a colon and the
+// adapter's ID ('local:20260913-153041-6d37f6b0', 'incident:<id>'):
+// enqueue-task.ps1 stores any <adapter>:<id>. The adapter name is 2 to 32
+// lower-case letters, digits and hyphens starting with a letter, so a drive
+// path such as c:foo is never one. It never starts with '-', so PowerShell can
+// never read it as a parameter name.
+const TASK_ID = /^(?:[a-z][a-z0-9-]{1,31}:)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export function isTaskId(value) {
     return typeof value === 'string' && TASK_ID.test(value);
 }
+export const TASK_ID_RULE = 'A task ID is a source ID, or an adapter name of 2 to 32 lower-case letters, digits and hyphens, a colon and its ID (local:20260913-153041-6d37f6b0): it starts with a letter or digit and has only letters, digits, dots, underscores and hyphens after the prefix.';
 
 // docs/status-json.md, schema version 1.
 export function checkStatusDocument(document) {
@@ -80,6 +86,35 @@ export function projectDataPath(project) {
     const home = String(project?.runtimeHome ?? '');
     if (!PROJECT_ID.test(id) || !home || !path.isAbsolute(home)) return null;
     return path.join(home, 'projects', id);
+}
+
+// Every runtime copy of a record: its own, then each copy of the same ID in a
+// later runtime home (machine.shadowedProjects, any case), with its folder
+// (null when it cannot be named), when its state was written, and whether it
+// lies in a plugin checkout's runtime folder (machine.pluginRuntimeHomes).
+// `factory purge record` removes them only together, with -AllCopies.
+// Keep in sync with oldRecord in console/ui/src/factories.js.
+export function recordCopies(document, project) {
+    const id = String(project?.projectId ?? '').toLowerCase();
+    const pluginHomes = (document?.machine?.pluginRuntimeHomes ?? []).map((home) => String(home).replace(/[\\/]+$/, '').toLowerCase());
+    const copy = (entry, stateWrittenAt) => ({
+        folder: projectDataPath(entry), stateWrittenAt: stateWrittenAt ?? null,
+        pluginRuntime: pluginHomes.includes(String(entry?.runtimeHome ?? '').replace(/[\\/]+$/, '').toLowerCase()),
+    });
+    const shadowed = (document?.machine?.shadowedProjects ?? []).filter((entry) => String(entry?.projectId ?? '').toLowerCase() === id);
+    return [copy(project, project?.freshness?.stateWrittenAt), ...shadowed.map((entry) => copy(entry, entry.stateWrittenAt))];
+}
+export const recordFolders = (document, project) => recordCopies(document, project).map((copy) => copy.folder);
+
+// A record whose state was written in the last 7 days may still be a live
+// factory, whatever its orphan reason: an unknown repository, or one that reads
+// as missing while its drive is unplugged, does not prove it is old. Its removal
+// needs -Force when any copy was written that recently.
+// Keep in sync with isRecentWrite in console/ui/src/factories.js.
+export const RECENT_RECORD_MS = 7 * 24 * 60 * 60 * 1000;
+export function isRecentWrite(stateWrittenAt, now = Date.now()) {
+    const written = Date.parse(stateWrittenAt ?? '');
+    return Number.isFinite(written) && now - written < RECENT_RECORD_MS;
 }
 
 // docs/dev/FACTORY-EVENT-LOG.md: consumers detect lost events by comparing

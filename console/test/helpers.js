@@ -12,7 +12,7 @@ export { event, fixture, pagedConversation } from './fixtures.js';
 // Sources over fixture data. Every call is recorded so a test can check what was read.
 // questions: repository path -> `factory question list --json --all` output, or an Error.
 export function fakeSources({ status = fixture('status-v1.json'), events = {}, conversation = fixture('sessions-problems.json'), probe, metrics = null,
-    questions = { 'C:\\src\\example': fixture('questions-v1.json') }, inspect = '', answer, decide } = {}) {
+    questions = { 'C:\\src\\example': fixture('questions-v1.json') }, inspect = '', answer, decide, removeRecord } = {}) {
     const calls = [];
     const state = { status, events, conversation, probe: probe ?? { projects: {}, homes: {} }, metrics, questions, inspect };
     return {
@@ -53,6 +53,7 @@ export function fakeSources({ status = fixture('status-v1.json'), events = {}, c
         async readTaskDetails(args) { calls.push(['inspect', args]); if (state.inspect instanceof Error) throw state.inspect; return state.inspect; },
         async answerQuestion(args) { calls.push(['answer', args]); return answer ? answer(args, state) : { recordId: args.recordId, status: 'answered' }; },
         async decideTask(args) { calls.push(['decide', args]); return decide ? decide(args, state) : { output: `${args.decision} done` }; },
+        async removeRecord(args) { calls.push(['remove-record', args]); return removeRecord ? removeRecord(args, state) : { schemaVersion: 1, projectId: args.projectId, removed: true }; },
         close() {},
     };
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Card, SecondaryButton, Stat } from '../components/base.jsx';
 import GapBanner from '../components/GapBanner.jsx';
 import { getJson } from '../live.js';
+import { localDateTime } from '../tasks.js';
 import { FactoryName, StatusBanner } from './FactoryList.jsx';
 
 // Metrics computed only from each factory's event log (docs/dev/FACTORY-METRICS.md):
@@ -186,7 +187,7 @@ export default function Metrics({ projectId, status, onOpen, onBack }) {
                 </label>
                 <SecondaryButton onClick={load} disabled={loading}>{loading ? 'Reading' : 'Refresh'}</SecondaryButton>
             </div>
-            <p className="text-sm text-muted-foreground">Computed only from each factory&apos;s event log. Weeks are UTC, Monday to Sunday.{report ? ` Read at ${report.generatedAt}.` : ''}</p>
+            <p className="text-sm text-muted-foreground">Computed only from each factory&apos;s event log. Weeks are UTC, Monday to Sunday.{report ? ` Read at ${localDateTime(report.generatedAt)}.` : ''}</p>
             <StatusBanner status={result?.status ?? status} />
             {error && <GapBanner tone="danger" title="Metrics could not be read" testId="metrics-error">{error}</GapBanner>}
             {result?.error && <GapBanner tone="danger" title="Metrics could not be read" testId="metrics-error">{result.error.message}</GapBanner>}

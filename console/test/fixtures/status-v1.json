@@ -55,7 +55,7 @@
       "tasks": [], "operatorItems": [], "orchestratorItems": []
     },
     {
-      "projectId": "old-55667788", "name": "old", "title": "OldShop", "repositoryPath": "C:\\src\\old",
+      "projectId": "old-55667788", "name": "old", "title": "OldShop", "repositoryPath": "C:\\src\\old", "configRepo": "old-shop",
       "runtimeHome": "C:\\FactoryRuntime", "orphaned": true, "orphanReason": "repository-missing", "ok": true, "error": null,
       "state": "idle", "activity": "idle", "active": false, "paused": false,
       "scheduler": { "recordedStatus": "stopped", "health": "stopped", "alive": false, "pid": null, "activity": "idle",

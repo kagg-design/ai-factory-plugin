@@ -10,12 +10,15 @@ import path from 'node:path';
 import { createActions } from './actions.js';
 import { isRecordId, WRITE_BODY_LIMIT } from './answers.js';
 import { assertLoopbackHost, CONSOLE_HOST } from './config.js';
-import { isProjectId, isTaskId } from './contracts.js';
+import { isProjectId, isTaskId, TASK_ID_RULE } from './contracts.js';
 import { QUERY_MAX } from './conversation-store.js';
 import { browserWriteReason, canWrite, createIdentityMiddleware, writeOrigins } from './identity.js';
 import { createPairing, PAIRING_TTL_MS, PHONE_PAIRING_TTL_MS, sameSecret } from './pairing.js';
 
 const MAX_INT32 = 2_147_483_647;
+// The page's icon, also for the /favicon.ico a browser asks for by itself. It
+// lives here because the public mirror ships no image files.
+export const ICON = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#184eba"/><path d="M8 25V12l6 4v-4l6 4V7h4v18z" fill="#ffffff"/></svg>';
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8', '.md': 'text/markdown; charset=utf-8' };
 const SECURITY_HEADERS = {
@@ -107,7 +110,7 @@ const unpairedMessage = (identity) => (identity?.kind === 'tailscale' ? UNPAIRED
 export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, staticDir, token = '', actions = null, instanceId, version = null, identityResolvers,
     onConnection, tailscaleState = () => ({ configured: false }), phone = null, writeIdentity = (identity) => canWrite(identity, phone), pairingTtlMs = PAIRING_TTL_MS, phonePairingTtlMs = PHONE_PAIRING_TTL_MS, sessionIdleMs, sessionMaxAgeMs, now = Date.now, onShutdown = () => {}, log = () => {} }) {
     assertLoopbackHost(host);
-    const act = actions ?? createActions({ readModel, sources: readModel.sources });
+    const act = actions ?? createActions({ readModel, sources: readModel.sources, log });
     const identify = createIdentityMiddleware({ port, resolvers: identityResolvers });
     const pairing = createPairing({ port, now, ttlMs: pairingTtlMs, idleMs: sessionIdleMs, maxAgeMs: sessionMaxAgeMs });
     const startedAt = new Date().toISOString();
@@ -197,6 +200,16 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
         if (request.method === 'POST' && parts[0] === 'console' && parts.length === 2) return consoleRoute(request, response, parts.join('/'));
         const write = parts[0] === 'factories' && parts.length === 5 &&
             ((parts[2] === 'questions' && parts[4] === 'answer') || (parts[2] === 'tasks' && parts[4] === 'decision'));
+        if (request.method === 'POST' && parts[0] === 'factories' && parts.length === 3 && parts[2] === 'remove-record') {
+            const gate = writeGate(request);
+            if (gate.status) return send(response, gate.status, gate.body);
+            // Removing files is for the laptop's own browser, never the phone.
+            if (request.identity?.kind !== 'local') return send(response, 403, { error: { kind: 'local-only', message: 'An old factory record is removed only from the console page on this computer.' } });
+            const body = await readJsonBody(request, 4096);
+            if (body.refusal) return send(response, body.refusal.status, body.refusal.body, { Connection: 'close' });
+            const outcome = await act.removeRecord(parts[1], body.value);
+            return send(response, outcome.status, outcome.body);
+        }
         if (request.method === 'POST' && write) {
             const gate = writeGate(request);
             if (gate.status) return send(response, gate.status, gate.body);
@@ -230,11 +243,18 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
             return anchor.unknownRecord ? notFound(response, `Factory '${projectId}' has no open question record ${taskId}.`) : send(response, 200, anchor);
         }
         if (section !== 'tasks' || !taskId || parts.length !== 5) return notFound(response);
-        if (!isTaskId(taskId)) return send(response, 400, { error: { kind: 'task-id', message: 'A task ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.' } });
+        if (!isTaskId(taskId)) return send(response, 400, { error: { kind: 'task-id', message: TASK_ID_RULE } });
         if (leaf === 'events') {
             const events = await readModel.getTaskEvents(projectId, taskId);
             if (events?.orphaned) return orphanedRecord(response, projectId);
             return events ? send(response, 200, events) : notFound(response, `Factory '${projectId}' is not in the status document.`);
+        }
+        if (leaf === 'details') {
+            const details = await readModel.getTaskDetails(projectId, taskId);
+            if (!details) return notFound(response, `Factory '${projectId}' is not in the status document.`);
+            if (details.orphaned) return orphanedRecord(response, projectId);
+            if (details.unknownTask) return notFound(response, `Factory '${projectId}' does not know task '${taskId}': it is neither in its status document nor in its event log.`);
+            return send(response, 200, details);
         }
         if (leaf === 'decision') {
             const details = await readModel.getDecisionDetails(projectId, taskId);
@@ -251,7 +271,7 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
             if (typeof opening === 'string') return badRequest(response, 'target', opening);
             const conversation = await readModel.getConversation(projectId, taskId, { offset, limit, ...opening });
             if (conversation?.orphaned) return orphanedRecord(response, projectId);
-            if (conversation?.unknownTask) return notFound(response, `Task '${taskId}' is not in the status document of '${projectId}'.`);
+            if (conversation?.unknownTask) return notFound(response, `Factory '${projectId}' does not know task '${taskId}': it is neither in its status document nor in its event log.`);
             return conversation ? send(response, 200, conversation) : notFound(response, `Factory '${projectId}' is not in the status document.`);
         }
         return notFound(response);
@@ -272,19 +292,23 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
         const length = query === null ? 0 : [...query].length;
         if (length < 1 || length > QUERY_MAX || !query.trim()) return badRequest(response, 'query', `q must be 1 to ${QUERY_MAX} characters of text.`);
         const taskId = url.searchParams.get('taskId');
-        if (taskId !== null && !isTaskId(taskId)) return badRequest(response, 'task-id', 'A task ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.');
+        if (taskId !== null && !isTaskId(taskId)) return badRequest(response, 'task-id', TASK_ID_RULE);
         const offset = pageNumber(url.searchParams.get('offset'), 0, 0, 100_000);
         const limit = pageNumber(url.searchParams.get('limit'), 20, 1, 100);
         if (Number.isNaN(offset) || Number.isNaN(limit)) return badRequest(response, 'paging', 'offset must be from 0 to 100000 and limit from 1 to 100.');
         const found = await readModel.search(projectId, { query, taskId, offset, limit });
         if (!found) return notFound(response, `Factory '${projectId}' is not in the status document.`);
         if (found.orphaned) return orphanedRecord(response, projectId);
-        if (found.unknownTask) return notFound(response, `Task '${taskId}' is not in the status document of '${projectId}'.`);
+        if (found.unknownTask) return notFound(response, `Factory '${projectId}' does not know task '${taskId}': it is neither in its status document nor in its event log.`);
         return send(response, 200, found);
     }
 
     function serveStatic(request, response, url) {
         if (request.method !== 'GET' && request.method !== 'HEAD') return send(response, 405, { error: { kind: 'method', message: 'Method not allowed.' } }, { Allow: 'GET' });
+        if (url.pathname === '/favicon.ico' || url.pathname === '/favicon.svg') {
+            response.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'image/svg+xml', 'Cache-Control': 'no-cache' });
+            return response.end(request.method === 'HEAD' ? undefined : ICON);
+        }
         if (!root) return notFound(response);
         let relative = decodeURIComponent(url.pathname).replace(/^\/+/, '');
         let file = path.resolve(root, relative || 'index.html');

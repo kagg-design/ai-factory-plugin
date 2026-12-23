@@ -150,6 +150,34 @@ test('a paired page can GO and reject a task waiting on GO or MY CALL, as shown'
     assert.equal(details.body.version, version);
 }));
 
+test('GO details, the conversation and a decision accept native local and incident task IDs', async () => {
+    const status = structuredClone(fixture('status-v1.json'));
+    const example = status.projects.find((project) => project.projectId === 'example-0a1b2c3d');
+    const ids = ['local:20260913-153041-6d37f6b0', 'incident:0f1e2d3c4b5a6978', '9221713007953041'];
+    for (const taskId of ids) example.tasks.push({ ...structuredClone(example.tasks[0]), taskId, title: `Task ${taskId}` });
+    const sources = fakeSources({ status, inspect: '\u251C\u2500 Plan summary: Ship it\n' });
+    await withConsole({ sources }, async ({ port, url }) => {
+        const { headers: auth } = await pairBrowser(port);
+        for (const taskId of ids) {
+            const base = `/api/factories/example-0a1b2c3d/tasks/${encodeURIComponent(taskId)}`;
+            const details = await getJson(url(`${base}/decision`));
+            assert.equal(details.status, 200, `${taskId}: ${JSON.stringify(details.body)}`);
+            assert.equal(details.body.details.planSummary, 'Ship it');
+            assert.equal((await getJson(url(`${base}/conversation`))).status, 200, taskId);
+            const go = await post(port, `${base}/decision`, { auth, body: { decision: 'go', expectedVersion: details.body.version } });
+            assert.equal(go.status, 200, `${taskId}: ${go.text}`);
+        }
+        assert.deepEqual(writes(sources).map(([, args]) => args.taskId), ids);
+        assert.deepEqual(sources.calls.filter(([name]) => name === 'inspect').map(([, args]) => args.taskId), ids);
+        for (const bad of ['local%3A', 'local%3A-x', 'a%3Ab%3Ac', 'Local%3A1']) {
+            const refused = await getJson(url(`/api/factories/example-0a1b2c3d/tasks/${bad}/decision`));
+            assert.deepEqual([refused.status, refused.body.error.kind], [400, 'task-id'], bad);
+            assert.equal((await post(port, `/api/factories/example-0a1b2c3d/tasks/${bad}/decision`, { auth, body: { decision: 'go', expectedVersion: 'x' } })).status, 400, bad);
+        }
+        assert.equal(writes(sources).length, ids.length, 'a refused ID runs no command');
+    });
+});
+
 test('a question-record event reaches the stream as a questions change', async () => {
     const events = { [EXAMPLE_DATA]: { complete: true, passes: 1, events: [event(1, 'T-43', 'task.blocked')] } };
     const sources = fakeSources({ events, probe: { projects: { 'example-0a1b2c3d': { state: 's1', events: 'e1' } }, homes: {} } });

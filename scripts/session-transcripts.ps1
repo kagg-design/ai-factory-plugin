@@ -46,43 +46,75 @@ function Read-FactoryTranscriptRecords {
     )
     # Writes { number; value } records to the pipeline. Windows (from/to) let a
     # shared orchestrator transcript skip other tasks' turns before parsing.
+    # Each line is handled in this loop, without a call per line: an
+    # orchestrator transcript can hold a hundred thousand lines outside the
+    # task's windows. Their top-level timestamp is found as text when the key
+    # occurs once in the line at the top level (the braces outside strings of
+    # the shorter side say so); a lone nested one, as in a file-history-snapshot
+    # line, leaves the line untimed, as the parser does. A line with more than
+    # one is parsed to find it.
     if ($null -eq $Windows) { $Windows = @() }
-    $emit = {
-        param([string]$Line, [int]$Number, [bool]$Last)
-        if (-not $Line.Trim()) { return }
-        if ($Text) { return [pscustomobject]@{ number = $Number; value = $Line } }
-        if ($Windows.Count) {
-            $time = Get-FactoryTranscriptLineTime $Line
-            $inside = $null -eq $time
-            foreach ($window in $Windows) { if ($inside) { break }; $inside = $time -ge $window.from -and $time -le $window.to }
-            if (-not $inside) { $State.outsideWindow++; return }
-        }
-        try { $value = ConvertFrom-Json -InputObject $Line -DateKind String -NoEnumerate }
-        catch {
-            # A running writer can leave its last line unfinished.
-            if ($Last) { $State.partialLastLine = $true } else { $State.skippedLines++ }
-            return
-        }
-        return [pscustomobject]@{ number = $Number; value = $value }
-    }
+    $windowed = -not $Text -and $Windows.Count -gt 0
+    $key = '"timestamp":"'
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
+    $ordinal = [StringComparison]::Ordinal
+    $strings = [regex]::new('"(?:[^"\\]|\\.)*"', [Text.RegularExpressions.RegexOptions]::Compiled)
     $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
     $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share, 65536)
     try {
         $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false), $true, 65536)
-        $held = $null
         $number = 0
-        while ($null -ne ($line = $reader.ReadLine())) {
-            if ($null -ne $held) { & $emit $held $number $false }
-            $held = $line
+        $line = $reader.ReadLine()
+        while ($null -ne $line) {
+            $next = $reader.ReadLine()
             $number++
+            $current = $line
+            $line = $next
+            $last = $false
+            if ($null -eq $next) {
+                # Transcripts are append-only: the last byte read tells whether the
+                # final line was finished, even if the writer has appended since.
+                $stream.Position = $stream.Position - 1
+                if ($stream.ReadByte() -ne 10) {
+                    if ($Text) { $State.partialLastLine = $true; break }
+                    $last = $true
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($current)) { continue }
+            if ($Text) { [pscustomobject]@{ number = $number; value = $current }; continue }
+            if ($windowed) {
+                $time = $null
+                $at = $current.IndexOf($key, $ordinal)
+                if ($at -ge 0 -and $current.LastIndexOf($key, $ordinal) -eq $at) {
+                    $from = $at + $key.Length
+                    $close = $current.IndexOf('"', $from)
+                    $parsed = [DateTime]::MinValue
+                    if ($close -gt $from) {
+                        # Top level: one open brace before the key, or one more close after the value.
+                        $side = if ($at -le $current.Length - $close) { $strings.Replace($current.Substring(0, $at), '') } else { $strings.Replace($current.Substring($close + 1), '') }
+                        $opens = $side.Length - $side.Replace('{', '').Length
+                        $closes = $side.Length - $side.Replace('}', '').Length
+                        $top = if ($at -le $current.Length - $close) { $opens - $closes -eq 1 } else { $closes - $opens -eq 1 }
+                        if ($top -and [DateTime]::TryParse($current.Substring($from, $close - $from), $culture, $styles, [ref]$parsed)) { $time = $parsed }
+                    }
+                } elseif ($current.Contains('"timestamp"')) {
+                    $time = Get-FactoryTranscriptLineTime $current
+                }
+                if ($null -ne $time) {
+                    $inside = $false
+                    foreach ($window in $Windows) { if ($time -ge $window.from -and $time -le $window.to) { $inside = $true; break } }
+                    if (-not $inside) { $State.outsideWindow++; continue }
+                }
+            }
+            try { $value = ConvertFrom-Json -InputObject $current -DateKind String -NoEnumerate }
+            catch {
+                # A running writer can leave its last line unfinished.
+                if ($last) { $State.partialLastLine = $true } else { $State.skippedLines++ }
+                continue
+            }
+            [pscustomobject]@{ number = $number; value = $value }
         }
-        if ($null -eq $held) { return }
-        # Transcripts are append-only: the last byte read tells whether the
-        # final line was finished, even if the writer has appended since.
-        $stream.Position = $stream.Position - 1
-        if ($stream.ReadByte() -eq 10) { & $emit $held $number $false }
-        elseif ($Text) { $State.partialLastLine = $true }
-        else { & $emit $held $number $true }
     } finally { $stream.Dispose() }
 }
 

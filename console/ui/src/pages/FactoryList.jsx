@@ -1,9 +1,10 @@
-import { Card, NavBadge, Stat, StatusBadge } from '../components/base.jsx';
+import { useState } from 'react';
+import { Card, NavBadge, SecondaryButton, Stat, StatusBadge } from '../components/base.jsx';
 import GapBanner, { EventReadBanner } from '../components/GapBanner.jsx';
-import { factorySubtitle, factoryTitle, orphanNotice, orphanReasonText, overview } from '../factories.js';
-import { useNow } from '../live.js';
+import { factorySubtitle, factoryTitle, isLocalPage, orphanNotice, orphanReasonText, overview, pluginRuntimeConfirmation, removalConfirmation, taskEntry } from '../factories.js';
+import { postJson, useNow, usePairing } from '../live.js';
 import { paths } from '../routes.js';
-import { ageSince, operatorWaiting } from '../tasks.js';
+import { ageSince, aiWaiting, eventLabel, localDateTime, operatorWaiting, schedulerView } from '../tasks.js';
 
 export function StatusBanner({ status, loadError }) {
     if (loadError) return <GapBanner tone="danger" title="The console service did not answer" testId="load-error">{loadError}</GapBanner>;
@@ -11,7 +12,7 @@ export function StatusBanner({ status, loadError }) {
     if (!status.document) return <GapBanner tone="danger" title="Factory status cannot be shown" testId="status-error">{status.error.message}</GapBanner>;
     return (
         <GapBanner tone="caution" title="Showing the last status that could be read" testId="status-stale">
-            {status.error.message} Last good read: {status.fetchedAt ?? 'unknown'}.
+            {status.error.message} Last good read: {status.fetchedAt ? localDateTime(status.fetchedAt) : 'unknown'}.
         </GapBanner>
     );
 }
@@ -52,22 +53,62 @@ export function OrphanedRecord({ project, status }) {
     );
 }
 
-// The old records the overview leaves out, listed on demand and read-only, so
-// a factory taken for one by mistake can still be found.
+// One old record: what it is, where it lives, and how to remove it: the
+// PowerShell command, and on this computer's paired page a Remove button whose
+// confirmation names the exact folder, with a second one naming each folder in
+// a plugin checkout's runtime folder. factory purge record checks it again.
+function HiddenRecord({ record, canRemove }) {
+    const [state, setState] = useState({ sending: false, error: null, done: false });
+    async function removeRecord() {
+        if (!window.confirm(removalConfirmation(record, localDateTime))) return;
+        const plugin = pluginRuntimeConfirmation(record);
+        if (plugin && !window.confirm(plugin)) return;
+        setState({ sending: true, error: null, done: false });
+        try {
+            await postJson(`/api/factories/${encodeURIComponent(record.projectId)}/remove-record`, {
+                folder: record.folder, copies: record.copies, force: record.recentlyWritten, pluginRuntimeFolders: record.pluginRuntimeFolders,
+            });
+            setState({ sending: false, error: null, done: true });
+        } catch (failure) {
+            setState({ sending: false, error: failure.message, done: false });
+        }
+    }
+    const recent = (folder) => record.recentCopies.some((copy) => copy.folder === folder);
+    const written = record.stateWrittenAt && `${localDateTime(record.stateWrittenAt)}${recent(record.folder) ? ' (within 7 days: it may still be a live factory, so removal needs -Force)' : ''}`;
+    const marks = (folder) => `${record.pluginRuntimeFolders.includes(folder) ? ' (in a plugin checkout)' : ''}${recent(folder) ? ' (written within 7 days)' : ''}`;
+    const rows = [['Runtime folder', record.folder && `${record.folder}${record.pluginRuntimeFolders.includes(record.folder) ? ' (in a plugin checkout)' : ''}`], ['Runtime home', record.runtimeHome],
+        ...record.copies.slice(1).map((copy, index) => [`Copy ${index + 2} (another runtime home)`, copy ? `${copy}${marks(copy)}` : 'cannot be named']),
+        ['Configured repo', record.configRepo ?? 'none'], ['Repository', record.repositoryPath], ['State last written', written], ['Reason', orphanReasonText(record.orphanReason)]];
+    return (
+        <li className="space-y-1 break-words rounded-md border border-border p-2" data-testid="hidden-record">
+            <p><span className="font-medium text-foreground">{record.title}</span> &middot; <span className="font-mono">{record.projectId}</span></p>
+            <dl className="grid grid-cols-[auto,1fr] gap-x-3">
+                {rows.filter(([, value]) => value).map(([label, value]) => (
+                    <div key={label} className="contents"><dt>{label}</dt><dd className="min-w-0 break-all font-mono">{value}</dd></div>
+                ))}
+            </dl>
+            <p>Remove it in PowerShell (the first command only previews): <code className="block break-all font-mono text-foreground">{record.preview}</code><code className="block break-all font-mono text-foreground">{record.command}</code></p>
+            {canRemove && !state.done && <SecondaryButton onClick={removeRecord} disabled={state.sending || record.copies.includes(null)} data-testid="remove-record">{state.sending ? 'Removing...' : 'Remove'}</SecondaryButton>}
+            {state.done && <p className="text-success">Removed; the overview updates with the next status read.</p>}
+            {state.error && <p className="text-danger" data-testid="remove-record-error">{state.error}</p>}
+        </li>
+    );
+}
+
+// The old records the overview leaves out, listed on demand below the cards,
+// so a factory taken for one by mistake can still be found and an old one removed.
 function HiddenRecords({ records }) {
+    const pairing = usePairing();
     if (!records.length) return null;
     const count = records.length;
+    const canRemove = pairing === 'paired' && isLocalPage(window.location);
     return (
         <details className="text-xs text-muted-foreground" data-testid="hidden-records">
             <summary className="cursor-pointer select-none">
                 {count === 1 ? 'One old factory record' : `${count} old factory records`} without a repository {count === 1 ? 'is' : 'are'} not shown.
             </summary>
-            <ul className="mt-1.5 space-y-1 ps-4" data-testid="hidden-record-list">
-                {records.map((record) => (
-                    <li key={record.projectId} className="break-words" data-testid="hidden-record">
-                        <span className="font-medium text-foreground">{record.title}</span> &middot; <span className="font-mono">{record.projectId}</span> &middot; {orphanReasonText(record.orphanReason)}
-                    </li>
-                ))}
+            <ul className="mt-1.5 space-y-1.5" data-testid="hidden-record-list">
+                {records.map((record) => <HiddenRecord key={record.projectId} record={record} canRemove={canRemove} />)}
             </ul>
         </details>
     );
@@ -75,12 +116,27 @@ function HiddenRecords({ records }) {
 
 // The newest event of the factory's log, so a change shows before the next status read.
 // It comes with /api/factories and then with each `events` message of the stream.
-function LastEvent({ event: last, now }) {
+// The event type reads as words, its task by title with the ID beside it.
+function LastEvent({ event: last, project, now }) {
     if (!last) return null;
     const age = ageSince(last.ts, now);
+    const title = last.taskId ? taskEntry(project, last.taskId)?.title : null;
+    const task = last.taskId ? ` \u00B7 ${title ? `${title} (${last.taskId})` : last.taskId}` : '';
     return (
-        <p className="mt-2 truncate text-xs text-muted-foreground" data-testid="last-event">
-            Last event: {last.type}{last.taskId ? ` - ${last.taskId}` : ''}{age ? `, ${age} ago` : ''}
+        <p className="mt-2 truncate text-xs text-muted-foreground" data-testid="last-event" title={last.type}>
+            Last event: {eventLabel(last.type)}{task}{age ? `, ${age} ago` : ''}
+        </p>
+    );
+}
+
+// The scheduler line of a card and of the factory screen.
+export function SchedulerLine({ project, className }) {
+    const view = schedulerView(project);
+    if (!view.status) return null;
+    return (
+        <p className={`flex min-w-0 items-center gap-1.5 text-muted-foreground ${className}`} data-testid="scheduler-line">
+            Scheduler <StatusBadge status={view.status} label={view.label} />
+            <span className="truncate">{view.summary}</span>
         </p>
     );
 }
@@ -97,7 +153,6 @@ function FactoryCard({ project, readState, lastEvent, now, onOpen }) {
             </Card>
         );
     }
-    const health = project.scheduler?.health;
     const waiting = operatorWaiting(project);
     return (
         <Card as="button" type="button" onClick={onOpen} className="block w-full p-4 text-left transition hover:ring-2 hover:ring-primary/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary" data-testid="factory-card">
@@ -109,25 +164,21 @@ function FactoryCard({ project, readState, lastEvent, now, onOpen }) {
                 {project.paused && <StatusBadge status="paused" />}
                 <StatusBadge status={project.state} />
             </div>
-            {health && (
-                <p className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                    Scheduler <StatusBadge status={health} />
-                    <span className="truncate">{project.scheduler?.summary}</span>
-                </p>
-            )}
+            <SchedulerLine project={project} className="mt-1 text-xs" />
             <div className="mt-3 grid grid-cols-3 gap-3">
                 <Stat label="Active workers" value={`${project.capacity?.activeWorkers ?? 0}/${project.capacity?.limit ?? 0}`} />
                 <Stat label="Waiting on you" value={waiting.total} tone={waiting.total ? 'text-danger' : 'text-foreground'} />
-                <Stat label="AI actions" value={project.counts?.orchestratorItems ?? 0} />
+                <Stat label="AI or CI" value={aiWaiting(project)} />
             </div>
             <WaitingTypes waiting={waiting} />
-            <LastEvent event={lastEvent} now={now} />
+            <LastEvent event={lastEvent} project={project} now={now} />
             {readState && <div className="mt-3"><EventReadBanner readState={readState} /></div>}
         </Card>
     );
 }
 
-// Every factory of the status document but old records without a repository.
+// Every factory of the status document but old records without a repository,
+// the ones that need a look first; the old records are listed at the bottom.
 export default function FactoryList({ status, loadError, readStates, lastEvents = {}, onOpen }) {
     const now = useNow();
     const document = status?.document;
@@ -144,10 +195,10 @@ export default function FactoryList({ status, loadError, readStates, lastEvents 
             )}
             {!status && !loadError && <p className="text-sm text-muted-foreground">Reading factory status...</p>}
             {document && projects.length === 0 && <p className="text-sm text-muted-foreground">No factories on this machine.</p>}
-            <HiddenRecords records={hiddenRecords} />
             {projects.map((project) => (
                 <FactoryCard key={project.projectId} project={project} readState={readStates[project.projectId]} lastEvent={lastEvents[project.projectId]} now={now} onOpen={() => onOpen(project.projectId)} />
             ))}
+            <HiddenRecords records={hiddenRecords} />
         </div>
     );
 }

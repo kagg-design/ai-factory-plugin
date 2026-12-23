@@ -77,7 +77,12 @@ try{
     $state=[pscustomobject]@{active=$true;paused=$false;scheduler=[pscustomobject]@{status='running';pid=[int]::MaxValue;processStartTimeUtc='2026-11-09T00:00:00Z'};tasks=@()}
     $null=New-Item -ItemType Directory -Path (Split-Path -Parent $projectState) -Force
     [IO.File]::WriteAllText($projectState,($state|ConvertTo-Json -Depth 10))
-    Assert-Notice (@(Get-FactoryOperatorProjectAlerts $projectFixture).Count -eq 1) 'A dead scheduler recorded as running did not alert the operator.'
+    # A dot-named maintenance copy, such as a record being removed, never alerts.
+    $hiddenState=Join-Path $projectFixture 'projects/.removing-example-20261201-000000-000/state.json'
+    $null=New-Item -ItemType Directory -Path (Split-Path -Parent $hiddenState) -Force
+    [IO.File]::WriteAllText($hiddenState,($state|ConvertTo-Json -Depth 10))
+    $projectAlerts=@(Get-FactoryOperatorProjectAlerts $projectFixture)
+    Assert-Notice ($projectAlerts.Count -eq 1 -and $projectAlerts[0].message -like 'Factory example:*') 'A dead scheduler recorded as running did not alert the operator, or a dot-named copy did.'
     $state.paused=$true;[IO.File]::WriteAllText($projectState,($state|ConvertTo-Json -Depth 10))
     Assert-Notice (@(Get-FactoryOperatorProjectAlerts $projectFixture).Count -eq 0) 'An intentionally paused Factory raised a scheduler alert.'
     $state.paused=$false;$state.scheduler.pid=$PID;$state.scheduler.processStartTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')

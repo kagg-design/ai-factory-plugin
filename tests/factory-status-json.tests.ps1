@@ -151,6 +151,15 @@ public static class StatusRuntime {
         (New-JsonTask 'exhausted' 'blocked' @{ error = 'Permission prompts exhausted'; permissionPromptRecovery = [pscustomobject]@{ state = 'exhausted' } })
     )
     Write-FactoryJsonAtomic -Path (Join-Path $beta.projectData 'orchestrator-session.json') -Value ([pscustomobject]@{ version = 1; repositoryRoot = $beta.repositoryRoot })
+    # Two cleaned-up tasks in the completed archive; one is also done in the ledger, which wins.
+    New-Item -ItemType Directory -Path (Join-Path $beta.projectData 'archive') -Force | Out-Null
+    $archiveRow = { param($Id, $Title, $Outcome, $At) [ordered]@{ id = $Id; title = $Title; outcome = $Outcome; commit = $null; landedAt = $At; attempts = 1; source = [ordered]@{ adapter = 'local'; id = $Id; url = $null }; archivedAt = $At } | ConvertTo-Json -Compress }
+    # Only the archive's last 256 KiB is read: a row before them is not listed.
+    $filler = @(1..400 | ForEach-Object { & $archiveRow "filler-$_" ('f' * 600) 'unknown' '2025-01-01T00:00:00.0000000Z' })
+    [IO.File]::WriteAllLines((Join-Path $beta.projectData 'archive\completed-tasks.jsonl'), [string[]]@(
+        (& $archiveRow 'ancient-row' 'Beyond the tail' 'development' '2026-12-15T10:00:00.0000000Z')) + $filler + [string[]]@(
+        (& $archiveRow 'local:20261201-101010-0a0b0c0d' "Archived`u{202E}export" 'development' '2026-12-01T10:10:10.0000000Z'),
+        (& $archiveRow 'finished' 'Old title' 'rejected' '2026-11-01T10:00:00.0000000Z')))
     $stale = @{ status = 'running'; pid = $PID; processStartTimeUtc = $started; heartbeatAt = [DateTime]::UtcNow.AddHours(-1).ToString('o') }
     $gamma = New-JsonFixtureProject -Name 'gamma' -Concurrency 2 -Active $true -Paused $true -Scheduler $stale -Config @{ orchestrator = [pscustomobject]@{ autoGoApprovedReviews = $true; name = 'Claude Factory Orchestrator' } } -Tasks @(
         (New-JsonTask 'work' 'running' @{ backgroundSession = [pscustomobject]@{ id = 'session-work'; runtime = 'claude'; state = 'working' } }),
@@ -178,9 +187,13 @@ public static class StatusRuntime {
     $orphanKey = 'orphan-' + '0a1b2c3d'
     New-RawProject -RuntimeHome $runtime -Key $orphanKey -State $orphanState -Config ($rockConfig | ConvertTo-Json -Depth 5)
     New-RawProject -RuntimeHome $runtime -Key 'broken-0badf00d' -State '{ not json' -Config '{ not json either'
-    New-RawProject -RuntimeHome $runtime -Key 'empty-12345678' -State $null -Config '{ "orchestrator": { "name": " \r\n\t " } }'
+    # Nothing visible: blanks, a zero-width space, a byte order mark and a line separator.
+    New-RawProject -RuntimeHome $runtime -Key 'empty-12345678' -State $null -Config '{ "orchestrator": { "name": " \r\n\t\u200B\uFEFF\u2028 " } }'
+    # Visible only after the 64-character cut: nothing visible is published.
+    New-RawProject -RuntimeHome $runtime -Key 'hidden-12345670' -State $null -Config (@{ orchestrator = @{ name = ("`u{200B}" * 70) + 'Visible' } } | ConvertTo-Json -Depth 5)
     # No repository, and a later step of the read fails: an error, never an old record.
-    $longName = "Old`r`nschema`t  title " + ('x' * 80)
+    # Bidirectional controls and separators become spaces, as the line breaks do.
+    $longName = "Old`r`nschema`u{202E}`u{2066}`u{2029}title " + ('x' * 80)
     $oldSchemaConfig = @{ codingConcurrency = 'lots'; orchestrator = @{ name = $longName } } | ConvertTo-Json -Depth 5
     New-RawProject -RuntimeHome $runtime -Key 'oldschema-1a2b3c4d' -State $orphanState -Config $oldSchemaConfig
     New-RawProject -RuntimeHome $runtime -Key 'noconfig-12345679' -State $orphanState -Config $null
@@ -213,13 +226,16 @@ public static class StatusRuntime {
 
     Assert-Json ($document.schemaVersion -eq 1 -and $document.scope -eq 'all') 'missing schema version or scope.'
     Assert-Json ([DateTime]::Parse($document.generatedAt).Kind -ne [DateTimeKind]::Unspecified -and $document.generatedAt.EndsWith('Z')) 'generatedAt is not UTC.'
-    $ids = @($alpha.projectKey, $beta.projectKey, $gamma.projectKey, $delta.projectKey, $gone.projectKey, $orphanKey, 'broken-0badf00d', 'empty-12345678', 'noconfig-12345679', 'oldschema-1a2b3c4d', 'legacy-0c0d0e0f')
+    $ids = @($alpha.projectKey, $beta.projectKey, $gamma.projectKey, $delta.projectKey, $gone.projectKey, $orphanKey, 'broken-0badf00d', 'empty-12345678', 'hidden-12345670', 'noconfig-12345679', 'oldschema-1a2b3c4d', 'legacy-0c0d0e0f')
     Assert-Json ((@($document.projects.projectId | Sort-Object) -join ',') -ceq (@($ids | Sort-Object) -join ',')) "unexpected projects $(@($document.projects.projectId) -join ',')."
     Assert-Json ((@($document.machine.runtimeHomes) -join '|') -ieq "$runtime|$legacy") "runtime homes $(@($document.machine.runtimeHomes) -join '|')."
     $shadow = @($document.machine.shadowedProjects)
     Assert-Json ($shadow.Count -eq 1 -and $shadow[0].projectId -eq $alpha.projectKey -and $shadow[0].runtimeHome -ieq $legacy -and $shadow[0].shadowedBy -ieq $runtime) 'duplicate project was not shadowed.'
+    # A removal checks every copy: an unreadable one has no orphan reason, but its write time shows.
+    Assert-Json ($null -eq $shadow[0].orphanReason -and $shadow[0].stateWrittenAt -and $null -ne $shadow[0].PSObject.Properties['orphanReason']) "shadowed copy details: $($shadow[0] | ConvertTo-Json -Compress)"
+    Assert-Json ((@($document.machine.pluginRuntimeHomes) -join '|') -ieq $legacy) "plugin runtime homes $(@($document.machine.pluginRuntimeHomes) -join '|')."
     Assert-Json ((Get-Project $document 'legacy-0c0d0e0f').ok -and (Get-Project $document 'legacy-0c0d0e0f').runtimeHome -ieq $legacy) 'legacy home was not scanned.'
-    Assert-Json ($document.machine.projectCount -eq 11 -and $document.machine.errorCount -eq 4 -and $document.machine.runningCount -eq 2 -and $document.machine.idleCount -eq 5 -and $document.machine.orphanedCount -eq 3) "wrong machine counts $($document.machine | ConvertTo-Json -Compress)."
+    Assert-Json ($document.machine.projectCount -eq 12 -and $document.machine.errorCount -eq 5 -and $document.machine.runningCount -eq 2 -and $document.machine.idleCount -eq 5 -and $document.machine.orphanedCount -eq 3) "wrong machine counts $($document.machine | ConvertTo-Json -Compress)."
     Assert-Json ((Get-Project $document 'broken-0badf00d').error.message -match 'JSON') 'corrupt project was not reported.'
     Assert-Json ((Get-Project $document 'empty-12345678').error.message -match 'state\.json is missing') 'missing state was not reported.'
     Assert-Json ((Get-Project $document 'noconfig-12345679').error.message -match 'config\.json is missing') 'missing config was not reported.'
@@ -228,7 +244,7 @@ public static class StatusRuntime {
     # Titles: orchestrator.name as one trimmed line of at most 64 characters, else
     # the repository folder name, else the name from the key.
     $capped = ('Old schema title ' + ('x' * 80)).Substring(0, 64)
-    $titles = @{ $alpha.projectKey = 'AlphaTitle'; $beta.projectKey = 'beta'; $gamma.projectKey = 'gamma'; $gone.projectKey = 'GoneTitle'; 'broken-0badf00d' = 'broken'; 'noconfig-12345679' = 'noconfig'; 'empty-12345678' = 'empty'; 'oldschema-1a2b3c4d' = $capped }
+    $titles = @{ $alpha.projectKey = 'AlphaTitle'; $beta.projectKey = 'beta'; $gamma.projectKey = 'gamma'; $gone.projectKey = 'GoneTitle'; 'broken-0badf00d' = 'broken'; 'noconfig-12345679' = 'noconfig'; 'empty-12345678' = 'empty'; 'hidden-12345670' = 'hidden'; 'oldschema-1a2b3c4d' = $capped }
     foreach ($key in $titles.Keys) { Assert-Json ((Get-Project $document $key).title -ceq $titles[$key]) "title of $key is '$((Get-Project $document $key).title)'." }
     Assert-Json ((Get-Project $document $alpha.projectKey).name -ceq 'alpha' -and (Get-Project $document $alpha.projectKey).projectId -ceq $alpha.projectKey) 'a title changed name or projectId.'
     # Old records: an unknown or removed repository, never a stopped or dead scheduler.
@@ -265,6 +281,9 @@ public static class StatusRuntime {
         prfail = 'pr-failed/failed/operator'; exhausted = 'blocked/blocked/operator' }
     foreach ($key in $expected.Keys) { Assert-Json ($waiting[$key] -eq $expected[$key]) "beta $key is $($waiting[$key])." }
     Assert-Json (-not $waiting.ContainsKey('finished')) 'done task is listed.'
+    $finished = @($b.finishedTasks | ForEach-Object { "$($_.taskId)|$($_.title)|$($_.status)" })
+    Assert-Json (($finished -join ',') -ceq 'finished|Fixture finished|done,local:20261201-101010-0a0b0c0d|Archived export|done') "beta finished tasks: $($finished -join ',')"
+    Assert-Json (@($b.finishedTasks)[0].finishedAt -match 'Z$') 'finishedAt is not UTC.'
     Assert-Json ((@($b.operatorItems | Where-Object taskId | ForEach-Object { "$($_.taskId):$($_.type)" }) -join ',') -eq 'changes:review,prfail:failed,exhausted:blocked') "beta operator items $(@($b.operatorItems.taskId) -join ',')."
     Assert-Json (@($b.operatorItems | Where-Object taskId -eq 'prfail')[0].reason -match 'Checks failed') 'failed reason is missing.'
 

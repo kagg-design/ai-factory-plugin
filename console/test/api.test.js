@@ -74,6 +74,7 @@ test('every task route of an old factory record refuses without reading, reconci
             '/api/factories/old-55667788/tasks/T-90/conversation',
             '/api/factories/old-55667788/tasks/T-90/conversation?tail=1',
             '/api/factories/old-55667788/tasks/T-90/decision',
+            '/api/factories/old-55667788/tasks/T-90/details',
             '/api/factories/old-55667788/questions/qr-1f0c9a2b3c4d5e6f/anchor',
             '/api/factories/old-55667788/search?q=export',
             '/api/factories/old-55667788/search?q=export&taskId=T-90',
@@ -211,13 +212,66 @@ test('a task ID that could be read as a parameter is refused before any read', (
     assert.ok(!sources.calls.some(([name, , taskId]) => name === 'events' && taskId), 'no task event read');
 }));
 
-test('a task the status document does not list starts no child process', () => withConsole({}, async ({ url, sources }) => {
+test('a task the factory does not know starts no child process', () => withConsole({}, async ({ url, sources }) => {
     const { status, body } = await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-404/conversation'));
     assert.equal(status, 404);
-    assert.match(body.error.message, /Task 'T-404' is not in the status document/);
+    assert.match(body.error.message, /does not know task 'T-404'/);
     assert.equal((await getJson(url('/api/factories/nope-00000000/tasks/T-42/conversation'))).status, 404);
     assert.deepEqual(spawned(sources), [], 'neither factory status nor factory sessions ran');
 }));
+
+test('a finished task opens its conversation from the finished list or the event log', async () => {
+    const status = structuredClone(fixture('status-v1.json'));
+    status.projects[0].finishedTasks = [{ taskId: 'local:20261201-101010-0a0b0c0d', title: 'Archived export', status: 'done', finishedAt: '2026-12-01T10:10:10Z' }];
+    const events = { [EXAMPLE_DATA]: { complete: true, passes: 1, events: [event(1, '9221713007953041', 'task.done', { toStatus: 'done' })] } };
+    const sources = fakeSources({ status, events });
+    await withConsole({ sources }, async ({ url }) => {
+        for (const taskId of ['local:20261201-101010-0a0b0c0d', '9221713007953041']) {
+            const { status: code, body } = await getJson(url(`/api/factories/example-0a1b2c3d/tasks/${encodeURIComponent(taskId)}/conversation`));
+            assert.equal(code, 200, `${taskId}: ${JSON.stringify(body)}`);
+            assert.equal(body.taskId, taskId);
+        }
+        assert.deepEqual(sources.calls.filter(([name]) => name === 'sessions').map(([, args]) => args.taskId), ['local:20261201-101010-0a0b0c0d', '9221713007953041']);
+        const before = spawned(sources).length;
+        assert.equal((await getJson(url('/api/factories/example-0a1b2c3d/tasks/local%3A20261201-0/conversation'))).status, 404, 'an ID the factory does not know');
+        assert.equal(spawned(sources).length, before);
+    });
+});
+
+test('task details come from factory inspect once per status of the task, for a known task only', async () => {
+    const status = structuredClone(fixture('status-v1.json'));
+    status.projects[0].finishedTasks = [{ taskId: 'local:20261201-101010-0a0b0c0d', title: 'Archived export', status: 'done', finishedAt: '2026-12-01T10:10:10Z' }];
+    const inspect = ['\u256D\u2500 T-43 \u2500 Fix import', '\u251C\u2500 State: worker is running (running)', '\u251C\u2500 Reason: The worker asked a question.',
+        '\u251C\u2500 Branch: factory-worker/t-43', '\u251C\u2500 Commit: 0123456789abcdef0123456789abcdef01234567',
+        '\u251C\u2500 Worktree: C:\\src\\.claude-factory-worktrees\\example-0a1b2c3d\\worker-t-43', '\u251C\u2500 Review: approved', '\u2570\u2500 Next: factory go T-43'].join('\n');
+    const sources = fakeSources({ status, inspect });
+    await withConsole({ sources }, async ({ url, readModel }) => {
+        const { status: code, body } = await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-43/details'));
+        assert.equal(code, 200);
+        assert.deepEqual(body.details, { state: 'worker is running (running)', reason: 'The worker asked a question.', branch: 'factory-worker/t-43',
+            commit: '0123456789abcdef0123456789abcdef01234567', worktree: 'C:\\src\\.claude-factory-worktrees\\example-0a1b2c3d\\worker-t-43', review: 'approved', reviewSummary: null, reviewFailed: null });
+        await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-43/details'));
+        assert.equal(sources.calls.filter(([name]) => name === 'inspect').length, 1, 'the same status of the task is inspected once');
+        assert.equal((await getJson(url(`/api/factories/example-0a1b2c3d/tasks/${encodeURIComponent('local:20261201-101010-0a0b0c0d')}/details`))).status, 200, 'a finished task opens too');
+        assert.deepEqual(sources.calls.filter(([name]) => name === 'inspect').map(([, args]) => args.taskId), ['T-43', 'local:20261201-101010-0a0b0c0d']);
+        // Another task changes the status document: the finished task is not inspected again.
+        sources.state.status.generatedAt = '2026-12-17T16:00:00Z';
+        sources.state.status.projects[0].state = sources.state.status.projects[0].state === 'idle' ? 'running' : 'idle';
+        await readModel.refreshStatus();
+        await getJson(url(`/api/factories/example-0a1b2c3d/tasks/${encodeURIComponent('local:20261201-101010-0a0b0c0d')}/details`));
+        assert.equal(sources.calls.filter(([name]) => name === 'inspect').filter(([, args]) => args.taskId !== 'T-43').length, 1, 'a finished task keeps its details across status changes');
+        const before = sources.calls.length;
+        const unknown = await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-404/details'));
+        assert.equal(unknown.status, 404);
+        assert.match(unknown.body.error.message, /does not know task 'T-404'/);
+        assert.equal((await getJson(url('/api/factories/example-0a1b2c3d/tasks/-Yes/details'))).status, 400);
+        assert.deepEqual(sources.calls.slice(before).filter(([name]) => name === 'inspect'), [], 'nothing is inspected for an unknown ID');
+        sources.state.inspect = new Error('factory inspect failed: no such task');
+        const failed = await getJson(url('/api/factories/example-0a1b2c3d/tasks/T-42/details'));
+        assert.equal(failed.status, 200);
+        assert.deepEqual([failed.body.details, failed.body.error.kind], [null, 'inspect-read'], 'a failed read is shown, not hidden');
+    });
+});
 
 test('the API is read-only and shutdown needs the console token', () => withConsole({}, async (consoleApp) => {
     for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
@@ -245,6 +299,13 @@ test('the built interface is served with a strict policy and no path escapes', a
             assert.match((await rawRequest(port, { path: '/assets/console.js' })).headers['content-type'], /javascript/);
             assert.equal((await rawRequest(port, { path: '/assets/missing.js' })).status, 404);
             assert.match((await rawRequest(port, { path: '/factory/anything' })).text, /id="root"/);
+            // The icon a browser asks for by itself is an image, never the page.
+            for (const icon of ['/favicon.ico', '/favicon.svg']) {
+                const served = await rawRequest(port, { path: icon });
+                assert.equal(served.status, 200, icon);
+                assert.equal(served.headers['content-type'], 'image/svg+xml', icon);
+                assert.match(served.text, /^<svg /, icon);
+            }
             const escape = await rawRequest(port, { path: '/..%2f..%2fpackage.json' });
             assert.ok(escape.status === 404 || /id="root"/.test(escape.text), 'a path outside the interface is never served');
         });

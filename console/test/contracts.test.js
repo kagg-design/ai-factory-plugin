@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkStatusDocument, conversationNotices, conversationProblems, findSequenceGaps, gapsWithin, projectDataPath, statusFingerprint, summarizeTasks } from '../server/contracts.js';
+import { checkStatusDocument, conversationNotices, conversationProblems, findSequenceGaps, gapsWithin, isTaskId, projectDataPath, statusFingerprint, summarizeTasks } from '../server/contracts.js';
 import { event, fixture } from './fixtures.js';
 
 test('sequence gaps, a missing start and reordering are all reported', () => {
@@ -14,6 +14,20 @@ test('sequence gaps, a missing start and reordering are all reported', () => {
     const gaps = seqs([1, 4, 5, 9]);
     assert.deepEqual(gapsWithin(gaps, [event(4, 'T-1'), event(5, 'T-1')]), [], 'gaps outside the task range are not attributed');
     assert.equal(gapsWithin(gaps, [event(1, 'T-1'), event(9, 'T-1')]).length, 2);
+});
+
+test('task IDs are the forms Factory stores, any adapter prefix included, and nothing else', () => {
+    for (const id of ['9221713007953041', 'T-42', 'local:20260913-153041-6d37f6b0', 'incident:0f1e2d3c4b5a69788796a5b4c3d2e1f0', 'github:owner.repo-17', 'asana:42', 'local:a', `local:${'a'.repeat(128)}`,
+        'jira:ABC-1', 'gitlab:17', 'my-adapter:x', 'a1:1', `${'a'.repeat(32)}:1`]) {
+        assert.equal(isTaskId(id), true, id);
+    }
+    // A one-letter prefix is a drive path (c:foo), never an adapter.
+    for (const id of ['', '-Command', 'local:', ':123', 'local:-x', 'Local:1', 'local:a:b', '1:2', 'local:a b', 'local:a/b', 'local:\u0000', `local:${'a'.repeat(129)}`,
+        `${'a'.repeat(33)}:1`, 'c:foo', 'C:foo', 'c:\\foo', '-x:1', '1ab:2', 'my_adapter:1', 'a'.repeat(129), '../x', 'local:..\\x', null, 42]) {
+        assert.equal(isTaskId(id), false, JSON.stringify(id));
+    }
+    assert.deepEqual(summarizeTasks([event(1, 'local:20260913-153041-6d37f6b0', 'task.done', { toStatus: 'done' })]).map((entry) => entry.taskId), ['local:20260913-153041-6d37f6b0'],
+        'the event log summary keeps local tasks');
 });
 
 test('status checks accept only schema version 1 and ignore volatile fields for changes', () => {

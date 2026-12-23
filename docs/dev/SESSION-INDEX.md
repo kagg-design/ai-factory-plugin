@@ -196,7 +196,10 @@ Each transcript is opened once per read, with shared access so a running
 session can keep appending, and streamed line by line. Only the compact
 messages are kept, never the whole file or tool output. For an orchestrator
 transcript, lines outside every window are skipped after reading only their
-top-level timestamp. A final line without a newline is a running write. In a
+top-level timestamp: as text when the `"timestamp":"` key occurs once in the
+line, otherwise by parsing the line. Each line is handled in one loop without a
+function call per line, so a transcript with a hundred thousand lines outside
+the task's windows is read in seconds. A final line without a newline is a running write. In a
 JSONL transcript it is parsed if it is already complete JSON, and otherwise
 skipped and reported as `partialLastLine`; in a runner log it is skipped and
 reported. Other malformed lines are counted in `skippedLines`.

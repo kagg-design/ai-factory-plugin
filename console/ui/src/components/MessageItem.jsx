@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { speakerOf, splitInjected } from '../message-text.js';
 
 // One message of a task conversation: who spoke, when (UTC, shown in local
 // time) and what. Long text and tool steps start collapsed.
@@ -14,15 +15,8 @@ const SPEAKER_STYLES = {
     system: 'bg-muted text-muted-foreground',
 };
 
-// The speaker label: 'tool' for a turn that only ran tools, the session's role
-// for its assistant turns, 'operator' for a person writing to an orchestrator.
-export function speakerOf(message) {
-    const tools = message.tools ?? [];
-    if (!message.text && tools.length) return 'tool';
-    if (message.role === 'assistant') return message.sessionRole ?? 'assistant';
-    if (message.role === 'user') return message.sessionRole === 'orchestrator' ? 'operator' : 'user';
-    return message.role ?? 'system';
-}
+// The speaker label lives with the text rules, so the Node tests check it.
+export { speakerOf };
 
 export function localTime(timestamp) {
     const time = timestamp ? new Date(timestamp) : null;
@@ -45,6 +39,25 @@ function MessageText({ text }) {
                 </button>
             )}
         </div>
+    );
+}
+
+// Injected runtime text, collapsed: what it is, and its text on demand. It is
+// open when a search link points at this message, so a match inside it shows.
+function InjectedText({ blocks, open }) {
+    const labels = [...new Set(blocks.map((block) => block.label))];
+    return (
+        <details open={open} className="mt-1 rounded-md border border-border bg-muted/40 text-xs text-muted-foreground" data-testid="injected-text">
+            <summary className="cursor-pointer select-none px-3 py-2">Injected system text: {labels.join(', ')}</summary>
+            <div className="space-y-2 border-t border-border px-3 py-2">
+                {blocks.map((block, index) => (
+                    <div key={index}>
+                        <span className="font-semibold">{block.label}</span>
+                        <p className="whitespace-pre-wrap break-words">{block.text}</p>
+                    </div>
+                ))}
+            </div>
+        </details>
     );
 }
 
@@ -77,6 +90,7 @@ function ToolSteps({ tools }) {
 export default function MessageItem({ message, highlighted }) {
     const speaker = speakerOf(message);
     const tools = message.tools ?? [];
+    const { visible, injected } = splitInjected(message.text, message.role ?? '');
     return (
         <li id={`message-${message.anchor}`} data-anchor={message.anchor}
             className={`scroll-mt-24 rounded-lg px-3 py-2 ${highlighted ? 'bg-primary-surface ring-2 ring-primary' : ''}`}>
@@ -85,7 +99,8 @@ export default function MessageItem({ message, highlighted }) {
                 <time dateTime={message.timestamp ?? undefined} title={message.timestamp ? `${message.timestamp} (UTC)` : undefined} className="text-muted-foreground">{localTime(message.timestamp)}</time>
                 <span className="min-w-0 truncate text-muted-foreground">{message.sessionRole ?? 'session'} {message.sessionId}{message.attempt ? `, attempt ${message.attempt}` : ''}</span>
             </div>
-            {message.text && <div className="mt-1"><MessageText text={message.text} /></div>}
+            {visible && <div className="mt-1"><MessageText text={visible} /></div>}
+            {injected.length > 0 && <InjectedText blocks={injected} open={Boolean(highlighted)} />}
             {tools.length > 0 && <ToolSteps tools={tools} />}
         </li>
     );

@@ -4,7 +4,7 @@ import GapBanner from '../components/GapBanner.jsx';
 import MessageItem from '../components/MessageItem.jsx';
 import SearchPanel from '../components/SearchPanel.jsx';
 import SessionNotices from '../components/SessionNotices.jsx';
-import { factoryTitle } from '../factories.js';
+import { factoryTitle, taskEntry } from '../factories.js';
 import { getJson } from '../live.js';
 import { backHref, paths } from '../routes.js';
 import { FactoryName } from './FactoryList.jsx';
@@ -52,7 +52,7 @@ export default function Conversation({ route, status }) {
     const top = useRef(null);
     const bottom = useRef(null);
     const project = status?.document?.projects?.find((entry) => entry.projectId === projectId) ?? null;
-    const task = project?.tasks?.find((entry) => entry.taskId === taskId) ?? null;
+    const task = taskEntry(project, taskId);
     const factory = project ? factoryTitle(project) : projectId;
 
     useEffect(() => {
@@ -112,6 +112,8 @@ export default function Conversation({ route, status }) {
     const earlier = useCallback(() => load('before'), [load]);
     const later = useCallback(() => load('after'), [load]);
     const atEnd = state.total !== null && state.hi >= state.total;
+    // A conversation that could not be read at all offers no paging.
+    const failed = !state.loading && state.total === null;
     useNear(top, earlier, ready && state.lo > 0, state.lo);
     useNear(bottom, later, ready && !atEnd, state.hi);
 
@@ -121,7 +123,7 @@ export default function Conversation({ route, status }) {
             <a href={backHref(route)} className="inline-flex items-center rounded-md border border-input bg-background px-4 py-2 text-xs font-semibold uppercase tracking-widest text-foreground shadow-sm hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2">{backHref(route) === paths.factory(projectId) ? `Back to ${factory}` : 'Back'}</a>
             <Card className="space-y-1 p-4">
                 <h1 className="truncate text-lg font-semibold">{task?.title ?? `Task ${taskId}`}</h1>
-                <p className="text-xs text-muted-foreground">{project ? <FactoryName project={project} /> : projectId} &middot; {taskId} - {state.total === null ? 'reading sessions...' : `messages ${state.messages.length ? `${state.lo + 1}-${state.hi}` : 0} of ${state.total} loaded`}</p>
+                <p className="text-xs text-muted-foreground">{project ? <FactoryName project={project} /> : projectId} &middot; {taskId} - {failed ? 'not read' : state.total === null ? 'reading sessions...' : `messages ${state.messages.length ? `${state.lo + 1}-${state.hi}` : 0} of ${state.total} loaded`}</p>
             </Card>
             <SearchPanel projectId={projectId} taskId={taskId} from={route.from ?? paths.factory(projectId)} label="Search this conversation" />
             {target && !target.found && (
@@ -143,7 +145,8 @@ export default function Conversation({ route, status }) {
                     {state.messages.map((message) => <MessageItem key={message.anchor} message={message} highlighted={target?.found && message.anchor === target.message} />)}
                 </ol>
                 <div ref={bottom} />
-                {!state.loading && (
+                {failed && <p className="p-2 text-sm text-muted-foreground" data-testid="conversation-unread">No messages could be read; see the error above.</p>}
+                {!state.loading && !failed && (
                     <div className="flex items-center gap-2 p-2 text-xs text-muted-foreground">
                         {atEnd ? <span className="flex-1">End of the conversation.</span> : <span className="flex-1">More messages below.</span>}
                         <SecondaryButton onClick={later}>{atEnd ? 'Check for new messages' : 'Load later'}</SecondaryButton>

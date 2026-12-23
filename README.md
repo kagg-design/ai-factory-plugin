@@ -1522,6 +1522,39 @@ factory purge -Repository D:\Projects\ExampleApp -Yes -Force
 `-Force` may remove registered worktrees and their uncommitted changes. Use it
 only after manual inspection.
 
+An old factory record, one whose repository is unknown or gone (`orphaned` in
+`factory status --json --all`), has no repository to run `factory purge` in.
+Remove its runtime folder from any folder by its project ID:
+
+```powershell
+factory purge record example-app-0a1b2c3d
+factory purge record example-app-0a1b2c3d -Yes
+```
+
+The first command is a preview of the folder, its runtime home, configured
+repo, reason and when its state was last written. It refuses a live factory,
+an unreadable one and one with a live process (scheduler, orchestrator, worker,
+review, launch or cleanup process, a held test lane or state lock, a running
+preview; an owner file it cannot read counts as live), removes only
+`<runtime home>\projects\<project-id>` while holding the project's state lock,
+and records each attempt in `<runtime home>\removed-records.jsonl`. The folder
+is first renamed to a hidden `.removing-<id>-<stamp>` folder, which fails while
+a file in it is open; if deleting it then stops halfway, the next confirmed
+`factory purge record` run finishes it, after its own record was checked and
+removed and only under the state lock of the leftover's record (a leftover
+whose lock another command holds is skipped and named). A task that is
+starting, planning or running refuses the removal as well.
+
+When the same project ID has a folder in more than one runtime home, removing
+one would bring the next back as the record, so the command names every copy
+and refuses; `-AllCopies` removes every copy, only when each one is old,
+readable and idle. A copy whose state was written within the last 7 days may
+still be a live factory, whatever its reason (a repository on an unplugged or
+unmapped drive reads as missing): it needs `-Force`. A copy in the `runtime\`
+folder of a plugin checkout, which the plugin repository protects, needs
+`-IncludePluginRuntime`. `-ExpectedFolder <folder>`, given once per folder,
+refuses unless the folders that would go are exactly those folders.
+
 After each repository is safely cleaned, deleting the plugin directory removes
 the factory completely. Normal Claude Code sessions launched without
 `start-factory` never see `/factory`.

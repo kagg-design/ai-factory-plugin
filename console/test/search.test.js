@@ -72,7 +72,7 @@ test('search parameters are validated before anything is read', () => withConsol
     assert.equal((await getJson(url('/api/factories/nope-00000000/search?q=a'))).status, 404);
     const unknown = await getJson(url(`${BASE}/search?q=a&taskId=T-404`));
     assert.equal(unknown.status, 404);
-    assert.match(unknown.body.error.message, /Task 'T-404' is not in the status document/);
+    assert.match(unknown.body.error.message, /does not know task 'T-404'/);
     assert.ok(!sources.calls.some(([name, args]) => name === 'sessions' && args.taskId === 'T-404'));
     const quiet = (await getJson(url('/api/factories/quiet-11223344/search?q=a'))).body;
     assert.equal(quiet.error.kind, 'repository-unresolved');
@@ -86,6 +86,24 @@ test('search is GET-only and refuses cross-site requests', () => withConsole({},
     assert.equal((await rawRequest(port, { path, headers: { Host: 'example.invalid' } })).status, 403);
     assert.ok(!sources.calls.some(([name]) => name === 'sessions'), 'a refused request reads nothing');
 }));
+
+test('a factory search also reads the recently finished tasks and names every task it searched', async () => {
+    const status = structuredClone(fixture('status-v1.json'));
+    const finished = Array.from({ length: 12 }, (_, index) => ({ taskId: `local:20261201-1010${String(index).padStart(2, '0')}-0a0b0c0d`, title: `Done ${index}`, status: 'done', finishedAt: null }));
+    status.projects[0].finishedTasks = finished;
+    const read = conversations();
+    const sources = fakeSources({ status, conversation: (args) => (args.taskId.startsWith('local:') ? pagedConversation([message(0, 'c1', { text: `needle of ${args.taskId}` })])(args) : read(args)) });
+    await withConsole({ sources }, async ({ url }) => {
+        const { body } = await getJson(url(`${BASE}/search?q=needle`));
+        assert.equal(body.complete, true);
+        assert.deepEqual(body.tasks.map((task) => [task.taskId, task.title, task.finished]),
+            [['T-42', 'Add export', false], ['T-43', 'Fix import', false], ...finished.slice(0, 10).map((task) => [task.taskId, task.title, true])]);
+        assert.ok(body.results.some((result) => result.taskId === finished[0].taskId));
+        const older = await getJson(url(`${BASE}/search?q=needle&taskId=${encodeURIComponent(finished[11].taskId)}`));
+        assert.equal(older.status, 200, 'a single older finished task can still be searched');
+        assert.deepEqual(older.body.tasks.map((task) => task.state), ['searched']);
+    });
+});
 
 test('a search that outlasts its budget lists pending tasks and finds them later', async () => {
     let release;

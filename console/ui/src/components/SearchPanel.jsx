@@ -30,6 +30,22 @@ function Marked({ text, query }) {
     return parts;
 }
 
+// Which conversations a factory search read: its unfinished tasks and the most recently finished ones.
+function SearchedTasks({ tasks }) {
+    if (!tasks.length) return <p className="text-xs text-muted-foreground" data-testid="searched-tasks">The factory has no task conversation to search.</p>;
+    const finished = tasks.filter((task) => task.finished).length;
+    return (
+        <details className="text-xs text-muted-foreground" data-testid="searched-tasks">
+            <summary className="cursor-pointer select-none">
+                Searched {tasks.length} task{tasks.length === 1 ? '' : 's'}: {tasks.length - finished} unfinished, {finished} recently finished.
+            </summary>
+            <ul className="mt-1 space-y-0.5 ps-4">
+                {tasks.map((task) => <li key={task.taskId} className="break-words"><span className="font-mono">{task.taskId}</span>{task.title ? ` \u00B7 ${task.title}` : ''}{task.state === 'searched' ? '' : ` (${task.state})`}</li>)}
+            </ul>
+        </details>
+    );
+}
+
 // Search in one task's conversation (taskId) or in every task of a factory.
 // The server reads whole conversations; a search that is still reading some
 // tasks is asked again until they are done.
@@ -84,6 +100,7 @@ export default function SearchPanel({ projectId, taskId = null, from, label }) {
             {pending.length > 0 && <GapBanner tone="info" title="Still reading conversations" items={pending.map((task) => task.taskId)}>{poll >= POLLS ? 'The reads took too long; search again later.' : 'Results update when these reads finish.'}</GapBanner>}
             {failed.length > 0 && <GapBanner tone="danger" title="Some conversations could not be searched" items={failed.map((task) => `${task.taskId}: ${task.error?.message}`)} />}
             {truncated.length > 0 && <GapBanner tone="caution" title="Only the first messages were searched" items={truncated.map((task) => `${task.taskId}: ${task.messages} messages`)} />}
+            {answer && !answer.error && !taskId && <SearchedTasks tasks={answer.tasks ?? []} />}
             {answer && !answer.error && (
                 <div className="space-y-1">
                     <p className="text-xs text-muted-foreground">

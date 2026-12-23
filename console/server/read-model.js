@@ -12,7 +12,7 @@ import {
 import {
     ConversationStore, describeMatch, findMatches, FULL_PAGE, locateMessage, pageFits, pageOf, readWholeConversation,
 } from './conversation-store.js';
-import { buildInbox, parseInspectDetails, questionAnchor } from './inbox.js';
+import { buildInbox, parseInspectDetails, parseTaskDetails, questionAnchor } from './inbox.js';
 
 const sourceError = (kind, error) => ({ kind, message: String(error?.message ?? error) });
 // Events after which a factory's open records or their answerable flag can differ.
@@ -45,6 +45,12 @@ export function createLimiter(limit) {
     };
     return (job) => new Promise((resolve, reject) => { waiting.push({ job, resolve, reject }); next(); });
 }
+
+// The most recently finished tasks a factory search reads besides the unfinished ones.
+export const SEARCH_FINISHED = 10;
+
+// The finished tasks the status document names (docs/status-json.md), newest first.
+const finishedTasks = (project) => (Array.isArray(project?.finishedTasks) ? project.finishedTasks : []).filter((task) => isTaskId(task?.taskId));
 
 // The factories the console shows and watches: every one but old records without a repository.
 const liveProjects = (document) => (document?.projects ?? []).filter((project) => !isOrphaned(project));
@@ -318,8 +324,49 @@ export class ReadModel extends EventEmitter {
         return pending;
     }
 
+    // State, reason, branch, commit, worktree and review verdict of a task the
+    // factory knows, from `factory inspect -NoReconcile`, once per status read
+    // of the task: { unknownTask: true } for any other ID, nothing is read then.
+    async getTaskDetails(projectId, taskId) {
+        const { project, orphaned } = await this.findLiveProject(projectId);
+        if (!project) return null;
+        if (orphaned) return { orphaned: true };
+        if (!(await this.knowsTask(project, taskId))) return { unknownTask: true };
+        const task = (project.tasks ?? []).find((item) => item?.taskId === taskId) ?? null;
+        // A finished task no longer changes: its version is its finished entry,
+        // so a status read of the factory does not run inspect again.
+        const finished = task ? null : (project.finishedTasks ?? []).find((item) => item?.taskId === taskId) ?? null;
+        const version = task ? `${task.status ?? ''}@${task.updatedAt ?? ''}` : `finished@${finished?.status ?? 'event-log'}@${finished?.finishedAt ?? ''}`;
+        const key = `task\0${projectId}/${taskId}`;
+        if (this.details.get(key)?.version === version) return this.details.get(key).value;
+        if (!project.repositoryPath) return { projectId, taskId, version, details: null, error: { kind: 'repository-unresolved', message: 'The factory has no known repository path.' } };
+        const reading = `${key}@${version}`;
+        if (this.detailReads.has(reading)) return this.detailReads.get(reading);
+        const pending = this.limit(async () => {
+            try {
+                const value = { projectId, taskId, version, details: parseTaskDetails(await this.sources.readTaskDetails({ repositoryPath: project.repositoryPath, taskId })), error: null };
+                this.details.set(key, { version, value });
+                return value;
+            } catch (error) {
+                return { projectId, taskId, version, details: null, error: sourceError('inspect-read', error) };
+            }
+        }).finally(() => this.detailReads.delete(reading));
+        this.detailReads.set(reading, pending);
+        return pending;
+    }
+
     async projectEvents(project) {
         return this.projects.get(project.projectId) ?? this.readProjectEvents(project);
+    }
+
+    // Whether the factory knows a task: one the status document lists, one of
+    // its finished tasks, or one its event log names. Nothing is read or
+    // started for any other ID.
+    async knowsTask(project, taskId) {
+        if (!isTaskId(taskId)) return false;
+        if ((project.tasks ?? []).some((task) => task?.taskId === taskId) || finishedTasks(project).some((task) => task.taskId === taskId)) return true;
+        const entry = projectDataPath(project) ? await this.projectEvents(project) : null;
+        return (entry?.events ?? []).some((event) => event?.taskId === taskId);
     }
 
     async getFactory(projectId) {
@@ -469,8 +516,8 @@ export class ReadModel extends EventEmitter {
         if (!repositoryPath) {
             return { projectId, taskId, conversation: null, problems: [], notices: [], reconcile: null, error: { kind: 'repository-unresolved', message: 'The factory has no known repository path; its sessions cannot be read.' } };
         }
-        // Nothing is started for a task the status document does not list.
-        if (!isTaskId(taskId) || !(project.tasks ?? []).some((task) => task?.taskId === taskId)) return { unknownTask: true };
+        // Nothing is started for a task the factory does not know; a finished one opens too.
+        if (!(await this.knowsTask(project, taskId))) return { unknownTask: true };
         const shared = await this.reconcileProject(projectId, repositoryPath);
         const reconcile = { ran: shared?.ran ?? false, at: new Date(this.reconciledAt.get(projectId)).toISOString(), error: shared?.error ?? null };
         const read = (from) => this.sources.readConversation({ repositoryPath, taskId, offset: from, limit });
@@ -521,15 +568,19 @@ export class ReadModel extends EventEmitter {
         return job;
     }
 
-    // Literal search over whole conversations: one task, or every task the
-    // status document lists. Reads that outlast the budget keep running in the
-    // search job, so asking again finds them there.
+    // Literal search over whole conversations: one task the factory knows, or
+    // every unfinished task of the status document and its SEARCH_FINISHED
+    // most recently finished ones. The answer names each task it searched.
+    // Reads that outlast the budget keep running in the search job, so asking
+    // again finds them there.
     async search(projectId, { query, taskId = null, offset = 0, limit = 20, budgetMs = this.searchBudgetMs }) {
         const { project, orphaned } = await this.findLiveProject(projectId);
         if (!project) return null;
         if (orphaned) return { orphaned: true };
-        const listed = (project.tasks ?? []).map((task) => task?.taskId).filter(isTaskId);
-        if (taskId !== null && !listed.includes(taskId)) return { unknownTask: true };
+        const titles = new Map();
+        for (const task of [...finishedTasks(project), ...(project.tasks ?? [])]) if (isTaskId(task?.taskId)) titles.set(task.taskId, { title: task.title ?? null, finished: !(project.tasks ?? []).includes(task) });
+        const listed = [...new Set([...(project.tasks ?? []).map((task) => task?.taskId).filter(isTaskId), ...finishedTasks(project).slice(0, SEARCH_FINISHED).map((task) => task.taskId)])];
+        if (taskId !== null && !(await this.knowsTask(project, taskId))) return { unknownTask: true };
         const answer = (fields) => ({ projectId, query, taskId, results: [], paging: { offset, limit, returned: 0, total: 0, nextOffset: null }, tasks: [], complete: true, error: null, ...fields });
         if (!project.repositoryPath) {
             return answer({ error: { kind: 'repository-unresolved', message: 'The factory has no known repository path; its sessions cannot be read.' } });
@@ -546,12 +597,13 @@ export class ReadModel extends EventEmitter {
         const matches = [];
         for (const id of ids) {
             const read = job.settled.get(id);
-            if (!read) { tasks.push({ taskId: id, state: 'pending' }); continue; }
-            if (read.error) { tasks.push({ taskId: id, state: 'error', error: read.error }); continue; }
+            const named = { taskId: id, title: titles.get(id)?.title ?? null, finished: titles.get(id)?.finished ?? null };
+            if (!read) { tasks.push({ ...named, state: 'pending' }); continue; }
+            if (read.error) { tasks.push({ ...named, state: 'error', error: read.error }); continue; }
             // Repeats and later pages of one query reuse its matches.
             if (read.memo?.query !== query) read.memo = { query, matches: findMatches(read.whole.messages, query) };
             const found = read.memo.matches;
-            tasks.push({ taskId: id, state: 'searched', messages: read.whole.total, truncated: read.whole.truncated, matches: found.length, problems: conversationProblems(read.whole.meta).length });
+            tasks.push({ ...named, state: 'searched', messages: read.whole.total, truncated: read.whole.truncated, matches: found.length, problems: conversationProblems(read.whole.meta).length });
             for (const match of found) matches.push({ id, match, messages: read.whole.messages });
         }
         const results = matches.slice(offset, offset + limit).map(({ id, match, messages }) => ({ taskId: id, ...describeMatch(messages, match, query) }));

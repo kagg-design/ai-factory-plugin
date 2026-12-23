@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { inboxKey } from './inbox-view.js';
 import { forgetRefused, readStored, STORED, writeStored } from './pairing-store.js';
 import { serialLoader } from './serial.js';
 
@@ -190,6 +191,22 @@ export function useLiveConsole() {
     }, []);
 
     return { status, loadError, connection, lastMessageAt, readStates, lastEvents, questionsVersion, onEvents, reload };
+}
+
+// /api/inbox, read once for every screen and again when a question changes on
+// the stream or a decision or operator item changes in the status: the header
+// badge, the inbox and the factory screen's task links show the same read.
+// { value, error, reload }; a failed read keeps the last value.
+export function useInbox(live) {
+    const [state, setState] = useState({ value: null, error: null });
+    const reload = useCallback(() => getJson('/api/inbox').then((value) => setState({ value, error: null }),
+        (failure) => setState((current) => ({ ...current, error: failure.message }))), []);
+    const key = inboxKey(live.status);
+    useEffect(() => {
+        const timer = setTimeout(reload, 150);
+        return () => clearTimeout(timer);
+    }, [reload, key, live.questionsVersion]);
+    return { ...state, reload };
 }
 
 // A counter that changes when the factory's event log changed or the snapshot was reloaded:

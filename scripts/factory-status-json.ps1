@@ -32,6 +32,37 @@ function Get-FactoryStatusRuntimeHomes {
     return $homes.ToArray()
 }
 
+# A runtime home inside a plugin checkout: the legacy runtime/ folder of this
+# plugin, or a runtime/ folder next to another checkout's factory.ps1 and
+# MANIFEST.json. The plugin repository protects that folder (CLAUDE.md).
+function Test-FactoryStatusPluginRuntimeHome {
+    param([Parameter(Mandatory = $true)][string]$RuntimeHome, [Parameter(Mandatory = $true)][string]$PluginRoot)
+
+    $full = [IO.Path]::GetFullPath($RuntimeHome).TrimEnd('\', '/')
+    if ($full -ieq [IO.Path]::GetFullPath((Join-Path $PluginRoot 'runtime')).TrimEnd('\', '/')) { return $true }
+    $checkout = Split-Path $full -Parent
+    return (Split-Path $full -Leaf) -ieq 'runtime' -and [bool]$checkout -and
+        (Test-Path -LiteralPath (Join-Path $checkout 'factory.ps1') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $checkout 'MANIFEST.json') -PathType Leaf)
+}
+
+# A later copy of a project key, with what a removal of the record checks of
+# it: why it would count as old and when its state was written. Both are null
+# when it cannot be read.
+function Get-FactoryStatusShadowedCopy {
+    param([Parameter(Mandatory = $true)]$Copy)
+
+    $data = Join-Path (Join-Path ([string]$Copy.runtimeHome) 'projects') ([string]$Copy.projectId)
+    $reason = $null; $written = $null
+    try {
+        $statePath = Join-Path $data 'state.json'
+        $written = (Get-Item -LiteralPath $statePath -Force).LastWriteTimeUtc.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+        $state = Read-FactoryJson -Path $statePath -RetryCount 1
+        $repository = Resolve-FactoryStatusRepository -ProjectKey ([string]$Copy.projectId) -ProjectData $data -State $state
+        $reason = if (-not $repository) { 'repository-unknown' } elseif (-not (Test-Path -LiteralPath $repository -PathType Container)) { 'repository-missing' } else { $null }
+    } catch { $reason = $null }
+    return [ordered]@{ projectId = [string]$Copy.projectId; runtimeHome = [string]$Copy.runtimeHome; shadowedBy = [string]$Copy.shadowedBy; orphanReason = $reason; stateWrittenAt = $written }
+}
+
 function Get-FactoryStatusProjectEntries {
     param([string[]]$RuntimeHomes)
 
@@ -275,19 +306,83 @@ function ConvertTo-FactoryStatusItem {
     }
 }
 
+# The newest rows of the completed archive, read from its last bytes only: it
+# is append-only, rows are under 1 KB, and a status read needs no more than the
+# newest finished tasks (a busy factory's holds hundreds of rows). Rows are checked
+# loosely; an unreadable archive gives none.
+function Read-FactoryStatusArchiveTail {
+    param($Context, [int]$MaximumBytes = 262144)
+
+    try {
+        $path = Get-FactoryCompletedArchivePath $Context
+        if (-not [IO.File]::Exists($path)) { return @() }
+        $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $start = [Math]::Max(0L, $stream.Length - $MaximumBytes)
+            $stream.Position = $start
+            $text = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false)).ReadToEnd()
+        } finally { $stream.Dispose() }
+        $lines = @($text.Split([char]10))
+        # A cut first line is a part of a row, never a whole one.
+        if ($start -gt 0) { $lines = @($lines | Select-Object -Skip 1) }
+        return @(foreach ($line in $lines) {
+            if (-not $line.Trim()) { continue }
+            try { $row = ConvertFrom-Json -InputObject $line.TrimEnd([char]13) -DateKind String } catch { continue }
+            if ($row -is [pscustomobject] -and [string]$row.id -and [string]$row.outcome -in @('production', 'development', 'rejected')) { $row }
+        })
+    } catch { return @() }
+}
+
+function Get-FactoryStatusFinishedTasks {
+    param($Context, $State, [int]$Limit = 50)
+
+    # Finished tasks the task list leaves out, newest first: the ledger's done
+    # tasks and the completed archive's rows (cleaned up or rejected), so a
+    # reader can name a task the event log mentions. An unreadable archive
+    # leaves the ledger's tasks.
+    $time = { param($Value) $parsed = ConvertFrom-FactoryRoundtripTimestamp $Value; if ($parsed.success) { $parsed.value.ToUniversalTime().ToString('o', [Globalization.CultureInfo]::InvariantCulture) } else { $null } }
+    $title = { param($Value) ConvertTo-FactoryArchiveText (ConvertTo-FactoryStatusLine -Value $Value -Fallback 'Untitled task' -MaximumLength 0) }
+    $byId = @{}
+    foreach ($row in @(Read-FactoryStatusArchiveTail -Context $Context)) {
+        $id = [string]$row.id
+        $at = & $time $(if ($row.landedAt) { $row.landedAt } else { $row.archivedAt })
+        if (-not $id -or ($byId.ContainsKey($id) -and [string]$byId[$id].finishedAt -ge [string]$at)) { continue }
+        $byId[$id] = [ordered]@{ taskId = $id; title = & $title $row.title; status = $(if ([string]$row.outcome -eq 'rejected') { 'rejected' } else { 'done' }); finishedAt = $at }
+    }
+    foreach ($task in @(@($State.tasks) | Where-Object { [string]$_.status -eq 'done' })) {
+        $id = [string](Get-FactoryNestedValue $task 'id' '')
+        if (-not $id) { continue }
+        $byId[$id] = [ordered]@{ taskId = $id; title = & $title (Get-FactoryNestedValue $task 'title' $null); status = 'done'; finishedAt = & $time (Get-FactoryNestedValue $task 'updatedAt') }
+    }
+    return @($byId.Values | Sort-Object @{ Expression = { [string]$_.finishedAt }; Descending = $true }, @{ Expression = { [string]$_.taskId } } | Select-Object -First $Limit)
+}
+
+# One published line of a configured name or a title: controls, the line and
+# paragraph separators and the bidirectional embeddings, overrides and isolates
+# become spaces; it is cut to MaximumLength (0: not cut) without splitting a
+# surrogate pair; and one with nothing visible left after the cut (only U+200B
+# or U+FEFF, say) gives the fallback.
+function ConvertTo-FactoryStatusLine {
+    param($Value, [string]$Fallback = '', [int]$MaximumLength = 64)
+
+    if ($Value -isnot [string]) { return $Fallback }
+    $line = ConvertTo-CliLine -Value ($Value -replace '[\p{Cc}\u2028\u2029\u202A-\u202E\u2066-\u2069]', ' ')
+    if ($MaximumLength -gt 0 -and $line.Length -gt $MaximumLength) {
+        $cut = if ([char]::IsHighSurrogate($line[$MaximumLength - 1])) { $MaximumLength - 1 } else { $MaximumLength }
+        $line = $line.Substring(0, $cut).TrimEnd()
+    }
+    if ($line -notmatch '[\p{L}\p{N}\p{S}\p{P}]') { return $Fallback }
+    return $line
+}
+
 function Get-FactoryStatusTitle {
     param($Config, [string]$Name)
 
-    # The session-name alias rule: orchestrator.name, but never the old default.
-    # Published as one trimmed line of at most 64 characters.
+    # The session-name alias rule: orchestrator.name, but never the old default,
+    # as one line of at most 64 characters (ConvertTo-FactoryStatusLine).
     $configured = Get-FactoryNestedValue (Get-FactoryNestedValue $Config 'orchestrator') 'name' $null
-    if ($configured -isnot [string]) { return $Name }
-    $line = ConvertTo-CliLine -Value ($configured -replace '\p{Cc}', ' ')
-    if ($line.Length -gt 64) {
-        $cut = if ([char]::IsHighSurrogate($line[63])) { 63 } else { 64 }
-        $line = $line.Substring(0, $cut).TrimEnd()
-    }
-    if ($line -and $line -cne 'Claude Factory Orchestrator') { return $line }
+    $line = ConvertTo-FactoryStatusLine -Value $configured -Fallback $Name
+    if ($line -cne 'Claude Factory Orchestrator') { return $line }
     return $Name
 }
 
@@ -303,9 +398,11 @@ function Get-FactoryStatusProject {
     if (Test-Path -LiteralPath $configPath -PathType Leaf) {
         try { $config = Read-FactoryJson -Path $configPath -RetryCount 2 } catch { $configError = $_ }
     }
+    $configRepo = [string](Get-FactoryNestedValue $config 'repo' '')
     $record = [ordered]@{
         projectId = [string]$Entry.projectKey; name = $name; title = Get-FactoryStatusTitle -Config $config -Name $name
-        repositoryPath = $null; runtimeHome = [string]$Entry.runtimeHome; orphaned = $false; orphanReason = $null
+        repositoryPath = $null; runtimeHome = [string]$Entry.runtimeHome; configRepo = $(if ($configRepo) { ConvertTo-CliLine -Value $configRepo } else { $null })
+        orphaned = $false; orphanReason = $null
     }
     $orphanReason = $null
     try {
@@ -367,6 +464,7 @@ function Get-FactoryStatusProject {
         $record.boardIntake = [ordered]@{ notice = $(if ($intakeNotice) { $intakeNotice } else { $null })
             failedPickups = [ordered]@{ count = [int]$failures.count; claimed = [int]$failures.claimed; latestTicketIds = @($failures.latestTicketIds) } }
         $record.tasks = $tasks
+        $record.finishedTasks = @(Get-FactoryStatusFinishedTasks -Context $context -State $state)
         $record.operatorItems = $operatorItems
         $record.orchestratorItems = $orchestratorItems
     } catch {
@@ -385,6 +483,7 @@ function Get-FactoryStatusDocument {
     if (-not (Get-Command Test-FactoryRockTaskLaunchPrerequisites -ErrorAction SilentlyContinue)) {
         try { . (Join-Path $PSScriptRoot 'rock-common.ps1') } catch {}
     }
+    if (-not (Get-Command Read-FactoryCompletedArchive -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'completed-archive.ps1') }
     $now = [DateTime]::UtcNow
     $projects = @(foreach ($entry in @($Entries)) { Get-FactoryStatusProject -Entry $entry -PluginRoot $PluginRoot -NowUtc $now })
     $healthy = @($projects | Where-Object { $_.ok })
@@ -395,7 +494,9 @@ function Get-FactoryStatusDocument {
         generatedAt = $now.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
         scope = $Scope
         machine = [ordered]@{
-            pluginVersion = $version; runtimeHomes = @($RuntimeHomes); shadowedProjects = @($Shadowed)
+            pluginVersion = $version; runtimeHomes = @($RuntimeHomes)
+            pluginRuntimeHomes = @($RuntimeHomes | Where-Object { Test-FactoryStatusPluginRuntimeHome -RuntimeHome $_ -PluginRoot $PluginRoot })
+            shadowedProjects = @($Shadowed | ForEach-Object { Get-FactoryStatusShadowedCopy -Copy $_ })
             projectCount = $projects.Count; errorCount = $projects.Count - $healthy.Count
             orphanedCount = @($projects | Where-Object { $_.orphaned }).Count
             runningCount = @($healthy | Where-Object { $_.state -eq 'running' }).Count

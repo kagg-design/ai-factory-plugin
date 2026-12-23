@@ -3,8 +3,9 @@ import { createRoot } from 'react-dom/client';
 import { Card, SecondaryButton } from './components/base.jsx';
 import GapBanner from './components/GapBanner.jsx';
 import Header from './components/Header.jsx';
-import { overview, pageTitle } from './factories.js';
-import { useLiveConsole } from './live.js';
+import { pageTitle } from './factories.js';
+import { inboxWaiting } from './inbox-view.js';
+import { useInbox, useLiveConsole } from './live.js';
 import { buildTable, matchRoute, paths } from './routes.js';
 import './styles/app.css';
 
@@ -43,7 +44,10 @@ function Unknown() {
 }
 
 function App() {
-    const live = useLiveConsole();
+    const stream = useLiveConsole();
+    const inbox = useInbox(stream);
+    // Every screen reads the shared inbox from live.inbox.
+    const live = { ...stream, inbox };
     const hash = useHash();
     const match = useMemo(() => matchRoute(TABLE, hash), [hash]);
     const Screen = match?.route.component ?? Unknown;
@@ -52,7 +56,7 @@ function App() {
     return (
         <div className="flex min-h-screen flex-col bg-app-background">
             <Header connection={live.connection} onHome={() => navigate(paths.overview())} onMetrics={() => navigate(paths.metrics())} metricsActive={match?.route.name.startsWith('metrics') ?? false}
-                waiting={overview(live.status?.document).machine?.operatorItems ?? 0} inbox={match?.route.name === 'inbox'} />
+                waiting={inboxWaiting(inbox.value) ?? 0} inbox={match?.route.name === 'inbox'} />
             <main className="mx-auto w-full max-w-3xl flex-1 space-y-4 px-4 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-6">
                 <StaleNotice connection={live.connection} lastMessageAt={live.lastMessageAt} />
                 <Screen key={match?.route.name ?? 'unknown'} live={live} params={match?.params ?? {}} query={match?.query ?? {}} navigate={navigate} />

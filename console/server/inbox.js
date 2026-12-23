@@ -1,10 +1,12 @@
-// The inbox: every open question record and every GO or MY CALL decision of
-// the factories in the status document, but for old factory records without a
-// repository, grouped by task, newest first. Pure
-// functions over what the read model already holds; nothing here reads.
+// The inbox: every open question record, every GO or MY CALL decision and
+// every other operator item of the factories in the status document, but for
+// old factory records without a repository, grouped by task (a factory's item
+// without a task is a group of its own), newest first. Its counts are exactly
+// what it lists. Pure functions over what the read model already holds;
+// nothing here reads.
 
 import { decisionVersion, isDecisionTask, isRecordId } from './answers.js';
-import { factoryTitle, isOrphaned } from './contracts.js';
+import { factoryTitle, isOrphaned, isTaskId } from './contracts.js';
 
 const time = (value) => {
     const parsed = Date.parse(value ?? '');
@@ -37,6 +39,12 @@ function inboxDecision(project, task) {
     };
 }
 
+// An operator item the inbox shows as it is: what it waits on, why and the command that settles it.
+function inboxAttention(item) {
+    return { type: String(item.type ?? 'other'), kind: item.kind ?? null, title: item.title || null, stage: item.stage ?? null, label: item.label ?? null,
+        reason: item.reason ?? null, command: item.command ?? null, since: item.since ?? null };
+}
+
 // reads: Map projectId -> { records, error } from `factory question list --json`.
 export function buildInbox(document, reads = new Map()) {
     const groups = new Map();
@@ -49,12 +57,13 @@ export function buildInbox(document, reads = new Map()) {
         // The folder name, shown small beside the title when the two differ.
         const factoryName = typeof project.name === 'string' && project.name ? project.name : null;
         const tasks = new Map((project.tasks ?? []).map((task) => [task?.taskId, task]));
-        const group = (taskId) => {
-            const key = `${project.projectId}/${taskId}`;
+        // taskId null: the factory's own items, keyed '<projectId>/'.
+        const group = (taskId, title = null) => {
+            const key = `${project.projectId}/${taskId ?? ''}`;
             if (!groups.has(key)) {
                 const task = tasks.get(taskId);
                 groups.set(key, { key, projectId: project.projectId, factory, factoryName, taskId,
-                    title: task?.title ?? null, stage: task?.stage ?? null, label: task?.label ?? null, records: [], decision: null });
+                    title: task?.title ?? title ?? null, stage: task?.stage ?? null, label: task?.label ?? null, records: [], decision: null, attention: [] });
             }
             return groups.get(key);
         };
@@ -72,20 +81,34 @@ export function buildInbox(document, reads = new Map()) {
         for (const task of project.tasks ?? []) {
             if (isDecisionTask(task)) group(task.taskId).decision = inboxDecision(project, task);
         }
+        // Every other operator item, so each one the status counts is shown:
+        // a GO or MY CALL item is its decision, a question item its open records.
+        for (const item of project.operatorItems ?? []) {
+            if (!item || typeof item !== 'object') continue;
+            const taskId = isTaskId(item.taskId) ? item.taskId : null;
+            const shown = taskId === null ? null : groups.get(`${project.projectId}/${taskId}`);
+            if ((item.type === 'go' || item.type === 'my-call') && shown?.decision) continue;
+            if (item.type === 'question' && shown?.records.length) continue;
+            group(taskId, item.title || null).attention.push(inboxAttention(item));
+        }
     }
-    const newest = (entry) => Math.max(0, ...entry.records.map((record) => time(record.updatedAt ?? record.createdAt)), time(entry.decision?.since));
+    const newest = (entry) => Math.max(0, ...entry.records.map((record) => time(record.updatedAt ?? record.createdAt)), time(entry.decision?.since),
+        ...entry.attention.map((item) => time(item.since)));
     const list = [...groups.values()];
     for (const entry of list) {
         entry.records.sort((a, b) => time(b.updatedAt ?? b.createdAt) - time(a.updatedAt ?? a.createdAt));
         entry.newestAt = new Date(newest(entry)).toISOString();
     }
     list.sort((a, b) => newest(b) - newest(a) || a.key.localeCompare(b.key));
+    const records = list.reduce((sum, entry) => sum + entry.records.length, 0);
+    const decisions = list.filter((entry) => entry.decision).length;
+    const other = list.reduce((sum, entry) => sum + entry.attention.length, 0);
     return {
         groups: list, problems,
+        // waiting: what the inbox lists, one per record, decision and other item.
         counts: {
-            records: list.reduce((sum, entry) => sum + entry.records.length, 0),
-            questions: list.reduce((sum, entry) => sum + entry.records.reduce((inner, record) => inner + record.questions.length, 0), 0),
-            decisions: list.filter((entry) => entry.decision).length,
+            records, questions: list.reduce((sum, entry) => sum + entry.records.reduce((inner, record) => inner + record.questions.length, 0), 0),
+            decisions, other, waiting: records + decisions + other,
         },
     };
 }
@@ -106,9 +129,14 @@ const DETAIL_FIELDS = [
     ['Plan summary: ', 'planSummary'], ['Plan approach: ', 'planApproach'], ['Review: ', 'review'],
     ['Review summary: ', 'reviewSummary'], ['My Call: ', 'myCall'], ['Review risk: ', 'risks'], ['Rollback: ', 'rollback'],
 ];
+// What a task's details panel shows besides its events.
+const TASK_FIELDS = [
+    ['State: ', 'state'], ['Reason: ', 'reason'], ['Branch: ', 'branch'], ['Commit: ', 'commit'], ['Worktree: ', 'worktree'],
+    ['Review: ', 'review'], ['Review summary: ', 'reviewSummary'], ['Review failed: ', 'reviewFailed'],
+];
 
 // `factory inspect` prints one tree entry per field, wrapped at 120 columns.
-export function parseInspectDetails(text) {
+function inspectEntries(text) {
     const entries = [];
     for (const line of String(text ?? '').split(/\r?\n/)) {
         const start = /^[\u251C\u2514\u2570\u256D]\u2500 (.*)$/.exec(line);
@@ -116,8 +144,22 @@ export function parseInspectDetails(text) {
         if (start) entries.push(start[1].trim());
         else if (more && entries.length) entries[entries.length - 1] += ` ${more[1].trim()}`;
     }
+    return entries;
+}
+
+// State, reason, branch, commit, worktree and review verdict of any task; a field inspect does not print is null.
+export function parseTaskDetails(text) {
+    const details = Object.fromEntries(TASK_FIELDS.map(([, name]) => [name, null]));
+    for (const entry of inspectEntries(text)) {
+        const field = TASK_FIELDS.find(([prefix]) => entry.startsWith(prefix));
+        if (field) details[field[1]] ??= entry.slice(field[0].length).trim();
+    }
+    return details;
+}
+
+export function parseInspectDetails(text) {
     const details = { planSummary: null, planApproach: null, review: null, reviewSummary: null, myCall: null, risks: [], rollback: [] };
-    for (const entry of entries) {
+    for (const entry of inspectEntries(text)) {
         const field = DETAIL_FIELDS.find(([prefix]) => entry.startsWith(prefix));
         if (!field) continue;
         const value = entry.slice(field[0].length).trim();

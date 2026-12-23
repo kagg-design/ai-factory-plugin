@@ -150,6 +150,24 @@ try {
     Assert-Transcript ($pageOne.paging.total -eq 1000 -and $pageOne.paging.returned -eq 300 -and $pageOne.paging.nextOffset -eq 300 -and @($pageOne.messages).Count -eq 300) 'large transcript first page.'
     Assert-Transcript ($pageFour.paging.returned -eq 100 -and $null -eq $pageFour.paging.nextOffset -and $pageFour.messages[99].text -ceq 'm1000') 'large transcript last page.'
     Assert-Transcript ($pageOne.messages[19].tools[0].outputLength -eq 100000 -and $pageOne.sessions[0].partialLastLine) 'large transcript tool output and running last line.'
+
+    # A window filter reads the top-level time of a line: as text when the key occurs once,
+    # by parsing when a tool result nests another timestamp, and never a nested one alone:
+    # a file-history-snapshot line whose only timestamp is nested stays untimed and is kept.
+    $windowState = [pscustomobject]@{ partialLastLine = $false; skippedLines = 0; outsideWindow = 0 }
+    $windowFile = Write-Fixture 'windowed.jsonl' @(
+        '{"type":"user","timestamp":"2026-12-04T09:00:00.000Z","message":{"role":"user","content":"before"}}',
+        '{"type":"user","timestamp":"2026-12-04T13:00:00.000Z","message":{"role":"user","content":"late"},"toolUseResult":{"timestamp":"2026-12-04T10:30:00.000Z"}}',
+        '{"type":"user","timestamp":"2026-12-04T10:40:00.000Z","message":{"role":"user","content":"kept"},"toolUseResult":{"timestamp":"2026-12-04T13:30:00.000Z"}}',
+        '{"type":"user", "timestamp": "2026-12-04T10:50:00.000Z","message":{"role":"user","content":"spaced"}}',
+        '{"type":"assistant","message":{"role":"assistant","content":"untimed"}}',
+        '{"type":"file-history-snapshot","messageId":"m1","snapshot":{"messageId":"m1","trackedFileBackups":{},"timestamp":"2026-12-04T13:00:00.000Z"},"isSnapshotUpdate":false}',
+        '{"type":"user","message":{"role":"user","content":"braces { in } text {"},"timestamp":"2026-12-04T09:30:00.000Z"}',
+        '{"type":"user","timestamp":"2026-12-04T09:40:00.000Z","message":{"role":"user","content":"} } braces after {"}}',
+        '{"type":"user","timestamp":"2026-12-04T14:00:00.000Z","message":{"role":"user","content":"after"}}')
+    $window = @([pscustomobject]@{ from = [DateTime]::new(2026, 12, 4, 10, 0, 0, [DateTimeKind]::Utc); to = [DateTime]::new(2026, 12, 4, 11, 0, 0, [DateTimeKind]::Utc) })
+    $kept = @(Read-FactoryTranscriptRecords $windowFile $windowState $window | ForEach-Object { $_.number })
+    Assert-Transcript (($kept -join ',') -ceq '3,4,5,6' -and $windowState.outsideWindow -eq 5) "windowed lines: $($kept -join ','), outside $($windowState.outsideWindow)"
     Write-Host 'Session transcript regressions passed.' -ForegroundColor Green
 } finally {
     $env:CODEX_HOME = $previousCodexHome

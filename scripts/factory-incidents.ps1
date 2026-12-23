@@ -890,7 +890,8 @@ function Get-FactoryOperatorProjectAlerts {
     $projects=Join-Path $RuntimeHome 'projects'
     if(-not (Test-Path -LiteralPath $projects -PathType Container)){return}
     $day=$Now.ToUniversalTime().ToString('yyyyMMdd')
-    foreach($directory in @(Get-ChildItem -LiteralPath $projects -Directory -ErrorAction SilentlyContinue|Where-Object {-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}|Select-Object -First 200)){
+    # Dot-named folders are maintenance copies, such as a record being removed, never factories.
+    foreach($directory in @(Get-ChildItem -LiteralPath $projects -Directory -ErrorAction SilentlyContinue|Where-Object {-not $_.Name.StartsWith('.') -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}|Select-Object -First 200)){
         $path=Join-Path $directory.FullName 'state.json'
         if(-not (Test-Path -LiteralPath $path -PathType Leaf)){continue}
         try{$state=Read-FactoryJson $path}catch{continue}

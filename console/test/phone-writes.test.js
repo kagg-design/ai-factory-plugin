@@ -104,6 +104,15 @@ test('a phone paired from the owner terminal answers on the stripped path with a
     assert.equal(writes(sources).length, 1);
 }));
 
+test('a paired phone cannot remove an old factory record', () => withPhoneConsole(async ({ port, sources }) => {
+    const paired = await exchangeOnPhone(port, (await issue(port, { target: 'phone' })).body.code);
+    const proof = { Cookie: paired.headers['set-cookie'][0].split(';')[0], 'X-Console-Write-Token': paired.body.writeToken };
+    const removal = await phone(port, '/api/factories/old-55667788/remove-record', { headers: { ...json, ...proof }, body: JSON.stringify({ folder: 'C:\\FactoryRuntime\\projects\\old-55667788' }) });
+    assert.equal(removal.status, 403, removal.text);
+    assert.equal(removal.body.error.kind, 'local-only');
+    assert.deepEqual(sources.calls.filter(([name]) => name === 'remove-record'), []);
+}));
+
 test('a laptop pairing does not let the phone write, and phone writes need the ts.net page origin', () => withPhoneConsole(async ({ port, sources }) => {
     const laptop = await pairBrowser(port);
     assert.doesNotMatch(laptop.setCookie, /Secure/, 'the laptop page is plain HTTP on 127.0.0.1');

@@ -7,6 +7,29 @@
   `main`, recheck the original candidate and all approvals, preserve the
   failure record and run installation validation again.
 
+- Add `factory purge record <project-id> [-AllCopies] [-Force]
+  [-IncludePluginRuntime] [-ExpectedFolder <folder>]... [-Yes] [--json]`: removes, from any folder, the
+  runtime folder of one old factory record whose repository is unknown or
+  gone, which `factory purge` cannot reach. It previews without `-Yes`, refuses
+  a live factory, an unreadable one and one with a live process (the checks of
+  the runtime migration; an unreadable owner file counts as live), holds the
+  project's state lock, renames the folder to a hidden `.removing-*` sibling
+  before deleting it without following links, and records each attempt in
+  `<runtime home>\removed-records.jsonl`; a later run finishes a removal that
+  stopped halfway, only under the state lock of that leftover's record. A
+  record with copies in several runtime homes needs `-AllCopies`, a copy
+  written within 7 days needs `-Force` whatever its orphan reason, a copy in a
+  plugin checkout's `runtime/` folder needs `-IncludePluginRuntime`, and a
+  starting, planning or running task refuses it; `-ExpectedFolder` names every
+  folder that goes. The console's overview offers the same removal on this
+  computer's page, with a second confirmation for a plugin checkout copy.
+  `factory status --json` lists `machine.pluginRuntimeHomes` and each shadowed
+  copy's `orphanReason` and `stateWrittenAt`. The console accepts a task ID
+  with any adapter prefix the factory stores. `factory status --json` entries name their configured repo as
+  `configRepo`, and list the newest finished tasks (ledger and completed
+  archive, read from its tail) as `finishedTasks`, so the console names
+  finished tasks the event log mentions.
+
 - Run the runtime suite as three isolated groups within the test runner's
   existing process limit. Select a group with `-Only runtime-orchestration`,
   `-Only runtime-worker` or `-Only runtime-publication`. Use `-Serial -Only runtime`

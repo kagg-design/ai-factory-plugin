@@ -1,14 +1,15 @@
-// The console's two writes: an answer to an open question record and a GO or
-// reject decision. Each one reads again what it acts on, refuses anything that
-// is not exactly what the operator was shown, and runs one existing factory
-// command through `sources`. Each returns { status, body } for the response.
+// The console's writes: an answer to an open question record, a GO or reject
+// decision, and the removal of an old factory record. Each one reads again what
+// it acts on, refuses anything that is not exactly what the operator was shown,
+// and runs one existing factory command through `sources`. Each returns
+// { status, body } for the response.
 
 import { checkAnswerBody, checkDecisionBody, decisionVersion, isDecisionTask, isRecordId } from './answers.js';
-import { checkQuestionList, isOrphaned, isTaskId } from './contracts.js';
+import { checkQuestionList, isOrphaned, isProjectId, isRecentWrite, isTaskId, recordCopies, TASK_ID_RULE } from './contracts.js';
 
 const refuse = (status, kind, message, extra = {}) => ({ status, body: { error: { kind, message, ...extra } } });
 
-export function createActions({ readModel, sources }) {
+export function createActions({ readModel, sources, log = () => {} }) {
     const running = new Set();
 
     async function localFactory(projectId) {
@@ -90,7 +91,7 @@ export function createActions({ readModel, sources }) {
     }
 
     async function decide(projectId, taskId, body) {
-        if (!isTaskId(taskId)) return refuse(400, 'task-id', 'A task ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.');
+        if (!isTaskId(taskId)) return refuse(400, 'task-id', TASK_ID_RULE);
         const checked = checkDecisionBody(body);
         if (!checked.ok) return refuse(checked.status, checked.kind, checked.message);
         // The lock comes first, as in answer: a second click cannot pass the checks
@@ -120,5 +121,56 @@ export function createActions({ readModel, sources }) {
         });
     }
 
-    return { answer, decide };
+    // body { folder, copies?, force?, pluginRuntimeFolders? }: the runtime folder
+    // the operator confirmed, exactly as the console showed it; every folder of
+    // the record when it has copies in other runtime homes; force when the
+    // confirmation said a copy was written in the last 7 days; and every folder
+    // in a plugin checkout's runtime folder, which a second confirmation named.
+    // `factory purge record` checks again that each folder is old and idle, and
+    // removes only exactly those folders.
+    const strings = (value) => value === undefined || (Array.isArray(value) && value.every((item) => typeof item === 'string'));
+    const sameList = (shown, expected) => shown.length === expected.length && shown.every((item, index) => item === expected[index]);
+    async function removeRecord(projectId, body) {
+        if (!isProjectId(projectId)) return refuse(400, 'project-id', 'A factory ID starts with a letter or digit and has only letters, digits, dots, underscores and hyphens.');
+        const valid = body !== null && typeof body === 'object' && !Array.isArray(body) && Object.keys(body).every((key) => ['folder', 'copies', 'force', 'pluginRuntimeFolders'].includes(key)) &&
+            typeof body.folder === 'string' && strings(body.copies) && strings(body.pluginRuntimeFolders) && (body.force === undefined || typeof body.force === 'boolean');
+        if (!valid) return refuse(400, 'body', 'The body is { "folder": "<the runtime folder shown>", "copies": [<every folder shown>], "force": <true when it was written recently>, "pluginRuntimeFolders": [<every folder in a plugin checkout, confirmed>] }.');
+        return exclusive(`${projectId}/record`, async () => {
+            await readModel.refreshStatus();
+            const { snapshot, project } = await readModel.findProject(projectId);
+            if (!project) return refuse(404, 'unknown-project', `Factory '${projectId}' is not in the status document of this machine.`);
+            if (!isOrphaned(project)) return refuse(409, 'not-orphaned', `Factory '${projectId}' is not an old factory record without a repository; nothing is removed.`);
+            const copies = recordCopies(snapshot.document, project);
+            const folders = copies.map((copy) => copy.folder);
+            const [folder] = folders;
+            if (!folder || folders.includes(null) || body.folder !== folder || !sameList(body.copies ?? [body.folder], folders)) {
+                return refuse(409, 'changed', 'The runtime folders are not the ones shown; read the record again before removing it.', { folder, copies: folders });
+            }
+            // Recent when any copy is: factory purge record checks every copy.
+            const recent = copies.filter((copy) => isRecentWrite(copy.stateWrittenAt));
+            if (recent.length && body.force !== true) {
+                const when = recent.map((copy) => `${copy.folder} at ${copy.stateWrittenAt}`).join('; ');
+                return refuse(409, 'recent', `Its state was written within 7 days (${when}), so it may still be a live factory: an unknown or missing repository does not prove it is old. Confirm the removal with that warning.`, { stateWrittenAt: recent[0].stateWrittenAt, recent: recent.map((copy) => copy.folder) });
+            }
+            const pluginFolders = copies.filter((copy) => copy.pluginRuntime).map((copy) => copy.folder);
+            if (!sameList(body.pluginRuntimeFolders ?? [], pluginFolders)) {
+                return refuse(409, 'plugin-runtime', `${pluginFolders.join('; ')} ${pluginFolders.length > 1 ? 'are' : 'is'} in the runtime folder of a plugin checkout, which the plugin's repository protects. Confirm ${pluginFolders.length > 1 ? 'those folders' : 'that folder'} by name.`, { pluginRuntimeFolders: pluginFolders });
+            }
+            let result;
+            try {
+                result = await sources.removeRecord({ projectId, folders, allCopies: folders.length > 1, force: recent.length > 0, includePluginRuntime: pluginFolders.length > 0 });
+            } catch (error) {
+                log(`removing old factory record ${projectId} failed: ${error.message}`);
+                const running = error?.kind === 'timeout' && error.exited
+                    ? { status: 202, hold: error.exited.then(() => readModel.refreshStatus().catch(() => null)), body: { running: true, message: 'factory purge record is still running. The overview updates when it finishes; do not send it again.' } }
+                    : null;
+                return running ?? cliRefusal(error);
+            }
+            log(`removed old factory record ${projectId} (${folders.join(', ')})`);
+            await readModel.refreshStatus().catch(() => null);
+            return { status: 200, body: { result } };
+        });
+    }
+
+    return { answer, decide, removeRecord };
 }

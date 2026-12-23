@@ -10,6 +10,8 @@
 // and the only ways it writes, each an existing operator command:
 //   - `factory question answer RECORD_ID --qN yes|no|other:TEXT [--note TEXT]`
 //   - `factory go TASK_ID` and `factory reject TASK_ID -Keep [REASON]`
+//   - `factory purge record PROJECT_ID -ExpectedFolder FOLDER... [-AllCopies] [-Force] [-IncludePluginRuntime] -Yes --json`
+//     for an old factory record, with one -ExpectedFolder per confirmed folder
 // Every child gets an environment without the worker, orchestrator and actor
 // variables, so the factory CLI acts for the operator who opened the console.
 
@@ -18,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { CHOICES, DECISIONS, isRecordId } from './answers.js';
-import { isTaskId } from './contracts.js';
+import { isProjectId, isTaskId } from './contracts.js';
 
 const INHERITED_ROLE_VARIABLES = ['CLAUDE_FACTORY_TASK_ID', 'CLAUDE_FACTORY_ORCHESTRATOR', 'CLAUDE_FACTORY_EVENT_ACTOR', 'CLAUDE_FACTORY_CONSOLE_TOKEN'];
 
@@ -210,6 +212,18 @@ export function createCliSources({ pluginRoot, pwsh = 'pwsh', log = () => {}, ru
             const result = await factory(args, WRITE_OPTIONS(repositoryPath));
             if (result.code !== 0) throw new CliError(`factory ${decision}`, result);
             return { output: result.stdout.trim().split(/\r?\n/).slice(-40).join('\n') };
+        },
+        // An old record has no repository: the command runs from the home folder.
+        // -ExpectedFolder makes the command refuse unless the record is still in the confirmed folder.
+        async removeRecord({ projectId, folders = [], allCopies = false, force = false, includePluginRuntime = false }) {
+            if (!isProjectId(projectId)) throw new Error(`Refusing project ID ${JSON.stringify(projectId)}.`);
+            if (!Array.isArray(folders) || !folders.length) throw new Error('Refusing a removal without a confirmed folder.');
+            for (const folder of folders) {
+                if (typeof folder !== 'string' || !path.isAbsolute(folder) || /[\r\n]/.test(folder)) throw new Error(`Refusing folder ${JSON.stringify(folder)}.`);
+            }
+            const args = ['purge', 'record', projectId, ...folders.flatMap((folder) => ['-ExpectedFolder', folder]), ...(allCopies ? ['-AllCopies'] : []), ...(force ? ['-Force'] : []),
+                ...(includePluginRuntime ? ['-IncludePluginRuntime'] : []), '-Yes', '--json'];
+            return parseJsonOutput(await factory(args, WRITE_OPTIONS(os.homedir())), 'factory purge record');
         },
         readEvents({ projectData, taskId = '' }) {
             return reader.request('events', { projectData, taskId });
