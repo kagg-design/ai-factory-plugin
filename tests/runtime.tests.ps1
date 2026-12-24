@@ -42,6 +42,60 @@ function Get-RuntimeLeaseStatus {
     & $testLeaseScript -Action status -Repository $repository -ProjectContext $context | ConvertFrom-Json -DateKind String
 }
 
+# Process startup and scheduler dispatch can be slow on a busy runner. Give
+# each fixture its own delay plus a startup allowance, but stop as soon as the
+# signal arrives. Use elapsed time so a clock adjustment cannot extend a wait.
+function Wait-RuntimeFixture {
+    param(
+        [string]$Message,
+        [scriptblock]$Observe,
+        [scriptblock]$Until = { param($value) [bool]$value },
+        [int]$DelayMilliseconds = 0,
+        [int]$TimeoutMilliseconds = 60000 + $DelayMilliseconds
+    )
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $last = & $Observe
+        if (& $Until $last) { return $last }
+        $remaining = $TimeoutMilliseconds - $watch.ElapsedMilliseconds
+        if ($remaining -le 0) {
+            $detail = if ($last -is [string]) { $last } else { ConvertTo-Json -InputObject $last -Depth 8 -Compress }
+            throw "$Message Timed out after ${TimeoutMilliseconds}ms. Last observation: $detail"
+        }
+        Start-Sleep -Milliseconds ([Math]::Min(100L, $remaining))
+    }
+}
+
+# Read without preventing the fixture from appending to its log.
+function Read-RuntimeLog([string]$Path) {
+    if (-not [IO.File]::Exists($Path)) { return '' }
+    $stream = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+    $reader = [IO.StreamReader]::new($stream)
+    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+
+function Test-RuntimeFailureLog([string]$Log) {
+    $Log.Contains('"event":"tick-exception"') -and $Log.Contains('Synthetic scheduler loop failure')
+}
+
+function Wait-RuntimeMarker {
+    param([string]$Path, [string]$Message, $Process, [int]$DelayMilliseconds, [string]$StdoutPath, [string]$StderrPath)
+    try {
+        $null = Wait-RuntimeFixture -Message "$Message Marker: $Path." -DelayMilliseconds $DelayMilliseconds -Observe {
+            if ([IO.File]::Exists($Path)) { return $true }
+            if ($Process -and $Process.HasExited) {
+                # The writer may have signalled between the two checks.
+                if ([IO.File]::Exists($Path)) { return $true }
+                throw "$Message Process exited with code $($Process.ExitCode) before writing $Path."
+            }
+            return $false
+        }
+    } catch {
+        if (-not $StdoutPath -and -not $StderrPath) { throw }
+        throw "$($_.Exception.Message) stdout: $(Read-RuntimeLog $StdoutPath) stderr: $(Read-RuntimeLog $StderrPath)"
+    }
+}
+
 function Invoke-RuntimeReconciliation {
     & (Join-Path $pluginRoot 'scripts/reconcile-worker-sessions.ps1') -Repository $repository -ClaudeCommand $fakeClaude -ProjectContext $context |
         ConvertFrom-Json -DateKind String
@@ -57,6 +111,35 @@ function Assert-Equal {
 function Assert-True {
     param([bool]$Condition, [string]$Message)
     if (-not $Condition) { throw $Message }
+}
+
+function Test-RuntimeFixtureWait {
+    # A busy status can precede integration, and the failed state can precede
+    # either part of the stderr record. Return the matching observation itself.
+    $statuses = [Collections.Queue]::new(@(
+        @{ status = 'busy'; activity = 'reconciling' }
+        @{ status = 'busy'; activity = 'integrating'; activityTaskId = 'expected' }
+    ))
+    $busy = Wait-RuntimeFixture -Message 'Delayed integration' -Observe { $statuses.Dequeue() } -Until {
+        param($status) $status.activity -eq 'integrating'
+    }
+    Assert-Equal 'expected' $busy.activityTaskId 'Fixture wait accepted an unrelated busy status.'
+
+    $logs = [Collections.Queue]::new(@('', '"event":"tick-exception"', 'Synthetic scheduler loop failure',
+        '{"event":"tick-exception","error":"Synthetic scheduler loop failure."}'))
+    $log = Wait-RuntimeFixture -Message 'Delayed stderr' -Observe { $logs.Dequeue() } -Until ${function:Test-RuntimeFailureLog}
+    Assert-Equal 0 $logs.Count 'Fixture wait accepted an incomplete tick failure log.'
+    Assert-True ($log.EndsWith('failure."}')) 'Fixture wait lost the complete tick failure log.'
+
+    $failure = ''
+    try {
+        Wait-RuntimeFixture -Message 'Missing signal' -TimeoutMilliseconds 0 -Observe { 'still pending' } -Until { $false }
+    } catch { $failure = $_.Exception.Message }
+    Assert-True ($failure.Contains('Missing signal') -and $failure.Contains('still pending')) 'Fixture timeout lost its last observation.'
+
+    $marker = Join-Path $testRoot 'fast-exit.ready'
+    [IO.File]::WriteAllText($marker, 'ready')
+    Wait-RuntimeMarker -Path $marker -Process ([pscustomobject]@{ HasExited = $true; ExitCode = 0 }) -Message 'Fast exit'
 }
 
 function Test-PreviewFixtureProcessAlive {
@@ -384,6 +467,7 @@ $testRuntimePrerequisites = {
     Assert-True ($commonSource.Contains("RetryCount")) "Factory JSON reads do not retry transient replacement races."
 
     New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+    Test-RuntimeFixtureWait
     $laravelInferenceRoot = Join-Path $testRoot "laravel-inference"
     New-Item -ItemType Directory -Path (Join-Path $laravelInferenceRoot "vendor\bin") -Force | Out-Null
     New-Item -ItemType File -Path (Join-Path $laravelInferenceRoot "vendor\bin\pint") -Force | Out-Null
@@ -611,10 +695,7 @@ $testRuntimeOrchestration = {
             }
         } -ArgumentList (Join-Path $pluginRoot "scripts\factory-common.ps1"), $runtime, ([string]$context.projectKey), $holderMarker
         try {
-            $holderDeadline = [DateTime]::UtcNow.AddSeconds(5)
-            while (-not (Test-Path -LiteralPath $holderMarker) -and [DateTime]::UtcNow -lt $holderDeadline) {
-                Start-Sleep -Milliseconds 50
-            }
+            Wait-RuntimeMarker -Path $holderMarker -Message 'Synthetic mutex holder did not acquire the factory lock.'
             Assert-True (Test-Path -LiteralPath $holderMarker) "Synthetic mutex holder did not acquire the factory lock."
             $timeoutAttributed = $false
             try {
@@ -822,11 +903,9 @@ $testRuntimeOrchestration = {
             "-Phase", "verify", "-OwnerPid", [string]$PID, "-NoHeartbeat"
         ) -RedirectStandardOutput $ordinaryOut -RedirectStandardError $ordinaryErr -WindowStyle Hidden -PassThru
 
-        $ordinaryQueuedDeadline = [DateTime]::UtcNow.AddSeconds(10)
-        do {
-            Start-Sleep -Milliseconds 100
-            $laneStatus = Get-RuntimeLeaseStatus
-        } while (@($laneStatus.queue | Where-Object { [string]$_.taskId -eq "ordinary-verification" }).Count -eq 0 -and [DateTime]::UtcNow -lt $ordinaryQueuedDeadline)
+        $laneStatus = Wait-RuntimeFixture -Message 'Ordinary verification did not queue.' -Observe { Get-RuntimeLeaseStatus } -Until {
+            param($lane) @($lane.queue | Where-Object { [string]$_.taskId -eq "ordinary-verification" }).Count -gt 0
+        }
         Assert-Equal "lane-holder" ([string]$laneStatus.holder.taskId) "The test lane did not expose its current holder."
         Assert-Equal 1 @($laneStatus.queue).Count "A second full-suite run did not wait behind the holder."
 
@@ -838,11 +917,9 @@ $testRuntimeOrchestration = {
             "-Phase", "integration", "-OwnerPid", [string]$PID, "-NoHeartbeat"
         ) -RedirectStandardOutput $publicationOut -RedirectStandardError $publicationErr -WindowStyle Hidden -PassThru
 
-        $publicationQueuedDeadline = [DateTime]::UtcNow.AddSeconds(10)
-        do {
-            Start-Sleep -Milliseconds 100
-            $laneStatus = Get-RuntimeLeaseStatus
-        } while (@($laneStatus.queue).Count -lt 2 -and [DateTime]::UtcNow -lt $publicationQueuedDeadline)
+        $laneStatus = Wait-RuntimeFixture -Message 'Publication did not queue.' -Observe { Get-RuntimeLeaseStatus } -Until {
+            param($lane) @($lane.queue).Count -ge 2
+        }
         Assert-Equal 2 @($laneStatus.queue).Count "The test-lane queue did not expose both waiting full-suite runs."
         Assert-Equal "publication-priority" ([string]$laneStatus.queue[0].taskId) "Publication was not promoted ahead of ordinary verification."
 
@@ -1205,16 +1282,14 @@ $testRuntimeOrchestration = {
     try {
         $schedulerFailureStart = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime -IntervalSeconds 2) | ConvertFrom-Json -DateKind String
         Assert-True ([bool]$schedulerFailureStart.started) "Synthetic failing scheduler did not start."
-        $schedulerFailureStatus = $null
-        $schedulerFailureDeadline = [DateTime]::UtcNow.AddSeconds(8)
-        do {
-            Start-Sleep -Milliseconds 100
-            $schedulerFailureStatus = Get-RuntimeSchedulerStatus
-        } while ([string]$schedulerFailureStatus.status -ne "failed" -and [DateTime]::UtcNow -lt $schedulerFailureDeadline)
+        $schedulerFailureStatus = Wait-RuntimeFixture -Message 'Scheduler did not report the failed tick.' `
+            -Observe { Get-RuntimeSchedulerStatus } -Until { param($status) $status.status -eq 'failed' }
         Assert-Equal "failed" ([string]$schedulerFailureStatus.status) "A throwing scheduler loop was reported as sleeping or stopped."
         Assert-True ([string]$schedulerFailureStatus.lastError -match "Synthetic scheduler loop failure") "A throwing scheduler loop did not persist lastError."
-        $schedulerFailureLog = [IO.File]::ReadAllText([string]$schedulerFailureStatus.stderrPath, [Text.Encoding]::UTF8)
-        Assert-True ($schedulerFailureLog.Contains('"event":"tick-exception"') -and $schedulerFailureLog.Contains("Synthetic scheduler loop failure")) "Scheduler stderr log omitted the tick failure reason."
+        # The scheduler persists the failed state before it appends the exception.
+        $schedulerFailureLog = Wait-RuntimeFixture -Message 'Scheduler stderr did not record the failed tick.' `
+            -Observe { Read-RuntimeLog $schedulerFailureStatus.stderrPath } -Until ${function:Test-RuntimeFailureLog}
+        Assert-True ($schedulerFailureLog.Contains('"event":"tick-exception"') -and $schedulerFailureLog.Contains("Synthetic scheduler loop failure")) "Scheduler stderr log omitted the tick failure reason. Log: $schedulerFailureLog"
         $failedSchedulerCli = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $cliScriptPath status -Repository $repository -ClaudeCommand $fakeClaude -NoReconcile | Out-String)
         Assert-True ($failedSchedulerCli.Contains("native failed") -and $failedSchedulerCli.Contains("retrying")) "Factory status hid a live scheduler's retrying failure."
         Assert-True (-not ($failedSchedulerCli.Contains("SCHEDULER") -and $failedSchedulerCli.Contains("runnable work is not being processed"))) "Factory status requested manual recovery for a live retrying scheduler."
@@ -1290,14 +1365,14 @@ try {
         $previousTickLogLength = if (Test-Path -LiteralPath $tickLogPath) { [IO.File]::ReadAllText($tickLogPath).Length } else { 0 }
         $schedulerLockStart = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime -IntervalSeconds 30) | ConvertFrom-Json -DateKind String
         Assert-True ([bool]$schedulerLockStart.started) "State-lock contention scheduler fixture did not start."
-        $initialLockTickDeadline = [DateTime]::UtcNow.AddSeconds(20)
-        do {
-            Start-Sleep -Milliseconds 100
-            $initialLockTickAt = [string](Get-FactoryNestedValue -Target (Read-FactoryJson -Path $context.statePath).scheduler -Name "lastTickAt" -Default "")
-            $tickLog = [IO.File]::ReadAllText($tickLogPath)
-            $initialTickComplete = $tickLog.Length -gt $previousTickLogLength -and $tickLog.Substring($previousTickLogLength).Contains('"event":"tick"')
-        } while (($initialLockTickAt -eq $previousLockTickAt -or -not $initialTickComplete) -and [DateTime]::UtcNow -lt $initialLockTickDeadline)
-        Assert-True ($initialLockTickAt -ne $previousLockTickAt -and $initialTickComplete) "State-lock contention fixture did not finish its initial scheduler tick, including attention scanning."
+        $initialTick = Wait-RuntimeFixture -Message 'Initial scheduler tick did not finish.' -Observe {
+            $tickLog = Read-RuntimeLog $tickLogPath
+            @{
+                at = [string](Get-FactoryNestedValue -Target (Read-FactoryJson -Path $context.statePath).scheduler -Name "lastTickAt" -Default "")
+                complete = $tickLog.Length -gt $previousTickLogLength -and $tickLog.Substring($previousTickLogLength).Contains('"event":"tick"')
+            }
+        } -Until { param($tick) $tick.at -ne $previousLockTickAt -and $tick.complete }
+        Assert-True ($initialTick.at -ne $previousLockTickAt -and $initialTick.complete) "State-lock contention fixture did not finish its initial scheduler tick, including attention scanning."
 
         $holderArguments = @(
             "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $schedulerLockHolderScript,
@@ -1308,43 +1383,33 @@ try {
         ) | ForEach-Object { ConvertTo-FactoryWindowsArgument -Value ([string]$_) }
         $schedulerLockHolder = Start-Process -FilePath (Get-Command pwsh -ErrorAction Stop).Source `
             -ArgumentList ($holderArguments -join " ") -WindowStyle Hidden -PassThru
-        $holderReadyDeadline = [DateTime]::UtcNow.AddSeconds(8)
-        while (-not (Test-Path -LiteralPath $schedulerLockHolderReady) -and [DateTime]::UtcNow -lt $holderReadyDeadline) {
-            Start-Sleep -Milliseconds 50
-        }
+        Wait-RuntimeMarker -Path $schedulerLockHolderReady -Process $schedulerLockHolder `
+            -Message 'State-lock holder did not acquire the factory mutex.'
         Assert-True (Test-Path -LiteralPath $schedulerLockHolderReady) "State-lock holder did not acquire the factory mutex."
         [IO.File]::WriteAllText($schedulerLockMarker, "fail under lock", (New-Object Text.UTF8Encoding($false)))
         [IO.File]::WriteAllText([string]$schedulerLockStart.scheduler.wakePath, (Get-FactoryUtcTimestamp), (New-Object Text.UTF8Encoding($false)))
 
-        $bookkeepingLogSeen = $false
-        $bookkeepingDeadline = [DateTime]::UtcNow.AddSeconds(12)
-        do {
-            Start-Sleep -Milliseconds 100
-            $bookkeepingLog = [IO.File]::ReadAllText([string]$schedulerLockStart.scheduler.stderrPath, [Text.Encoding]::UTF8)
-            $bookkeepingLogSeen = $bookkeepingLog.Contains('"operation":"loop-state"') -and $bookkeepingLog.Contains("was skipped: Timed out waiting for the factory state lock")
-        } while (-not $bookkeepingLogSeen -and [DateTime]::UtcNow -lt $bookkeepingDeadline)
-        Assert-True $bookkeepingLogSeen "Scheduler did not log its skipped state bookkeeping during mutex contention. Log: $bookkeepingLog"
+        $bookkeepingLog = Wait-RuntimeFixture -Message 'Scheduler did not log skipped state bookkeeping.' `
+            -Observe { Read-RuntimeLog $schedulerLockStart.scheduler.stderrPath } -Until {
+                param($log) $log.Contains('"operation":"loop-state"') -and $log.Contains("was skipped: Timed out waiting for the factory state lock")
+            }
+        Assert-True ($bookkeepingLog.Contains('"operation":"loop-state"') -and $bookkeepingLog.Contains("was skipped: Timed out waiting for the factory state lock")) "Scheduler did not log its skipped state bookkeeping during mutex contention. Log: $bookkeepingLog"
         $heartbeatSidecarPath = Join-Path ([string]$context.projectData) "scheduler-heartbeat.json"
         $heartbeatBeforeContention = if (Test-Path -LiteralPath $heartbeatSidecarPath) { [string](Read-FactoryJson $heartbeatSidecarPath).heartbeatAt } else { "" }
-        $heartbeatContentionDeadline = [DateTime]::UtcNow.AddSeconds(8)
-        do {
-            Start-Sleep -Milliseconds 100
-            $heartbeatDuringContention = if (Test-Path -LiteralPath $heartbeatSidecarPath) { [string](Read-FactoryJson $heartbeatSidecarPath).heartbeatAt } else { "" }
-        } while ($heartbeatDuringContention -eq $heartbeatBeforeContention -and [DateTime]::UtcNow -lt $heartbeatContentionDeadline)
+        $heartbeatDuringContention = Wait-RuntimeFixture -Message 'No scheduler heartbeat during contention.' -Observe {
+            if (Test-Path -LiteralPath $heartbeatSidecarPath) { [string](Read-FactoryJson $heartbeatSidecarPath).heartbeatAt } else { "" }
+        } -Until { param($heartbeat) $heartbeat -and $heartbeat -ne $heartbeatBeforeContention }
+        Assert-True (-not $schedulerLockHolder.HasExited) "State-lock holder exited before the heartbeat was observed."
         Assert-True ($heartbeatDuringContention -ne $heartbeatBeforeContention) "Scheduler heartbeat did not advance independently of the held state mutex."
-        $bookkeepingLog = [IO.File]::ReadAllText([string]$schedulerLockStart.scheduler.stderrPath, [Text.Encoding]::UTF8)
+        $bookkeepingLog = Read-RuntimeLog $schedulerLockStart.scheduler.stderrPath
         Assert-True (-not $bookkeepingLog.Contains('"operation":"heartbeat"')) "Heartbeat still contends for the state mutex."
         $schedulerProcessDuringLock = Get-Process -Id ([int]$schedulerLockStart.scheduler.pid) -ErrorAction SilentlyContinue
         Assert-True ($null -ne $schedulerProcessDuringLock) "Scheduler died when its loop-state bookkeeping could not acquire the mutex."
         Assert-True ($schedulerLockHolder.WaitForExit(20000)) "State-lock holder did not release the mutex."
         [IO.File]::WriteAllText([string]$schedulerLockStart.scheduler.wakePath, (Get-FactoryUtcTimestamp), (New-Object Text.UTF8Encoding($false)))
 
-        $schedulerAfterLock = $null
-        $schedulerAfterLockDeadline = [DateTime]::UtcNow.AddSeconds(10)
-        do {
-            Start-Sleep -Milliseconds 100
-            $schedulerAfterLock = Get-RuntimeSchedulerStatus
-        } while (([string]$schedulerAfterLock.status -ne "running" -or -not [string]$schedulerAfterLock.lastFailureAt) -and [DateTime]::UtcNow -lt $schedulerAfterLockDeadline)
+        $schedulerAfterLock = Wait-RuntimeFixture -Message 'Scheduler did not recover from state-lock contention.' `
+            -Observe { Get-RuntimeSchedulerStatus } -Until { param($status) $status.status -eq 'running' -and $status.lastFailureAt }
         Assert-True ([bool]$schedulerAfterLock.running) "Scheduler did not remain alive after the state lock was released."
         Assert-Equal ([int]$schedulerLockStart.scheduler.pid) ([int]$schedulerAfterLock.pid) "Scheduler contention recovery replaced the daemon process."
         Assert-Equal "running" ([string]$schedulerAfterLock.status) "Scheduler did not resume successful ticks after mutex contention."
@@ -1370,12 +1435,9 @@ try {
     try {
         $schedulerBusyStart = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime -IntervalSeconds 2) | ConvertFrom-Json -DateKind String
         Assert-True ([bool]$schedulerBusyStart.started) "Synthetic busy scheduler did not start."
-        $schedulerBusyStatus = $null
-        $schedulerBusyDeadline = [DateTime]::UtcNow.AddSeconds(8)
-        do {
-            Start-Sleep -Milliseconds 100
-            $schedulerBusyStatus = Get-RuntimeSchedulerStatus
-        } while ([string]$schedulerBusyStatus.activity -ne "integrating" -and [DateTime]::UtcNow -lt $schedulerBusyDeadline)
+        $schedulerBusyStatus = Wait-RuntimeFixture -Message 'Busy scheduler did not reach integration.' `
+            -DelayMilliseconds $env:CLAUDE_FACTORY_TEST_SCHEDULER_BUSY_MILLISECONDS `
+            -Observe { Get-RuntimeSchedulerStatus } -Until { param($status) $status.activity -eq 'integrating' }
         Assert-Equal "busy" ([string]$schedulerBusyStatus.status) "Long integration was not reported as scheduler busy."
         Assert-Equal "scheduler-busy-task" ([string]$schedulerBusyStatus.activityTaskId) "Busy scheduler status omitted the task id."
         Assert-Equal "Long scheduler integration" ([string]$schedulerBusyStatus.activityTaskTitle) "Busy scheduler status omitted the task title."
@@ -1645,13 +1707,10 @@ try {
     Assert-True (-not (Test-Path -LiteralPath ([string]$preparedIntake.requestPath))) "Native enqueue retained the consumed request."
     Assert-True (-not (Test-Path -LiteralPath ([string]$preparedIntake.normalizationPath))) "Native enqueue retained the consumed draft."
     Assert-True (-not [string]$enqueuedIntake.schedulerError) "Native enqueue could not wake the scheduler: $($enqueuedIntake.schedulerError)"
-    $intakeLaunchDeadline = [DateTime]::UtcNow.AddSeconds(30)
-    do {
+    $intakeTask = Wait-RuntimeFixture -Message 'Native enqueue did not launch the task.' -Observe {
         $intakeState = Read-FactoryJson -Path $context.statePath
-        $intakeTask = @($intakeState.tasks | Where-Object { [string]$_.id -eq $intakeTaskId })[0]
-        if ([string]$intakeTask.status -in @("starting", "planning", "running", "awaiting-input")) { break }
-        Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $intakeLaunchDeadline)
+        @($intakeState.tasks | Where-Object { [string]$_.id -eq $intakeTaskId })[0]
+    } -Until { param($task) $task.status -in @("starting", "planning", "running", "awaiting-input") }
     Assert-True ([string]$intakeTask.status -in @("starting", "planning", "running", "awaiting-input")) "Native enqueue did not wake the scheduler and launch the task: status=$($intakeTask.status); error=$($intakeTask.error)."
     Assert-Equal "asana" ([string]$intakeTask.source.adapter) "Native enqueue did not persist source identity."
     $duplicateIntake = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\prepare-intake.ps1") -Repository $repository -Url "https://app.asana.com/0/0/$intakeTaskId" -Mode auto) | ConvertFrom-Json -DateKind String
@@ -1711,12 +1770,9 @@ try {
     Assert-True ($emptyLocalOutput.Contains("factory chat $emptyLocalId")) "factory new did not print the exact chat command."
     Assert-True ($emptyLocalOutput.Contains("No JSON file or AI intake was used.")) "factory new obscured its native intake boundary."
     # Allow the same cold-start budget as file intake for the scheduler and worker.
-    $emptyLocalDeadline = [DateTime]::UtcNow.AddSeconds(30)
-    do {
-        $emptyLocalTask = @((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq $emptyLocalId })[0]
-        if ($null -ne $emptyLocalTask.backgroundSession -or [string]$emptyLocalTask.status -in @("awaiting-input", "held", "failed")) { break }
-        Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $emptyLocalDeadline)
+    $emptyLocalTask = Wait-RuntimeFixture -Message 'Empty local task did not launch.' -Observe {
+        @((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq $emptyLocalId })[0]
+    } -Until { param($task) $null -ne $task.backgroundSession -or $task.status -in @("awaiting-input", "held", "failed") }
     Assert-Equal "local" ([string]$emptyLocalTask.source.adapter) "Empty local task lost its native source adapter."
     Assert-Equal "interactive" ([string]$emptyLocalTask.startMode) "Empty local task was not interactive."
     Assert-Equal "Untitled local task" ([string]$emptyLocalTask.title) "Empty local task received the wrong title."
@@ -1734,12 +1790,9 @@ try {
     $automaticLocalOutput = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "factory.ps1") new $localText --auto -Repository $repository -ClaudeCommand $fakeClaude | Out-String)
     $automaticLocalId = [regex]::Match($automaticLocalOutput, 'local:[0-9]{8}-[0-9]{6}-[0-9a-f]{8}').Value
     Assert-True ([bool]$automaticLocalId) "factory new --auto did not return a native local task ID."
-    $automaticLocalDeadline = [DateTime]::UtcNow.AddSeconds(30)
-    do {
-        $automaticLocalTask = @((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq $automaticLocalId })[0]
-        if ($null -ne $automaticLocalTask.backgroundSession -or [string]$automaticLocalTask.status -in @("awaiting-review", "held", "failed")) { break }
-        Start-Sleep -Milliseconds 100
-    } while ([DateTime]::UtcNow -lt $automaticLocalDeadline)
+    $automaticLocalTask = Wait-RuntimeFixture -Message 'Automatic local task did not launch.' -Observe {
+        @((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq $automaticLocalId })[0]
+    } -Until { param($task) $null -ne $task.backgroundSession -or $task.status -in @("awaiting-review", "held", "failed") }
     Assert-Equal "auto" ([string]$automaticLocalTask.startMode) "Automatic local task lost its launch mode."
     Assert-Equal $localText ([string]$automaticLocalTask.title) "Local task title was not derived from operator text."
     Assert-Equal $localText ([string]$automaticLocalTask.brief) "Local task brief did not preserve operator text."
@@ -2794,10 +2847,8 @@ $testRuntimeWorker = {
         $env:CLAUDE_FACTORY_PLUGIN_ROOT = $previousSyncPluginRoot
     }
     try {
-        $syncMarkerDeadline = [DateTime]::UtcNow.AddSeconds(10)
-        while (-not (Test-Path -LiteralPath $syncDelayMarker) -and [DateTime]::UtcNow -lt $syncMarkerDeadline) {
-            Start-Sleep -Milliseconds 100
-        }
+        Wait-RuntimeMarker -Path $syncDelayMarker -Process $syncProcess -StdoutPath $syncStdout -StderrPath $syncStderr `
+            -DelayMilliseconds $env:CLAUDE_FACTORY_TEST_SYNC_DELAY_MILLISECONDS -Message 'Long sync did not reach its unlocked work phase.'
         Assert-True (Test-Path -LiteralPath $syncDelayMarker) "Long sync fixture did not reach its unlocked work phase."
         $stateMutexProbe = $null
         try {
@@ -3185,10 +3236,9 @@ $testRuntimeWorker = {
         -ArgumentList ($cleanupArguments -join " ") -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $cleanupStdout -RedirectStandardError $cleanupStderr
     try {
-        $cleanupRemovalDeadline = [DateTime]::UtcNow.AddSeconds(15)
-        while (-not (Test-Path -LiteralPath $cleanupRemovalReady) -and [DateTime]::UtcNow -lt $cleanupRemovalDeadline) {
-            Start-Sleep -Milliseconds 100
-        }
+        Wait-RuntimeMarker -Path $cleanupRemovalReady -Process $cleanupProcess -StdoutPath $cleanupStdout -StderrPath $cleanupStderr `
+            -DelayMilliseconds $env:CLAUDE_FACTORY_TEST_CLEANUP_REMOVAL_DELAY_MILLISECONDS `
+            -Message 'Cleanup did not reach its unlocked worktree-removal phase.'
         Assert-True (Test-Path -LiteralPath $cleanupRemovalReady) "Cleanup did not reach its unlocked worktree-removal phase."
         $cleanupInProgress = Get-FactoryTask -State (Read-FactoryJson -Path $context.statePath) -TaskId "test-task"
         Assert-Equal "cleaning" ([string]$cleanupInProgress.status) "Cleanup did not publish an explicit in-progress state."
@@ -3291,10 +3341,10 @@ $testRuntimeWorker = {
         -ArgumentList ($interruptedCleanupArguments -join " ") -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $cleanupInterruptedStdout -RedirectStandardError $cleanupInterruptedStderr
     try {
-        $cleanupFinalizeDeadline = [DateTime]::UtcNow.AddSeconds(20)
-        while (-not (Test-Path -LiteralPath $cleanupFinalizeReady) -and [DateTime]::UtcNow -lt $cleanupFinalizeDeadline) {
-            Start-Sleep -Milliseconds 100
-        }
+        Wait-RuntimeMarker -Path $cleanupFinalizeReady -Process $interruptedCleanupProcess `
+            -StdoutPath $cleanupInterruptedStdout -StderrPath $cleanupInterruptedStderr `
+            -DelayMilliseconds $env:CLAUDE_FACTORY_TEST_CLEANUP_FINALIZE_DELAY_MILLISECONDS `
+            -Message 'Interrupted cleanup did not finish its slow artifact work.'
         Assert-True (Test-Path -LiteralPath $cleanupFinalizeReady) "Interrupted cleanup fixture did not finish its slow artifact work."
         $cleanupBeforeInterruption = Get-FactoryTask -State (Read-FactoryJson -Path $context.statePath) -TaskId "interrupted-cleanup-task"
         Assert-Equal "cleaning" ([string]$cleanupBeforeInterruption.status) "Cleanup was not recoverably marked in progress before interruption."
@@ -4370,11 +4420,9 @@ $testRuntimeRejectionAndCodex = {
     Assert-Equal "codex" ([string]$codexLaunch.backgroundSession.runtime) "Codex worker session lost its runtime identity."
     Assert-True (@(Get-Content -LiteralPath $codexLog | Where-Object { $_ -match '^exec\t--json\t' -and $_ -match '--approve-for-me' -and $_ -match '--sandbox' }).Count -eq 0) "Codex worker combined --approve-for-me with the conflicting --sandbox option."
     Assert-True ([int]$codexLaunch.backgroundSession.processId -gt 0) "Codex worker did not record a process ID."
-    $codexDeadline = [DateTime]::UtcNow.AddSeconds(10)
-    do {
-        Start-Sleep -Milliseconds 100
-        try { $codexAlive = $null -ne (Get-Process -Id ([int]$codexLaunch.backgroundSession.processId) -ErrorAction Stop) } catch { $codexAlive = $false }
-    } while ($codexAlive -and [DateTime]::UtcNow -lt $codexDeadline)
+    $codexAlive = Wait-RuntimeFixture -Message "Fake Codex worker $($codexLaunch.backgroundSession.processId) did not finish." -Observe {
+        $null -ne (Get-Process -Id ([int]$codexLaunch.backgroundSession.processId) -ErrorAction SilentlyContinue)
+    } -Until { param($alive) -not $alive }
     Assert-True (-not $codexAlive) "Fake Codex worker did not finish."
     $codexReconcile = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\reconcile-worker-sessions.ps1") -Repository $repository -ClaudeCommand $fakeClaude -CodexCommand $fakeCodex) | ConvertFrom-Json -DateKind String
     Assert-Equal 1 ([int]$codexReconcile.codexSessionsSeen) "Codex reconciliation did not inspect the saved session."
