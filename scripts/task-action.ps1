@@ -209,7 +209,7 @@ try {
                 $existingReview = Get-FactoryNestedValue -Target $task -Name "review"
                 $reviewSummary = [string](Get-FactoryNestedValue -Target $existingReview -Name "summary" -Default "")
                 $reviewRisks = @((Get-FactoryNestedValue -Target $existingReview -Name "riskNotes" -Default @()) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ })
-                $deliveryInstructions = @($reviewSummary, @($reviewRisks | ForEach-Object { "- $_" })) | Where-Object { $_ } | ForEach-Object { [string]$_ }
+                $deliveryInstructions = @($reviewSummary) + @($reviewRisks | ForEach-Object { "- $_" }) | Where-Object { $_ }
                 $deliveryInstructions = ($deliveryInstructions -join [Environment]::NewLine).Trim()
             }
             if (-not $deliveryInstructions) {

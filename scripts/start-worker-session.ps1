@@ -406,7 +406,8 @@ findings only after the operator explicitly approves implementation.
 This retained worker branch already has validated commit '$existingCommit'. A
 previous review and approval were cleared. $reworkCommitInstruction
 The operator findings below are authoritative
-requirements for this rework attempt:
+requirements for this rework attempt. Review notes whose text starts with "Question:",
+"Optional:" or "Unchecked:" are context, not required changes:
 
 $pendingInstructions
 "@

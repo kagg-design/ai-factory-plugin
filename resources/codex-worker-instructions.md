@@ -62,6 +62,34 @@ Begin implementation immediately. If a requirement is genuinely ambiguous
 and no conservative behavior is grounded in the task, code, or tests, return a
 blocked result instead of guessing.
 
+## Behavior-sensitive changes
+
+Use the parts below that match the change and skip the rest. A backend-only
+or documentation change needs no UI checks. Name the comparable flow and the
+focused tests in the plan or the result notes.
+
+- UI: find a comparable flow in the repository and compare the change with it.
+  Cover the states that apply: empty, small, large, unreadable and error
+  states, removal, focus, keyboard use and undo/redo. Take thresholds and
+  history behavior from the requirements or the code. Do not invent a limit,
+  such as a maximum file size. Do not add a feature that neither the
+  requirements nor the comparable flow has.
+- Resource selection: compare the items a user can see or pick with the items
+  the server accepts on save. Add a test that a new disallowed choice is
+  rejected. Add a separate test that a previously saved value is kept where the
+  requirements or existing code allow it. When the change affects who can see
+  or use something, say so in the result notes for the review's access policy.
+- Persistence, import and export: add a regression test that starts at the real
+  entry point, such as the save handler, import command or export action. A
+  passing helper test does not show that the real operation calls the helper.
+  If an entry-point test is not practical, name the uncovered operation and
+  explain why.
+- Browser evidence: in `ci` verification mode, do not start a browser or a local
+  service for these checks. A targeted project may use the isolated fixture
+  approved in its configuration. If nobody exercised the UI in a browser, put
+  numbered steps with the expected outcome of each step in the result notes
+  and mark them `unverified`.
+
 ## Implement, verify, and commit
 
 - Use the normalized payload, repository documentation, `AGENTS.md`, tests,

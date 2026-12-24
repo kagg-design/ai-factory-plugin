@@ -927,6 +927,10 @@ prompt, validation and tests:
 - changes to the Factory plugin itself
 - anything the reviewer is unsure about (uncertain = high-risk)
 
+Changes to UI, resource selection, persistence, import or export have extra
+review rules. See [Reviewing UI behavior](BEHAVIOR-REVIEW.md) for the rules and
+a synthetic example for evaluating a reviewer model.
+
 The `factory-plugin` category covers Factory tasks. Incident repair
 `autoInstall` follows its own incident policy and stays outside this rule.
 

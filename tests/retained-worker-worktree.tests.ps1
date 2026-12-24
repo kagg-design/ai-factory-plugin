@@ -139,6 +139,27 @@ Invoke-WorktreeFixture {
     $prompt = Get-Content -Raw -LiteralPath (Join-Path $context.sessionsPath 'interrupted-a3-prompt.txt')
     Assert-WorktreeFixture ($prompt.Contains($findings) -and $prompt.Contains($first) -and $prompt.Contains('add one or more new logical commits')) 'Relaunch omitted findings or append-only instructions.'
 
+    Assert-WorktreeFixture ($prompt -match '"Optional:" or "Unchecked:" are context, not required changes') 'Rework turned optional review notes into requirements.'
+
+    # Without -Instructions, rework delivers the recorded review, one note per line.
+    $labeled = New-WorktreeTask 'labeled'
+    $labeled.status = 'awaiting-review'
+    $labeled.commit = $first
+    $labeled.workerResult = [pscustomobject]@{ status = 'completed'; commit = $first }
+    Set-FactoryProperty $labeled review ([pscustomobject]@{
+        commit = $first; verdict = 'changes-required'; summary = 'Removal loses focus.'
+        riskNotes = @('Question: Should the list be sorted?', 'The export has no regression test.')
+    })
+    $null = Invoke-WorktreeGit @('worktree', 'add', '-b', $labeled.branch, $labeled.worktree, $first)
+    Save-WorktreeTasks @($labeled)
+    $rework = Invoke-WorktreeScript task-action labeled @('-Action', 'rework')
+    Assert-WorktreeFixture ($rework.exitCode -eq 0) "Rework from the recorded review failed: $($rework.output)"
+    $launch = Invoke-WorktreeScript start-worker-session labeled @('-ClaudeCommand', $fakeClaude)
+    Assert-WorktreeFixture ($launch.exitCode -eq 0) "The recorded review was not delivered: $($launch.output)"
+    $prompt = (Get-Content -Raw -LiteralPath (Join-Path $context.sessionsPath 'labeled-a2-prompt.txt')).Replace("`r`n", "`n")
+    Assert-WorktreeFixture ($prompt.Contains('Review notes whose text starts with "Question:"') -and
+        $prompt.Contains("`nRemoval loses focus.`n- Question: Should the list be sorted?`n- The export has no regression test.`n")) 'Rework merged a labeled review note with a required one.'
+
     $legacy = Invoke-WorktreeScript task-action legacy @('-Action', 'rework', '-Instructions', $findings)
     Assert-WorktreeFixture ($legacy.exitCode -eq 0 -and (Get-FactoryTask (Read-FactoryJson $context.statePath) legacy).status -eq 'queued') "Already released task stayed stranded: $($legacy.output)"
     foreach ($id in 'advanced', 'dirty', 'current', 'pending', 'diverged') {

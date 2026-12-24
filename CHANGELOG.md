@@ -2,6 +2,17 @@
 
 ## Unreleased — 4.0.0
 
+- Give Claude and Codex workers and both review paths the same rules for changes
+  to UI, resource selection, persistence, import and export. They compare a
+  neighboring flow, check server-side validation against visible choices, and
+  expect a test of the real entry point or an explanation of the gap. Missing
+  browser evidence becomes unverified steps, not a rejection. Reviews label
+  questions, optional improvements and unchecked risks in `riskNotes`, and
+  rework treats those items as context. A comparison that the evidence does not
+  allow is an unchecked risk, not a reason to block. Rework without instructions
+  now delivers each recorded review note on its own line.
+  Guide: `docs/dev/BEHAVIOR-REVIEW.md`.
+
 - Keep native incident verification outside the shared queue lock. Retry
   progress writes on lock timeout and record the lock holder. An inspected
   `factory incident retry ID` can resume interrupted installation validation
