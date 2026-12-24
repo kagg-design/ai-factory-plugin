@@ -170,6 +170,19 @@ The job directory contains `validation.json` for the candidate and
 in `runningScripts` and completed checks in `scripts` in policy order. Each
 completed check has its own output file with redacted excerpts.
 
+The controller saves `candidate.patch` and its identity in `candidate.json`
+before the first check. It writes each local validation receipt before
+publishing progress to the queue. A queue lock timeout retries only the
+pending write for the same running attempt. The candidate remains unavailable
+for review until all checks pass and its patch and base still match.
+
+Native regressions for `resolve` and `supersede` run outside the queue lock.
+The controller checks the incident record, policy and installed HEAD again
+before saving a resolution. The shared `incidents` directory holds a separate
+`*-owner.json` for each held lock and `*-locks.jsonl` for timeouts and slow
+operations. The caller and PID identify the controller holding the lock.
+The installation mutex uses the `-install` suffix.
+
 When `validationScripts` includes `tests/package-portability.tests.ps1`,
 candidate and installation validation also scan the public package before
 commit. The test copies only the reviewed public paths from the working
@@ -327,9 +340,28 @@ Previous errors, attempts and candidate worktrees
 remain available. A running or uncertain interrupted attempt cannot be
 superseded. This maintenance operation works with repair dispatch disabled.
 
-Failed/interrupted jobs never retry themselves. Retry requires an available
-attempt budget; a running reservation excludes other repair jobs across projects.
+Failed/interrupted jobs never retry themselves. Starting another repair
+requires an available attempt. A running reservation excludes other repair jobs across projects.
 When no event is queued, no model is called. No Runtime directory is cleaned.
+
+If a review process stops during installation validation, reconciliation
+records `needs-human` with `installation.status` set to `interrupted`.
+Inspect the retained installation worktree and the receipts under
+`installation.jobDirectory` shown by `factory incident status ID`. Once the
+installer and its validation processes have exited, run
+`factory incident retry ID` from the Factory checkout. Retry can also detect
+an interruption before the next reconciliation.
+
+Automatic installation must still be enabled. Recovery requires the same
+clean main revision, policy, approvals, patch and registered detached worktree.
+Unexpected files (including ignored files), staged edits, an unknown process
+or missing evidence block recovery. Keep the worktree intact for inspection.
+If the checks pass, the controller retains the earlier record in
+`installationHistory`, runs every installation check again with a separate
+receipt directory and follows the normal installation and publication policy.
+It uses the same repair attempt even when the repair budget is exhausted.
+Interruptions outside validation and older installations without this evidence
+need manual inspection.
 
 If a reviewed installation stopped at the **initial** clean-main check, inspect
 `factory incident status ID`. The failed installation has an empty worktree

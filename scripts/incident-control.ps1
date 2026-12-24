@@ -51,17 +51,30 @@ if($Action -eq 'retry'){
     $policy=Get-FactoryIncidentPolicy $incidentHome
     if($null -eq $policy){throw 'Incident handoff is disabled.'}
     $checkoutRetry=$null
-    $mutex=Enter-FactoryMutex $paths.mutex
+    $mutex=Enter-FactoryIncidentMutex $paths
     try{
         $path=Join-Path $paths.queue "$Id.json";$item=Read-FactoryJson $path
-        if([int]$item.attempts -ge [int]$policy.maxAttempts){throw 'Incident retry budget exhausted.'}
-        if($item.status -eq 'needs-human' -and (Test-FactoryIncidentCheckoutFailure $item)){
+        if($item.id -cne $Id){throw 'Incident identity does not match the queue path.'}
+        $install=Get-FactoryNestedValue $item 'installation'
+        if(($item.status -eq 'ready-for-review' -and (Get-FactoryNestedValue $install 'status') -eq 'running') -or
+            (Test-FactoryInterruptedInstall $item)){
+            # Inspect the retained install under the install mutex, even on the last repair attempt.
+            $checkoutRetry=$item
+        }elseif([int]$item.attempts -ge [int]$policy.maxAttempts){throw 'Incident retry budget exhausted.'}
+        elseif($item.status -eq 'needs-human' -and (Test-FactoryIncidentCheckoutFailure $item)){
             $checkoutRetry=$item
         }else{
             if($item.status -eq 'needs-human' -and (Get-FactoryNestedValue (Get-FactoryNestedValue $item 'installation') 'stalePath')){
+                $revision=Get-FactoryIncidentRevision $paths $path
+                Exit-FactoryMutex $mutex
+                $mutex=$null
                 Reset-FactoryIncidentForNewBase $item $policy
+                $mutex=Enter-FactoryIncidentMutex $paths -RetryTimeout
+                Assert-FactoryIncidentRevision $paths $path $revision
+                $head=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
+                if($head.exitCode -or $head.stdout -cne $item.baseCommit){throw 'Factory main changed during stale-base verification.'}
             }elseif($item.status -notin @('failed','interrupted')){
-                throw 'Retry requires a failed or interrupted repair, an initial checkout failure or a stale base.'
+                throw 'Retry requires a failed or interrupted repair, an initial checkout failure, interrupted install validation or a stale base.'
             }
             $item.status='queued';Write-FactoryJsonAtomic $path $item
         }

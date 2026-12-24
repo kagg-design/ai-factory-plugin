@@ -2,6 +2,11 @@
 
 ## Unreleased — 4.0.0
 
+- Keep native incident verification outside the shared queue lock. Retry
+  progress writes on lock timeout and record the lock holder. An inspected
+  `factory incident retry ID` can resume interrupted installation validation
+  with the original patch and approvals, including on the last repair attempt.
+
 - Add `factory source asana-reports off` to decline pending production
   comments and stop future ones in one project. Asana source completion
   and release history are unchanged. Comments default to on.

@@ -80,7 +80,8 @@ function Invoke-FactoryNativeProcess {
         [ValidateRange(0, 3600)][int]$TimeoutSeconds = 0,
         [switch]$KillProcessTreeOnTimeout,
         [switch]$ReturnOnTimeout,
-        [string]$StandardInputText
+        [string]$StandardInputText,
+        [string]$ProcessRecordPath
     )
 
     if ($Command -in @('pwsh', 'pwsh.exe')) { $Command = Get-FactoryPowerShellCommand }
@@ -125,6 +126,16 @@ function Invoke-FactoryNativeProcess {
     try {
         $elapsed = [Diagnostics.Stopwatch]::StartNew()
         if (-not $process.Start()) { throw "Failed to start '$executable'." }
+        if ($ProcessRecordPath) {
+            try {
+                Write-FactoryJsonAtomic $ProcessRecordPath @{
+                    pid=$process.Id; processStartTimeUtc=$process.StartTime.ToUniversalTime().ToString('o')
+                }
+            } catch {
+                if (-not $process.HasExited) { $process.Kill($true) }
+                throw
+            }
+        }
         if (-not $StandardInputText) { $process.StandardInput.Close() }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
@@ -1842,7 +1853,9 @@ function Write-FactoryMutexDiagnosticEvent {
 function Enter-FactoryMutex {
     param(
         [Parameter(Mandatory = $true)][string]$ProjectKey,
-        [int]$TimeoutMilliseconds = 30000
+        [int]$TimeoutMilliseconds = 30000,
+        $DiagnosticPaths,
+        [string]$Operation
     )
 
     $safeKey = $ProjectKey -replace '[^A-Za-z0-9_.-]', '-'
@@ -1860,19 +1873,22 @@ function Enter-FactoryMutex {
         $mutex.Dispose()
         throw
     }
-    $paths = Get-FactoryMutexDiagnosticPaths -ProjectKey $ProjectKey
+    $paths = if ($DiagnosticPaths) { $DiagnosticPaths } else { Get-FactoryMutexDiagnosticPaths -ProjectKey $ProjectKey }
     $waitMilliseconds = [int]([DateTime]::UtcNow - $waitStartedAt).TotalMilliseconds
-    $caller = Get-FactoryMutexCaller
+    $caller = if ($Operation) { $Operation } else { Get-FactoryMutexCaller }
     if (-not $ownsMutex) {
         $ownerDetail = ""
+        $holder = $null
         if ($null -ne $paths -and (Test-Path -LiteralPath ([string]$paths.owner) -PathType Leaf)) {
             try {
                 $owner = Read-FactoryJson -Path ([string]$paths.owner)
+                $holder = @{ pid=$owner.pid; caller=$owner.caller; acquiredAt=$owner.acquiredAt }
                 $ownerDetail = " Current holder: PID $([int]$owner.pid), $([string]$owner.caller), acquired $([string]$owner.acquiredAt)."
             } catch {}
         }
         Write-FactoryMutexDiagnosticEvent -Paths $paths -Event ([ordered]@{
             event = "timeout"; timestamp = Get-FactoryUtcTimestamp; pid = $PID; caller = $caller
+            owner = $holder
             waitedMilliseconds = $waitMilliseconds; timeoutMilliseconds = $TimeoutMilliseconds
         })
         $mutex.Dispose()
@@ -1888,7 +1904,7 @@ function Enter-FactoryMutex {
     $mutex | Add-Member -NotePropertyName FactoryAcquiredAtUtc -NotePropertyValue ([DateTime]::UtcNow) -Force
     $mutex | Add-Member -NotePropertyName FactoryWaitMilliseconds -NotePropertyValue $waitMilliseconds -Force
     $mutex | Add-Member -NotePropertyName FactoryCaller -NotePropertyValue $caller -Force
-    if ($null -ne $paths) {
+    if ($null -ne $paths -and -not $DiagnosticPaths) {
         $statePath = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([string]$paths.owner)) "state.json"))
         $ownershipKey = "$([Threading.Thread]::CurrentThread.ManagedThreadId):$statePath"
         $global:FactoryStateMutexOwnership[$ownershipKey] = 1 + [int]$global:FactoryStateMutexOwnership[$ownershipKey]

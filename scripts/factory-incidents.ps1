@@ -48,7 +48,7 @@ function Set-FactorySharedIncidentHome {
         $null -eq (Get-FactoryIncidentPolicy $owner)) {
         throw 'Choose a different runtime with its own enabled incident policy.'
     }
-    $mutex = Enter-FactoryMutex $paths.mutex
+    $mutex = Enter-FactoryIncidentMutex $paths
     try {
         $route = Join-Path $paths.root 'shared.json'
         if ((Test-Path -LiteralPath $paths.policy) -or (Test-Path -LiteralPath $paths.queue) -or
@@ -84,6 +84,25 @@ function Get-FactoryIncidentPaths {
         if ((Test-Path -LiteralPath $path) -and ((Get-Item -Force -LiteralPath $path).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Incident storage cannot be a reparse point.' }
     }
     [pscustomobject]@{root=$root;queue=(Join-Path $root 'queue');policy=(Join-Path $root 'config.json');service=(Join-Path $root 'service.json');notifications=(Join-Path $root 'notifications.json');mutex=('factory-incidents-'+(Get-FactoryTextSha256 $root).Substring(0,16))}
+}
+
+function Enter-FactoryIncidentMutex {
+    param($Paths, [ValidateSet('queue','install','notifications','service')][string]$Kind='queue',
+          [int]$TimeoutMilliseconds=30000, [switch]$RetryTimeout)
+    $key = if ($Kind -eq 'queue') { $Paths.mutex } else { "$($Paths.mutex)-$Kind" }
+    $operation = (Get-PSCallStack)[1].Command
+    $diagnostics = @{
+        owner = Join-Path $Paths.root "$key-owner.json"
+        events = Join-Path $Paths.root "$key-locks.jsonl"
+    }
+    while ($true) {
+        try {
+            return Enter-FactoryMutex $key -TimeoutMilliseconds $TimeoutMilliseconds -DiagnosticPaths $diagnostics -Operation $operation
+        } catch [TimeoutException] {
+            # Only retry admission to the queue. Never replay a test or a model call.
+            if (-not $RetryTimeout -or $Kind -ne 'queue' -or $_.Exception.Data['FactoryMutexProjectKey'] -cne $key) { throw }
+        }
+    }
 }
 
 function Protect-FactoryIncidentText {
@@ -169,15 +188,15 @@ function Set-FactoryIncidentPolicy {
     if($null -ne (Get-FactoryNestedValue $policy 'notifyInCodex') -and $policy.notifyInCodex -isnot [bool]){throw 'Incident notifyInCodex must be a boolean.'}
     $policy.sourceRepository=[IO.Path]::GetFullPath([string]$policy.sourceRepository)
     $paths=Get-FactoryIncidentPaths (Get-FactoryLocalIncidentHome $Context)
-    $mutex=Enter-FactoryMutex $paths.mutex
+    # Validate in a separate namespace without blocking incident progress.
+    $validationHome=Join-Path $paths.root ('policy-check-'+[Guid]::NewGuid().ToString('N'))
+    $check=Get-FactoryIncidentPaths $validationHome
+    Write-FactoryJsonAtomic $check.policy $policy
+    if ($policy.enabled) { $null=Get-FactoryIncidentPolicy $validationHome }
+    $mutex=Enter-FactoryIncidentMutex $paths
     try {
         if (Test-Path -LiteralPath (Join-Path $paths.root 'shared.json')) { throw 'Configure the incident policy in its owning runtime.' }
         $previous=if(Test-Path -LiteralPath $paths.policy){Read-FactoryJson $paths.policy}else{$null}
-        # Validate in a separate policy namespace before replacing the live file.
-        $validationHome=Join-Path $paths.root ('policy-check-'+[Guid]::NewGuid().ToString('N'))
-        $check=Get-FactoryIncidentPaths $validationHome
-        Write-FactoryJsonAtomic $check.policy $policy
-        if ($policy.enabled) { $null=Get-FactoryIncidentPolicy $validationHome }
         if([bool](Get-FactoryNestedValue $policy 'notifyInCodex' $false) -and -not [bool](Get-FactoryNestedValue $previous 'notifyInCodex' $false)){
             $notifications=if(Test-Path -LiteralPath $paths.notifications){Read-FactoryJson $paths.notifications}else{[pscustomobject]@{version=1;threadId='';deliveredKeys=@();retryAfter='';lastError=''}}
             $priorRestarts=@(Get-FactoryIncidentCodexAlerts (Get-FactoryIncidentRuntimeHome $Context)|Where-Object kind -eq 'restart'|ForEach-Object {$_.key})
@@ -225,7 +244,7 @@ function Add-FactoryIncident {
     $id=Get-FactoryTextSha256 "factory/$($clean.component)/$($clean.errorCode)/$($head.stdout)"
     $origin=Get-FactoryIncidentOrigin $Context $incidentHome
     $paths=Get-FactoryIncidentPaths $incidentHome
-    $mutex=Enter-FactoryMutex $paths.mutex
+    $mutex=Enter-FactoryIncidentMutex $paths
     try {
         $existingReference=[string](Get-FactoryNestedValue $Report 'existingReport')
         if($existingReference -and $existingReference -cnotmatch '^docs/tasks/TASK-[A-Za-z0-9._-]+\.md$'){throw 'Existing report must be a Factory docs/tasks/TASK file.'}
@@ -274,11 +293,12 @@ function Save-FactoryIncidentValidationProgress {
     param([string]$RuntimeHome, $Incident, $Progress, [string]$ReceiptPath)
     Write-FactoryJsonAtomic $ReceiptPath $Progress
     $paths=Get-FactoryIncidentPaths $RuntimeHome
-    $mutex=Enter-FactoryMutex $paths.mutex
+    $mutex=Enter-FactoryIncidentMutex $paths -RetryTimeout
     try {
         $path=Join-Path $paths.queue "$($Incident.id).json"
         $current=Read-FactoryJson $path
-        if($current.status -ne 'running' -or $current.attemptId -cne $Incident.attemptId){throw 'Incident validation belongs to a stale attempt.'}
+        if($current.status -ne 'running' -or $current.id -cne $Incident.id -or $current.attemptId -cne $Incident.attemptId -or
+            $current.baseCommit -cne $Incident.baseCommit -or $current.worktree -cne $Incident.worktree){throw 'Incident validation belongs to a stale attempt.'}
         Set-FactoryProperty $current 'candidateProduced' $true
         Set-FactoryProperty $current 'validationProgress' $Progress
         Set-FactoryProperty $current 'validationReceiptPath' $ReceiptPath
@@ -388,13 +408,117 @@ function Test-FactoryIncidentCheckoutFailure {
         (Get-FactoryNestedValue $Item 'error') -ceq "Automatic installation requires inspection: $($failure.error)")
 }
 
+function Test-FactoryInterruptedInstall {
+    param($Item)
+    $install=Get-FactoryNestedValue $Item 'installation'
+    return ($Item.status -ceq 'needs-human' -and (Get-FactoryNestedValue $install 'status') -ceq 'interrupted' -and
+        (Get-FactoryNestedValue $install 'stage') -ceq 'validation')
+}
+
+function Get-FactoryInstallWorktree {
+    param($Paths,$Item)
+    # Keep Git's administrative paths below Windows MAX_PATH.
+    Join-Path $Paths.root ('worktrees/i-'+(Get-FactoryTextSha256 "$($Item.id)/$($Item.attemptId)").Substring(0,24))
+}
+
+function Get-FactoryInstallFingerprint {
+    param($Item,[string]$Worktree,[string]$SourceHead)
+    $link=Join-Path $Worktree '.git'
+    foreach($entry in $Worktree,$link){
+        if(-not (Test-Path -LiteralPath $entry) -or ((Get-Item -Force -LiteralPath $entry).Attributes -band [IO.FileAttributes]::ReparsePoint)){
+            throw 'Unrecognized installation worktree.'
+        }
+    }
+    $listed=Invoke-FactoryNativeProcess git @('-C',$Item.sourceRepository,'worktree','list','--porcelain') -TimeoutSeconds 30
+    $expected='worktree '+[IO.Path]::GetFullPath($Worktree).Replace('\','/')+"`nHEAD $SourceHead`ndetached"
+    $head=Invoke-FactoryNativeProcess git @('-C',$Worktree,'rev-parse','HEAD') -TimeoutSeconds 30
+    if($listed.exitCode -or ($listed.stdout.Replace("`r",'') -split "`n`n") -notcontains $expected -or
+        $head.exitCode -or $head.stdout -cne $SourceHead -or -not (Test-Path -LiteralPath $link -PathType Leaf)){
+        throw 'Unrecognized installation worktree or base. Expected the original detached checkout.'
+    }
+    # Include the Git link, index flags, ignored/untracked paths and raw candidate bytes.
+    $status=Invoke-FactoryNativeProcess git @('--no-optional-locks','-C',$Worktree,'status','--porcelain=v1','--untracked-files=all','--ignored') -TimeoutSeconds 30
+    $index=Invoke-FactoryNativeProcess git @('-C',$Worktree,'ls-files','-v','--stage') -TimeoutSeconds 30
+    if($status.exitCode -or $index.exitCode){throw 'Cannot inspect installation worktree.'}
+    foreach($line in $status.stdout -split '\r?\n'){
+        if($line -and ($line -cnotmatch '^( [MD]|\?\?|!!) ' -or $Item.result.changedFiles -cnotcontains $line.Substring(3))){
+            throw 'Installation worktree has modified, staged or unexpected files.'
+        }
+    }
+    $hashes=foreach($file in $Item.result.changedFiles){
+        $full=Join-Path $Worktree $file
+        if(Test-Path -LiteralPath $full){
+            if((Get-Item -Force -LiteralPath $full).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Installation worktree contains a linked candidate file.'}
+            (Get-FileHash -LiteralPath $full).Hash
+        }else{'deleted'}
+    }
+    Get-FactoryTextSha256 (@((Get-FileHash -LiteralPath $link).Hash,$status.stdout,$index.stdout)+$hashes -join "`n")
+}
+
+function Assert-FactoryInstallProcessStopped {
+    param($Runner)
+    $processId=[int](Get-FactoryNestedValue $Runner 'pid')
+    $start=ConvertFrom-FactoryRoundtripTimestamp (Get-FactoryNestedValue $Runner 'processStartTimeUtc')
+    if($processId -le 0 -or -not $start.success){
+        throw 'Unknown installation process identity. Inspect the worktree manually.'
+    }
+    # Treat inaccessible process metadata as uncertainty. A reused PID is safe
+    # only when its start time identifies a different process.
+    try { $process=Get-Process -Id $processId -ErrorAction Stop }
+    catch {
+        if($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*'){return}
+        throw
+    }
+    if([Math]::Abs(($process.StartTime.ToUniversalTime()-[datetime]$start.value).TotalSeconds) -lt 1){
+        throw 'An installation process is still active.'
+    }
+}
+
+function Assert-FactoryInterruptedInstall {
+    param($Paths,$Item,$Policy,[string]$Head)
+    $install=$Item.installation
+    Assert-FactoryInstallProcessStopped $install.runner
+    $worktree=Get-FactoryInstallWorktree $Paths $Item
+    $job=Join-Path $Paths.root "jobs/$($Item.id)/$($Item.attemptId)"
+    if($install.installationId -cnotmatch '^[a-f0-9]{32}$' -or $install.worktree -cne $worktree -or
+        $install.sourceHead -cne $Head -or $install.baseCommit -cne $Item.baseCommit -or
+        $install.policyHash -cne (Get-FileHash -LiteralPath $Paths.policy).Hash -or
+        ($Item.result.validation.script -join '|') -cne ($Policy.validationScripts -join '|') -or
+        $install.jobDirectory -cnotin @($job,(Join-Path $job "install-$($install.installationId)"))){
+        throw 'Interrupted installation no longer matches its worktree, base or policy.'
+    }
+    $progress=Read-FactoryJson (Join-Path $install.jobDirectory 'installation-validation.json')
+    if($progress.installationId -cne $install.installationId -or $progress.attemptId -cne $Item.attemptId -or
+        $progress.patchHash -cne $Item.result.patchHash -or $progress.stage -cnotin @('validation-running','validation-passed') -or
+        @($progress.scripts|Where-Object status -cne 'passed').Count -or
+        @($progress.runningScripts|Where-Object status -cne 'running').Count){
+        throw 'Interrupted installation lacks a matching validation receipt or has a failed check.'
+    }
+    $checks=@($progress.scripts)+@($progress.runningScripts)
+    if(-not $checks.Count -or ($progress.stage -ceq 'validation-running' -and -not $progress.runningScripts.Count)){
+        throw 'Missing installation validation process evidence.'
+    }
+    $number=0
+    foreach($test in @($checks | Sort-Object scriptIndex)){
+        $number++
+        if($test.scriptIndex -ne $number -or $number -gt $Policy.validationScripts.Count -or $test.script -cne $Policy.validationScripts[$number-1]){
+            throw 'Unknown installation validation script.'
+        }
+        Assert-FactoryInstallProcessStopped (Read-FactoryJson (Join-Path $install.jobDirectory "installation-validation-$number-process.json"))
+    }
+    if((Get-FactoryInstallFingerprint $Item $worktree $Head) -cne $install.fingerprint){
+        throw 'Installation worktree was modified after validation started.'
+    }
+}
+
 function Assert-FactoryIncidentCheckoutRetry {
-    # Called inside the install and queue locks before replacing the failure record.
+    # The install mutex remains held. Recheck the queue revision before reservation.
     param($Item,$Policy,$Requested)
     $failed=$Item.installation
+    $interrupted=Test-FactoryInterruptedInstall $Item
     $reviewRequest=Get-FactoryNestedValue $Item 'reviewRequest'
-    if(-not (Test-FactoryIncidentCheckoutFailure $Item) -or
-        [int]$Item.attempts -lt 1 -or [int]$Item.attempts -ge [int]$Policy.maxAttempts -or
+    if((-not $interrupted -and -not (Test-FactoryIncidentCheckoutFailure $Item)) -or
+        [int]$Item.attempts -lt 1 -or (-not $interrupted -and [int]$Item.attempts -ge [int]$Policy.maxAttempts) -or
         $Item.attemptId -cnotmatch '^[a-f0-9]{32}$' -or $Item.result.patchHash -cnotmatch '^[a-f0-9]{64}$' -or
         $Item.attemptId -cne $Requested.attemptId -or $Item.result.patchHash -cne $Requested.result.patchHash -or
         $failed.failedAt -cne $Requested.installation.failedAt -or
@@ -421,6 +545,7 @@ function Assert-FactoryIncidentCheckoutRetry {
         $check=Invoke-FactoryNativeProcess git @('-C',$source,'apply','--cached','--check',$Item.result.patchPath) -TimeoutSeconds 60
         if($check.exitCode){throw 'Candidate patch conflicts with current Factory main.'}
     }
+    return $head
 }
 
 function Get-FactoryIncidentRetryHead {
@@ -437,7 +562,7 @@ function Get-FactoryIncidentRetryHead {
 }
 
 function Reset-FactoryIncidentForNewBase {
-    # Called under the queue mutex only for an explicitly retried stale installation.
+    # Compute the proposed transition off-lock. The caller checks the revision before saving.
     param($Item,$Policy)
     $installation=$Item.installation
     if($installation.status -cne 'failed' -or $installation.attemptId -cne $Item.attemptId -or
@@ -488,7 +613,7 @@ function Invoke-FactoryIncidentValidation {
     # Load the trusted host helper, never the candidate's runner, in the two
     # runspaces. Only the child pwsh processes execute candidate test code.
     $run = {
-        param($Common, $Directory, $ScriptName, $Timeout, $Isolated)
+        param($Common, $Directory, $ScriptName, $Timeout, $Isolated, $ProcessRecord)
         $ErrorActionPreference = 'Stop'
         . $Common
         $child = @{}
@@ -516,7 +641,7 @@ function Invoke-FactoryIncidentValidation {
                 })) -join [IO.Path]::PathSeparator
             }
             $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $Directory $ScriptName),'-PluginRoot',$Directory)
-            Invoke-FactoryNativeProcess pwsh $arguments -Environment $child -WorkingDirectory $Directory -TimeoutSeconds $Timeout -KillProcessTreeOnTimeout -ReturnOnTimeout
+            Invoke-FactoryNativeProcess pwsh $arguments -Environment $child -WorkingDirectory $Directory -TimeoutSeconds $Timeout -KillProcessTreeOnTimeout -ReturnOnTimeout -ProcessRecordPath $ProcessRecord
         } finally {
             if ($temp) {
                 $temp.Refresh()
@@ -538,7 +663,14 @@ function Invoke-FactoryIncidentValidation {
             scriptIndex = $current.scriptIndex; startedAt = $current.startedAt
             runningScripts = $running; scripts = @($results | Where-Object { $null -ne $_ })
         }
-        if ($Installation) { Write-FactoryJsonAtomic $receipt $progress }
+        if ($Installation) {
+            if ($Incident) {
+                Set-FactoryProperty $progress 'attemptId' $Incident.attemptId
+                Set-FactoryProperty $progress 'patchHash' $Incident.result.patchHash
+                Set-FactoryProperty $progress 'installationId' $Incident.installation.installationId
+            }
+            Write-FactoryJsonAtomic $receipt $progress
+        }
         else { Save-FactoryIncidentValidationProgress $RuntimeHome $Incident $progress $receipt }
     }
 
@@ -557,8 +689,9 @@ function Invoke-FactoryIncidentValidation {
                 if ($ValidationInvoker) { break }
                 try {
                     $job.worker = [PowerShell]::Create()
+                    $processRecord = if ($Installation) { Join-Path $JobDirectory "$prefix-$next-process.json" }
                     $null = $job.worker.AddScript($run.ToString()).AddArgument((Join-Path $PSScriptRoot 'factory-common.ps1')).
-                        AddArgument($Worktree).AddArgument($name).AddArgument([int]$Policy.timeoutSeconds).AddArgument($parallel)
+                        AddArgument($Worktree).AddArgument($name).AddArgument([int]$Policy.timeoutSeconds).AddArgument($parallel).AddArgument($processRecord)
                     $job.handle = $job.worker.BeginInvoke()
                 } catch { $job.error = $_.Exception.Message; break }
             }
@@ -629,11 +762,10 @@ function Invoke-FactoryIncidentRepair {
     $paths=Get-FactoryIncidentPaths $RuntimeHome
     $policy=Get-FactoryIncidentPolicy $RuntimeHome
     if ($null -eq $policy) { return [pscustomobject]@{started=$false;disabled=$true} }
-    $gate=New-Object Threading.Mutex($false,$paths.mutex)
-    $owns=$false;$item=$null
+    $item=$null
+    try { $gate=Enter-FactoryIncidentMutex $paths -TimeoutMilliseconds 0 }
+    catch [TimeoutException] { return [pscustomobject]@{started=$false;busy=$true} }
     try {
-        try { $owns=$gate.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owns=$true }
-        if (-not $owns) { return [pscustomobject]@{started=$false;busy=$true} }
         $running=@(Get-FactoryIncidents $RuntimeHome | Where-Object status -eq 'running')
         foreach ($record in $running) {
             if (Test-FactoryRecordedProcess $record.runner) { return [pscustomobject]@{started=$false;busy=$true} }
@@ -654,7 +786,7 @@ function Invoke-FactoryIncidentRepair {
         $item.runner=[pscustomobject]@{pid=$PID;processStartTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')}
         $item.worktree=Join-Path $paths.root "worktrees/$($item.id)-a$($item.attempts)"
         Write-FactoryJsonAtomic (Join-Path $paths.queue "$($item.id).json") $item
-    } finally { if($owns){$gate.ReleaseMutex()};$gate.Dispose() }
+    } finally { Exit-FactoryMutex $gate }
     if ($null -eq $item) { return }
     try {
         if (Test-Path -LiteralPath $item.worktree) { throw 'Repair worktree already exists; it must be inspected, never reset or cleaned.' }
@@ -730,23 +862,29 @@ Return the requested JSON result: candidate, not-a-factory-defect, or needs-huma
             if (-not $changed.Count) { throw 'Codex reported a repair without a candidate diff.' }
             $add=Invoke-FactoryNativeProcess git (@('-C',$item.worktree,'add','--')+$changed) -TimeoutSeconds 30
             if ($add.exitCode) { throw 'Cannot snapshot candidate files.' }
-            $tests = @(Invoke-FactoryIncidentValidation -RuntimeHome $RuntimeHome -Incident $item -Policy $policy -Worktree $item.worktree -JobDirectory $jobDir -Request $request -ValidationInvoker $ValidationInvoker)
             $diff=Invoke-FactoryNativeProcess git (@('-c','diff.noprefix=false','-C',$item.worktree,'diff','--src-prefix=a/','--dst-prefix=b/','--binary','HEAD','--')+$changed) -TimeoutSeconds 60
-            if ($diff.exitCode -or -not $diff.stdout.Trim()) { throw 'Validated candidate has no patch.' }
+            if ($diff.exitCode -or -not $diff.stdout.Trim()) { throw 'Candidate has no patch.' }
             $patchPath=Join-Path $jobDir 'candidate.patch'
             [IO.File]::WriteAllText($patchPath,$diff.stdout+"`n",(New-Object Text.UTF8Encoding($false)))
             $patchHash=(Get-FileHash -LiteralPath $patchPath -Algorithm SHA256).Hash.ToLowerInvariant()
             if($replayId -and $patchHash -ceq $previous.result.patchHash){throw 'Rebuilt candidate did not produce a new patch hash.'}
+            $snapshot=[pscustomobject]@{id=$item.id;attemptId=$item.attemptId;baseCommit=$item.baseCommit;patchPath=$patchPath;patchHash=$patchHash;patchFormat='git-standard-prefix-v1';changedFiles=$changed}
+            Write-FactoryJsonAtomic (Join-Path $jobDir 'candidate.json') $snapshot
+            $tests = @(Invoke-FactoryIncidentValidation -RuntimeHome $RuntimeHome -Incident $item -Policy $policy -Worktree $item.worktree -JobDirectory $jobDir -Request $request -ValidationInvoker $ValidationInvoker)
+            Assert-FactoryIncidentCandidateIntegrity @{worktree=$item.worktree;result=$snapshot}
+            $head=Invoke-FactoryNativeProcess git @('-C',$item.worktree,'rev-parse','HEAD') -TimeoutSeconds 30
+            if($head.exitCode -or $head.stdout -cne $item.baseCommit){throw 'Candidate base changed during validation.'}
         } elseif ($changed.Count) { throw 'Non-candidate diagnosis changed source files; inspect the retained worktree.' }
         $outcome=[pscustomobject]@{status=$(if($answer.status -eq 'candidate'){'ready-for-review'}else{$answer.status});summary=(Protect-FactoryIncidentText ([string]$answer.summary));patchPath=$patchPath;patchHash=$patchHash;patchFormat='git-standard-prefix-v1';changedFiles=$changed;validation=$tests;completedAt=Get-FactoryUtcTimestamp;installed=$false}
         Write-FactoryJsonAtomic (Join-Path $jobDir 'receipt.json') $outcome
         $errorText=''
     } catch { $outcome=$null;$failure=[string]$_.Exception.Message;$errorText=Protect-FactoryIncidentText ($failure.Substring(0,[Math]::Min(4000,$failure.Length))) }
-    $mutex=Enter-FactoryMutex $paths.mutex
+    $mutex=Enter-FactoryIncidentMutex $paths -RetryTimeout
     try {
         $path=Join-Path $paths.queue "$($item.id).json"
         $current=Read-FactoryJson $path
-        if ($current.status -ne 'running' -or $current.attemptId -cne $item.attemptId) { throw 'Incident repair result belongs to a stale attempt.' }
+        if ($current.status -ne 'running' -or $current.id -cne $item.id -or $current.attemptId -cne $item.attemptId -or
+            $current.baseCommit -cne $item.baseCommit -or $current.worktree -cne $item.worktree) { throw 'Incident repair result belongs to a stale attempt.' }
         $current.result=$outcome;$current.error=$errorText
         $current.status=if($null -ne $outcome){$outcome.status}else{'failed'}
         if($current.status -eq 'ready-for-review'){
@@ -1160,7 +1298,7 @@ function Confirm-FactoryIncidentNotification {
     }
     if(-not $Actor -or $Actor.Length -gt 200){throw 'Acknowledgement actor is unavailable.'}
     $paths=Get-FactoryIncidentPaths $RuntimeHome
-    $mutex=Enter-FactoryMutex ($paths.mutex+'-notifications')
+    $mutex=Enter-FactoryIncidentMutex $paths -Kind notifications
     try{
         $saved=Get-FactoryIncidentNotificationState $RuntimeHome
         $existing=@(Get-FactoryNestedValue $saved 'acknowledgements' @()|Where-Object {$_.key -ceq $Key}|Select-Object -First 1)
@@ -1187,7 +1325,7 @@ function Publish-FactoryIncidentCodexNotifications {
     $policy=Get-FactoryIncidentPolicy $RuntimeHome
     if($null -eq $policy -or -not [bool](Get-FactoryNestedValue $policy 'notifyInCodex' $false)){return [pscustomobject]@{sent=0;disabled=$true}}
     $paths=Get-FactoryIncidentPaths $RuntimeHome
-    $mutex=Enter-FactoryMutex ($paths.mutex+'-notifications')
+    $mutex=Enter-FactoryIncidentMutex $paths -Kind notifications
     try{
         $saved=Get-FactoryIncidentNotificationState $RuntimeHome
         $unacknowledged=@(Get-FactoryIncidentUnacknowledgedAlerts $RuntimeHome $saved)
@@ -1399,7 +1537,9 @@ function Invoke-FactoryIncidentReconcile {
     if($null -eq $policy){return}
     if([bool](Get-FactoryNestedValue $policy 'autoInstall' $false)){
         foreach($item in @(Get-FactoryIncidents $RuntimeHome|Where-Object {$_.status -eq 'ready-for-review' -and (Get-FactoryNestedValue $_ 'reviewApprovedAt')})){
-            $null=Install-FactoryIncidentCandidate $RuntimeHome $item.id
+            $install=Get-FactoryNestedValue $item 'installation'
+            if((Get-FactoryNestedValue $install 'status') -ceq 'running' -and (Test-FactoryRecordedProcess $install.runner)){continue}
+            $null=Install-FactoryIncidentCandidate $RuntimeHome $item.id -Reconcile
         }
     }
     $null=Publish-FactoryIncidentCodexNotifications $RuntimeHome
@@ -1412,7 +1552,7 @@ function Set-FactoryIncidentReviewDeliveryNeedsHuman {
     $homePath=Get-FactoryIncidentRuntimeHome $Context
     $originKey=(Get-FactoryIncidentOrigin $Context $homePath).projectKey
     $paths=Get-FactoryIncidentPaths $homePath
-    $mutex=Enter-FactoryMutex $paths.mutex
+    $mutex=Enter-FactoryIncidentMutex $paths
     $changed=$false;$item=$null
     try{
         $item=Read-FactoryJson (Join-Path $paths.queue "$id.json")
@@ -1436,7 +1576,7 @@ function Start-FactoryIncidentService {
     $pending=@(Get-FactoryIncidents $RuntimeHome|Where-Object status -eq 'queued')
     if (-not $pending.Count) { return }
     $paths=Get-FactoryIncidentPaths $RuntimeHome
-    $mutex=Enter-FactoryMutex ($paths.mutex+'-service')
+    $mutex=Enter-FactoryIncidentMutex $paths -Kind service
     try {
         if (Test-Path -LiteralPath $paths.service) { $saved=Read-FactoryJson $paths.service;if(Test-FactoryRecordedProcess $saved){return} }
         $arguments=@('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'incident-runner.ps1'),'-RuntimeHome',$RuntimeHome)
@@ -1469,7 +1609,7 @@ function Submit-FactoryIncidentReview {
     if($null -eq $policy){throw 'Incident handoff is disabled.'}
     $paths=Get-FactoryIncidentPaths $homePath
     $install=$false;$rework=$false
-    $mutex=Enter-FactoryMutex $paths.mutex
+    $mutex=Enter-FactoryIncidentMutex $paths
     try{
         $item=@(Get-FactoryIncidents $homePath|Where-Object id -CEQ $Id|Select-Object -First 1)
         if(-not $item.Count){throw 'Incident not found.'}
@@ -1514,32 +1654,76 @@ function Submit-FactoryIncidentReview {
 }
 
 function Install-FactoryIncidentCandidate {
-    param([string]$RuntimeHome,[string]$Id,$CheckoutRetry)
+    param([string]$RuntimeHome,[string]$Id,$CheckoutRetry,[switch]$Reconcile)
     $paths=Get-FactoryIncidentPaths $RuntimeHome
-    $installMutex=Enter-FactoryMutex ($paths.mutex+'-install')
-    $item=$null;$installWorktree='';$stalePath='';$checkingCheckout=$false
+    $path=Join-Path $paths.queue "$Id.json"
+    try {
+        $wait=if($Reconcile -or $CheckoutRetry){0}else{30000}
+        $installMutex=Enter-FactoryIncidentMutex $paths -Kind install -TimeoutMilliseconds $wait
+    } catch [TimeoutException] {
+        if($CheckoutRetry){throw 'An installation process is still active.'}
+        return [pscustomobject]@{started=$false;busy=$true;id=$Id}
+    }
+    $item=$null;$installWorktree='';$stalePath='';$checkingCheckout=$false;$resume=$false
     try{
+        $policyHash=(Get-FileHash -LiteralPath $paths.policy).Hash
         $policy=Get-FactoryIncidentPolicy $RuntimeHome
         if($null -eq $policy -or -not [bool](Get-FactoryNestedValue $policy 'autoInstall' $false)){throw 'Automatic incident installation is disabled.'}
-        $queueMutex=Enter-FactoryMutex $paths.mutex
+        $queueMutex=Enter-FactoryIncidentMutex $paths
         try{
-            $item=Read-FactoryJson (Join-Path $paths.queue "$Id.json")
+            $item=Read-FactoryJson $path
+            if($item.id -cne $Id -or $policyHash -cne (Get-FileHash -LiteralPath $paths.policy).Hash){throw 'Incident identity or policy changed.'}
+            if($Reconcile -and $item.status -cne 'ready-for-review'){return [pscustomobject]@{started=$false;id=$Id}}
+            $installation=Get-FactoryNestedValue $item 'installation'
+            if($item.status -ceq 'ready-for-review' -and (Get-FactoryNestedValue $installation 'status') -ceq 'running'){
+                if(Test-FactoryRecordedProcess $installation.runner){
+                    if($CheckoutRetry){throw 'An installation process is still active.'}
+                    return [pscustomobject]@{started=$false;busy=$true;id=$Id}
+                }
+                # The install lock is ours, but a child can outlive the review process.
+                # Reconciliation records the interruption and never resumes it implicitly.
+                $item.status='needs-human'
+                $installation.status='interrupted'
+                Set-FactoryProperty $installation 'failedAt' (Get-FactoryUtcTimestamp)
+                $item.error='Installation interrupted. Inspect the retained worktree and validation receipts.'
+                if(Test-FactoryInterruptedInstall $item){$item.error+=" Then run factory incident retry $Id."}
+                Write-FactoryJsonAtomic $path $item
+                if(-not $CheckoutRetry){return [pscustomobject]@{started=$false;interrupted=$true;id=$Id}}
+                if($CheckoutRetry.installation.installationId -cne $installation.installationId -or
+                    $CheckoutRetry.attemptId -cne $item.attemptId -or $CheckoutRetry.result.patchHash -cne $item.result.patchHash){
+                    throw 'Interrupted installation identity changed.'
+                }
+                $CheckoutRetry=$item
+            }
             $required=@($item.origins|ForEach-Object {$_.projectKey}|Sort-Object -Unique)
             $approved=@((Get-FactoryNestedValue $item 'reviews' @())|Where-Object { $_.verdict -ceq 'approved' -and $_.attemptId -ceq $item.attemptId -and $_.patchHash -ceq $item.result.patchHash }|ForEach-Object {$_.projectKey}|Sort-Object -Unique)
             $expectedStatus=if($CheckoutRetry){'needs-human'}else{'ready-for-review'}
             if($item.id -cne $Id -or $item.status -cne $expectedStatus -or -not (Get-FactoryNestedValue $item 'reviewApprovedAt') -or
                 @($required|Where-Object {$approved -cnotcontains $_}).Count){throw 'Candidate lacks current approval from every reporting origin.'}
             if(-not (Test-FactorySamePath $item.sourceRepository $policy.sourceRepository)){throw 'Incident source differs from the current installation policy.'}
-            $installation=Get-FactoryNestedValue $item 'installation'
-            if([string](Get-FactoryNestedValue $installation 'status') -eq 'running' -and (Test-FactoryRecordedProcess $installation.runner)){return [pscustomobject]@{started=$false;busy=$true;id=$Id}}
             if($CheckoutRetry){
-                Assert-FactoryIncidentCheckoutRetry $item $policy $CheckoutRetry
+                $revision=Get-FactoryIncidentRevision $paths $path
+                Exit-FactoryMutex $queueMutex
+                $queueMutex=$null
+                $retryHead=Assert-FactoryIncidentCheckoutRetry $item $policy $CheckoutRetry
+                $resume=Test-FactoryInterruptedInstall $item
+                if($resume){Assert-FactoryInterruptedInstall $paths $item $policy $retryHead}
+                $queueMutex=Enter-FactoryIncidentMutex $paths -RetryTimeout
+                Assert-FactoryIncidentRevision $paths $path $revision
                 Set-FactoryProperty $item 'installationHistory' @(@(Get-FactoryNestedValue $item 'installationHistory' @())+@($installation))
                 $item.status='ready-for-review'
                 $item.error=''
             }elseif([string](Get-FactoryNestedValue $installation 'status') -eq 'failed'){throw 'A failed installation requires inspection before another attempt.'}
-            Set-FactoryProperty $item 'installation' ([ordered]@{status='running';attemptId=$item.attemptId;patchHash=$item.result.patchHash;startedAt=(Get-FactoryUtcTimestamp);runner=[pscustomobject]@{pid=$PID;processStartTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')}})
-            Write-FactoryJsonAtomic (Join-Path $paths.queue "$Id.json") $item
+            $installId=[guid]::NewGuid().ToString('N')
+            $jobDir=Join-Path $paths.root "jobs/$Id/$($item.attemptId)"
+            if($resume){$jobDir=Join-Path $jobDir "install-$installId"}
+            Set-FactoryProperty $item 'installation' ([pscustomobject][ordered]@{
+                status='running';stage='checkout';installationId=$installId;attemptId=$item.attemptId;patchHash=$item.result.patchHash
+                baseCommit=$item.baseCommit;policyHash=$policyHash;jobDirectory=$jobDir;startedAt=(Get-FactoryUtcTimestamp)
+                runner=[pscustomobject]@{pid=$PID;processStartTimeUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')}
+            })
+            Write-FactoryJsonAtomic $path $item
+            $revision=Get-FactoryIncidentRevision $paths $path
         }finally{Exit-FactoryMutex $queueMutex}
         try{
             $patch=[string]$item.result.patchPath
@@ -1547,16 +1731,16 @@ function Install-FactoryIncidentCandidate {
             $checkingCheckout=$true
             $sourceHead=Get-FactoryIncidentCleanMain $policy.sourceRepository
             $checkingCheckout=$false
-            # Keep Git's administrative path below Windows MAX_PATH even when
-            # the shared runtime home itself is nested deeply.
-            $installWorktree=Join-Path $paths.root ('worktrees/i-'+(Get-FactoryTextSha256 "$Id/$($item.attemptId)").Substring(0,24))
-            if(Test-Path -LiteralPath $installWorktree){throw 'An installation worktree already exists; inspect it before retry.'}
-            $created=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'worktree','add','--detach',$installWorktree,$sourceHead) -TimeoutSeconds 120
-            if($created.exitCode){throw 'Cannot create isolated installation worktree.'}
-            $check=Invoke-FactoryNativeProcess git @('-C',$installWorktree,'apply','--check',$patch) -TimeoutSeconds 60
-            if($check.exitCode){throw 'Candidate patch conflicts with current Factory main.'}
-            $apply=Invoke-FactoryNativeProcess git @('-C',$installWorktree,'apply',$patch) -TimeoutSeconds 60
-            if($apply.exitCode){throw 'Candidate patch could not be applied to isolated installation worktree.'}
+            $installWorktree=Get-FactoryInstallWorktree $paths $item
+            if(-not $resume){
+                if(Test-Path -LiteralPath $installWorktree){throw 'An installation worktree already exists; inspect it before retry.'}
+                $created=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'worktree','add','--detach',$installWorktree,$sourceHead) -TimeoutSeconds 120
+                if($created.exitCode){throw 'Cannot create isolated installation worktree.'}
+                $check=Invoke-FactoryNativeProcess git @('-C',$installWorktree,'apply','--check',$patch) -TimeoutSeconds 60
+                if($check.exitCode){throw 'Candidate patch conflicts with current Factory main.'}
+                $apply=Invoke-FactoryNativeProcess git @('-C',$installWorktree,'apply',$patch) -TimeoutSeconds 60
+                if($apply.exitCode){throw 'Candidate patch could not be applied to isolated installation worktree.'}
+            }
             foreach($filePath in @($item.result.changedFiles)){
                 $candidateFile=Join-Path $item.worktree $filePath
                 $integratedFile=Join-Path $installWorktree $filePath
@@ -1579,8 +1763,30 @@ function Install-FactoryIncidentCandidate {
                 if(-not $ignored.exitCode){throw "Reviewed candidate contains gitignored path: $filePath"}
                 if($ignored.exitCode -gt 1){throw "Cannot check ignore rules for reviewed candidate path: $filePath"}
             }
-            $jobDir = Join-Path $paths.root "jobs/$Id/$($item.attemptId)"
+            $fingerprint=Get-FactoryInstallFingerprint $item $installWorktree $sourceHead
+            if($resume -and ($sourceHead -cne $retryHead -or $fingerprint -cne $installation.fingerprint)){
+                throw 'Interrupted worktree changed during retry.'
+            }
+            $item.installation.stage='validation'
+            Set-FactoryProperty $item.installation 'sourceHead' $sourceHead
+            Set-FactoryProperty $item.installation 'worktree' $installWorktree
+            Set-FactoryProperty $item.installation 'fingerprint' $fingerprint
+            $queueMutex=Enter-FactoryIncidentMutex $paths -RetryTimeout
+            try{
+                Assert-FactoryIncidentRevision $paths $path $revision
+                Write-FactoryJsonAtomic $path $item
+                $revision=Get-FactoryIncidentRevision $paths $path
+            }finally{Exit-FactoryMutex $queueMutex}
             $null = Invoke-FactoryIncidentValidation -RuntimeHome $RuntimeHome -Incident $item -Policy $policy -Worktree $installWorktree -JobDirectory $jobDir -Installation
+            Assert-FactoryIncidentCandidateIntegrity $item
+            if((Get-FactoryInstallFingerprint $item $installWorktree $sourceHead) -cne $fingerprint){throw 'Installation worktree changed during validation.'}
+            $queueMutex=Enter-FactoryIncidentMutex $paths -RetryTimeout
+            try{
+                Assert-FactoryIncidentRevision $paths $path $revision
+                $item.installation.stage='integration'
+                Write-FactoryJsonAtomic $path $item
+                $revision=Get-FactoryIncidentRevision $paths $path
+            }finally{Exit-FactoryMutex $queueMutex}
             foreach($filePath in $ordinaryChanged){
                 $stage=Invoke-FactoryNativeProcess git @('-C',$installWorktree,'add','--',$filePath) -TimeoutSeconds 30
                 if($stage.exitCode){throw "Cannot stage reviewed candidate path: $filePath"}
@@ -1598,6 +1804,7 @@ function Install-FactoryIncidentCandidate {
                 Assert-FactoryIncidentPublicMirrorSnapshot -Repository $installWorktree -TimeoutSeconds ([int]$policy.timeoutSeconds) -Required
             }
             if((Get-FactoryIncidentCleanMain $policy.sourceRepository) -cne $sourceHead){throw 'Factory main changed during installation validation.'}
+            Assert-FactoryIncidentRevision $paths $path $revision
             $originalReportBackup='';$originalReportPath=''
             if($candidateAddsReport){
                 $originalReportPath=Join-Path $policy.sourceRepository $reportRelative
@@ -1629,10 +1836,11 @@ function Install-FactoryIncidentCandidate {
             return [pscustomobject]@{started=$true;installed=$true;id=$Id;installedCommit=$installed.stdout}
         }catch{
             $failure=Protect-FactoryIncidentText ([string]$_.Exception.Message) 4000
-            $queueMutex=Enter-FactoryMutex $paths.mutex
+            $queueMutex=Enter-FactoryIncidentMutex $paths -RetryTimeout
             try{
                 $current=Read-FactoryJson (Join-Path $paths.queue "$Id.json")
-                if($current.status -eq 'ready-for-review' -and $current.attemptId -ceq $item.attemptId){
+                if($current.status -eq 'ready-for-review' -and $current.attemptId -ceq $item.attemptId -and
+                    $current.id -ceq $Id -and $current.installation.installationId -ceq $installId){
                     $current.status='needs-human';$current.error="Automatic installation requires inspection: $failure"
                     $failedInstall=[pscustomobject][ordered]@{status='failed';attemptId=$item.attemptId;patchHash=$item.result.patchHash;worktree=$installWorktree;error=$failure;failedAt=(Get-FactoryUtcTimestamp)}
                     if($checkingCheckout -and $failure -ceq $script:FactoryIncidentCleanMainError){
@@ -1644,9 +1852,9 @@ function Install-FactoryIncidentCandidate {
                     }
                     Set-FactoryProperty $current 'installation' $failedInstall
                     Write-FactoryJsonAtomic (Join-Path $paths.queue "$Id.json") $current
-                    Sync-FactoryIncidentResultAttention $RuntimeHome $current
                 }
             }finally{Exit-FactoryMutex $queueMutex}
+            Sync-FactoryIncidentResultAttention $RuntimeHome $current
             return [pscustomobject]@{started=$true;installed=$false;id=$Id;error=$failure}
         }
     }finally{Exit-FactoryMutex $installMutex}
@@ -1671,7 +1879,7 @@ function Reject-FactoryIncident {
     }
     $reason=Protect-FactoryIncidentText $reason 4000
     $paths=Get-FactoryIncidentPaths $incidentHome
-    $mutex=Enter-FactoryMutex $paths.mutex
+    $mutex=Enter-FactoryIncidentMutex $paths
     try{
         # Validate queue identity and storage before selecting the exact record.
         $matches=@(Get-FactoryIncidents $incidentHome|Where-Object id -CEQ $Id)
@@ -1822,12 +2030,12 @@ function Publish-FactoryInstalledIncident {
     # Serialize with automatic installations. Network I/O never owns the queue mutex.
     $installMutex=$null
     try {
-        $installMutex=Enter-FactoryMutex ($paths.mutex+'-install')
+        $installMutex=Enter-FactoryIncidentMutex $paths -Kind install
         $push=Invoke-FactoryIncidentPush $Context $Policy $Item $RuntimeHome
     } catch {
         $push=[ordered]@{pushStatus='failed';pushReason='Publication could not complete. Verify remote main.';remote=''}
     } finally { Exit-FactoryMutex $installMutex }
-    $mutex=Enter-FactoryMutex $paths.mutex
+    $mutex=Enter-FactoryIncidentMutex $paths
     try {
         $path=Join-Path $paths.queue "$($Item.id).json"
         $current=Read-FactoryJson $path
@@ -1850,6 +2058,19 @@ function Publish-FactoryInstalledIncident {
     } finally { Exit-FactoryMutex $mutex }
 }
 
+function Get-FactoryIncidentRevision {
+    param($Paths,[string]$Path)
+    # Compare both complete records, including origins, reviews and attempt identity.
+    return (Get-FileHash -LiteralPath $Path).Hash + (Get-FileHash -LiteralPath $Paths.policy).Hash
+}
+
+function Assert-FactoryIncidentRevision {
+    param($Paths,[string]$Path,[string]$Revision)
+    if ((Get-FactoryIncidentRevision $Paths $Path) -cne $Revision) {
+        throw 'Incident or policy changed during verification. Inspect the current record before retrying.'
+    }
+}
+
 function Resolve-FactoryIncident {
     param($Context,[string]$Id,[string]$File)
     $incidentHome=Get-FactoryIncidentRuntimeHome $Context
@@ -1869,9 +2090,10 @@ function Resolve-FactoryIncident {
         }
     }elseif($merged.Count -or $verificationScript){throw 'Merged paths and verificationScript require manualMerge true.'}
     $paths=Get-FactoryIncidentPaths $incidentHome
-    $mutex=Enter-FactoryMutex $paths.mutex
+    $mutex=Enter-FactoryIncidentMutex $paths
     try{
         $path=Join-Path $paths.queue "$Id.json";$item=Read-FactoryJson $path
+        if($item.id -cne $Id){throw 'Incident identity does not match the queue path.'}
         if($item.status -eq 'resolved' -and [string](Get-FactoryNestedValue $item.result 'installedCommit') -ceq $commit){return [pscustomobject]@{resolved=$true;alreadyResolved=$true;id=$Id}}
         $restart=Read-FactoryIncidentRestartAdvice $receipt
         $installation=Get-FactoryNestedValue $item 'installation'
@@ -1893,7 +2115,12 @@ function Resolve-FactoryIncident {
             ($manualMerge -and -not $manualReviewedMerge) -or [string]$receipt.patchHash -cne [string]$item.result.patchHash){
             throw 'Resolve requires the exact independently validated candidate and a current review.'
         }
-        $ancestor=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'merge-base','--is-ancestor',$commit,'HEAD') -TimeoutSeconds 30
+        $revision=Get-FactoryIncidentRevision $paths $path
+        Exit-FactoryMutex $mutex
+        $mutex=$null
+        $initialHead=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
+        if($initialHead.exitCode){throw 'Cannot identify Factory HEAD before verification.'}
+        $ancestor=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'merge-base','--is-ancestor',$commit,$initialHead.stdout) -TimeoutSeconds 30
         if($ancestor.exitCode){throw 'Installed commit is not reachable in the Factory source checkout.'}
         $diffArgs=@('-C',$item.worktree,'diff','--binary','HEAD','--')
         if([string](Get-FactoryNestedValue $item.result 'patchFormat') -ceq 'git-standard-prefix-v1'){$diffArgs=@('-c','diff.noprefix=false','-C',$item.worktree,'diff','--src-prefix=a/','--dst-prefix=b/','--binary','HEAD','--')}
@@ -1964,8 +2191,13 @@ function Resolve-FactoryIncident {
             $currentHead=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
             if($currentHead.exitCode -or $currentHead.stdout -cne $commit){throw 'Factory main advanced during manual merge verification.'}
         }
+        $mutex=Enter-FactoryIncidentMutex $paths -RetryTimeout
+        Assert-FactoryIncidentRevision $paths $path $revision
+        $currentHead=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
+        if($currentHead.exitCode -or $currentHead.stdout -cne $initialHead.stdout){throw 'Factory HEAD changed during resolution.'}
         $completedAt=Get-FactoryUtcTimestamp
         $item.status='resolved';$item.result.installed=$true
+        if((Get-FactoryNestedValue $installation 'status') -ceq 'running'){$installation.status='installed'}
         Set-FactoryProperty $item.result 'installedCommit' $commit
         if($omitted.Count){Set-FactoryProperty $item.result 'omittedIgnoredPaths' $omitted}
         if($rebased.Count){Set-FactoryProperty $item.result 'rebasedPaths' $rebased}
@@ -2009,16 +2241,21 @@ function Resolve-FactorySupersededIncident {
     }
     $paths=Get-FactoryIncidentPaths $homePath
     $path=Join-Path $paths.queue "$Id.json"
-    $gate=Enter-FactoryMutex $paths.mutex
+    $gate=Enter-FactoryIncidentMutex $paths
     try{
         $item=Read-FactoryJson $path
+        if($item.id -cne $Id){throw 'Incident identity does not match the queue path.'}
         if($item.status -eq 'resolved' -and [string](Get-FactoryNestedValue (Get-FactoryNestedValue $item 'resolution') 'installedCommit') -ceq $commit){
             return [pscustomobject]@{resolved=$true;alreadyResolved=$true;id=$Id}
         }
         $restart=Read-FactoryIncidentRestartAdvice $receipt
-        if($item.status -notin @('queued','failed','ready-for-review','needs-human','not-a-factory-defect')){
+        if($item.status -notin @('queued','failed','ready-for-review','needs-human','not-a-factory-defect') -or
+            (Get-FactoryNestedValue (Get-FactoryNestedValue $item 'installation') 'status') -ceq 'running'){
             throw 'A running or uncertain interrupted repair must be stopped and inspected before supersession.'
         }
+        $revision=Get-FactoryIncidentRevision $paths $path
+        Exit-FactoryMutex $gate
+        $gate=$null
         $head=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
         $clean=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'diff','--quiet',$commit,'--') -TimeoutSeconds 30
         $tracked=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'cat-file','-e',"$commit`:$script") -TimeoutSeconds 30
@@ -2028,8 +2265,12 @@ function Resolve-FactorySupersededIncident {
         # Verification is native, against the installed code, never a model claim.
         $validation=Invoke-FactoryNativeProcess (Get-FactoryPowerShellCommand) @('-NoProfile','-File',(Join-Path $policy.sourceRepository $script),'-PluginRoot',$policy.sourceRepository) -WorkingDirectory $policy.sourceRepository -TimeoutSeconds ([int]$policy.timeoutSeconds) -KillProcessTreeOnTimeout
         if($validation.exitCode){throw 'Installed migration regression failed; repair stays unresolved.'}
+        $gate=Enter-FactoryIncidentMutex $paths -RetryTimeout
+        Assert-FactoryIncidentRevision $paths $path $revision
         $currentHead=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'rev-parse','HEAD') -TimeoutSeconds 30
-        if($currentHead.stdout -cne $commit){throw 'Installed code advanced during verification; inspect before superseding.'}
+        if($currentHead.exitCode -or $currentHead.stdout -cne $commit){throw 'Installed code advanced during verification; inspect before superseding.'}
+        $clean=Invoke-FactoryNativeProcess git @('-C',$policy.sourceRepository,'diff','--quiet',$commit,'--') -TimeoutSeconds 30
+        if($clean.exitCode){throw 'Installed code changed during verification; inspect before superseding.'}
         $completedAt=Get-FactoryUtcTimestamp
         Set-FactoryProperty $item 'resolution' ([ordered]@{kind='superseded-by-installed-change';previousStatus=$item.status;previousError=$item.error;installedCommit=$commit;reason=$reason;verificationScript=$script;verificationExitCode=0;resolvedAt=$completedAt;actor="factory:$($Context.projectKey)"})
         Set-FactoryProperty $item 'completionNotice' ([ordered]@{version=1;installedCommit=$commit;createdAt=$completedAt;restartScope=$restart.scope;restartReason=$restart.reason})
