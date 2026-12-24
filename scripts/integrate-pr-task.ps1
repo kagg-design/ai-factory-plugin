@@ -11,6 +11,7 @@ $ErrorActionPreference = 'Stop'
 # Publication is the factory's native pipeline, whoever started it.
 Set-FactoryEventActor -Actor factory
 . (Join-Path $PSScriptRoot 'quality-gates.ps1')
+. (Join-Path $PSScriptRoot 'test-evidence.ps1')
 
 function Invoke-PrGit {
     param([string[]]$Arguments)
@@ -50,6 +51,107 @@ function Assert-PrPull {
     }
 }
 
+function Get-PrVerifiedTestMerge {
+    param($Pull, [string]$Slug, [string]$Head)
+    # GitHub can still report the test merge of an earlier head after a push.
+    $merge = [string]$Pull.merge_commit_sha
+    if ($merge -cnotmatch '^[a-f0-9]{40}$') { return '' }
+    try { $candidate = Invoke-PrApi GET "repos/$Slug/commits/$merge" } catch { return '' }
+    $parents = @($candidate.parents | ForEach-Object { [string]$_.sha })
+    if ([string]$candidate.sha -ceq $merge -and $parents.Count -eq 2 -and $parents[1] -ceq $Head) { return $merge }
+    return ''
+}
+
+function Save-PrArtifactArchive {
+    param([string]$Slug, [long]$Id, [string]$Path)
+    # The archive is binary, so its bytes go to the file without decoding.
+    $start = [Diagnostics.ProcessStartInfo]::new([string](Get-Command gh -ErrorAction Stop).Source)
+    foreach ($argument in @('api', '--hostname', 'github.com', '--method', 'GET', "repos/$Slug/actions/artifacts/$Id/zip")) { $start.ArgumentList.Add($argument) }
+    $start.WorkingDirectory = [string]$context.repositoryRoot
+    $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($start)
+    $file = [IO.File]::Create($Path)
+    try {
+        $process.StandardInput.Close()
+        $null = $process.StandardError.ReadToEndAsync()
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $buffer = [byte[]]::new(65536)
+        while ($true) {
+            $read = $process.StandardOutput.BaseStream.ReadAsync($buffer, 0, $buffer.Length)
+            if (-not $read.Wait([Math]::Max(1, 60000 - [int]$clock.ElapsedMilliseconds))) { throw 'The download timed out.' }
+            if ($read.Result -eq 0) { break }
+            $file.Write($buffer, 0, $read.Result)
+            if ($file.Length -gt 10MB) { throw 'The archive exceeds 10 MB.' }
+        }
+        if (-not $process.WaitForExit(5000) -or $process.ExitCode -ne 0) { throw 'The download failed.' }
+    } finally {
+        $file.Dispose()
+        if (-not $process.HasExited) { try { $process.Kill($true) } catch { } }
+        $process.Dispose()
+    }
+}
+
+function Expand-PrTestReports {
+    param([string]$Archive, [string]$Directory)
+    # Entry names never become paths, and declared sizes are not trusted.
+    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        $entries = @($zip.Entries | Where-Object { $_.FullName -match '\.xml$' })
+        if ($entries.Count -gt 50) { throw 'The archive holds more than 50 XML files.' }
+        $buffer = [byte[]]::new(65536)
+        $total = 0L
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            $source = $entries[$i].Open()
+            $target = [IO.File]::Create((Join-Path $Directory "$i.xml"))
+            try {
+                while (($read = $source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $target.Write($buffer, 0, $read)
+                    $total += $read
+                    if ($target.Length -gt 20MB -or $total -gt 50MB) { throw 'The unpacked XML exceeds 20 MB per file or 50 MB in total.' }
+                }
+            } finally { $target.Dispose(); $source.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+}
+
+function Get-PrTestResults {
+    param([string]$Slug, [string]$Head, [string[]]$Tests, [string[]]$Artifacts)
+    # Only artifact names from private config are read. Their content is data.
+    $runSet = Invoke-PrApi GET "repos/$Slug/actions/runs?head_sha=$Head&per_page=100"
+    if ([int]$runSet.total_count -gt 100) { throw 'More than 100 workflow runs exist for this commit.' }
+    $latest = @($runSet.workflow_runs | Where-Object { [string]$_.head_sha -ceq $Head -and [string]$_.event -in @('pull_request', 'push') } |
+        Group-Object { "$($_.workflow_id) $($_.event)" } | ForEach-Object { $_.Group | Sort-Object { [long]$_.id } -Descending | Select-Object -First 1 })
+    $results = @(); $warnings = @(); $found = @()
+    foreach ($run in $latest) {
+        foreach ($name in $Artifacts) {
+            $directory = ''
+            # One bad artifact must not discard results that were already read.
+            try {
+                $set = Invoke-PrApi GET "repos/$Slug/actions/runs/$($run.id)/artifacts?name=$([uri]::EscapeDataString($name))&per_page=100"
+                # A job uploads its report before the whole run completes. An upload
+                # from before the latest attempt is stale. Two uploads are ambiguous.
+                $uploads = @($set.artifacts | Where-Object { [string]$_.name -ceq $name -and -not $_.expired })
+                if ($uploads.Count -ne 1 -or [string]$uploads[0].workflow_run.head_sha -cne $Head -or
+                    (ConvertTo-FactoryUtcDateTime $uploads[0].created_at) -lt (ConvertTo-FactoryUtcDateTime $run.run_started_at)) { continue }
+                $found += $name
+                if ([long]$uploads[0].size_in_bytes -gt 10MB) { throw 'The archive exceeds 10 MB.' }
+                $directory = [IO.Directory]::CreateTempSubdirectory('factory-ci-results-').FullName
+                $archive = Join-Path $directory 'artifact.zip'
+                Save-PrArtifactArchive $Slug ([long]$uploads[0].id) $archive
+                Expand-PrTestReports $archive $directory
+                $results += @(Read-FactoryTestResults $directory ([string]$context.repositoryRoot) $Head $Tests 'ci' $Slug.Split('/')[1])
+            } catch { $warnings += "Could not read test result artifact '$name' of run $($run.id): $($_.Exception.Message)" }
+            finally { if ($directory) { Remove-Item -LiteralPath $directory -Recurse -Force } }
+        }
+    }
+    $missing = @($Artifacts | Where-Object { $found -cnotcontains $_ })
+    return [pscustomobject]@{
+        results = $results; warnings = $warnings
+        pendingRuns = @(if ($missing.Count) { $latest | Where-Object { [string]$_.status -ne 'completed' } | ForEach-Object { [long]$_.id } })
+    }
+}
+
 function Get-PrCheckDecision {
     param([string]$Slug, [string]$Head, [string]$MergeHead, [string[]]$Required, [int]$Number, [switch]$Handoff)
     if ($Required.Count -eq 0) {
@@ -85,6 +187,10 @@ function Get-PrCheckDecision {
         $decision = [pscustomobject]@{failed=@($failed);pending=@($pending)}
         if ($Handoff) {
             Set-FactoryProperty $decision 'passed' @($checks | Where-Object bucket -eq 'pass' | ForEach-Object { [string]$_.name })
+            $labels = @{pass='passed';skipping='skipped';fail='failed';cancel='cancelled';pending='pending'}
+            Set-FactoryProperty $decision 'jobs' @($checks | ForEach-Object {
+                [pscustomobject]@{name=[string]$_.name;status=$labels[[string]$_.bucket];link=[string]$_.link}
+            })
         }
         return $decision
     }
@@ -101,6 +207,7 @@ function Get-PrCheckDecision {
     $pending = New-Object Collections.Generic.List[string]
     $failed = New-Object Collections.Generic.List[string]
     $missing = New-Object Collections.Generic.List[string]
+    $jobs = New-Object Collections.Generic.List[object]
     foreach ($name in $Required) {
         $matchingRuns = @()
         $matchingStatuses = @()
@@ -114,15 +221,24 @@ function Get-PrCheckDecision {
         }
         if ($matchingRuns.Count -gt 0) {
             $check = $matchingRuns[0]
+            $jobStatus = if ([string]$check.status -ne 'completed') { 'pending' } elseif ([string]$check.conclusion -eq 'success') { 'passed' } else { [string]$check.conclusion }
+            $jobs.Add([pscustomobject]@{name=$name;status=$jobStatus;link=[string](Get-FactoryNestedValue $check 'html_url')})
             if ([string]$check.status -ne 'completed') { $pending.Add($name); continue }
             if ([string]$check.conclusion -ne 'success') { $failed.Add("$name=$($check.conclusion)") }
         } elseif ($matchingStatuses.Count -gt 0) {
             $check = $matchingStatuses[0]
+            $jobStatus = if ([string]$check.state -eq 'success') { 'passed' } else { [string]$check.state }
+            $jobs.Add([pscustomobject]@{name=$name;status=$jobStatus;link=[string](Get-FactoryNestedValue $check 'target_url')})
             if ([string]$check.state -eq 'pending') { $pending.Add($name); continue }
             if ([string]$check.state -ne 'success') { $failed.Add("$name=$($check.state) $($check.target_url)".Trim()) }
-        } else { $pending.Add($name); $missing.Add($name) }
+        } else {
+            $pending.Add($name); $missing.Add($name)
+            $jobs.Add([pscustomobject]@{name=$name;status='not reported';link=''})
+        }
     }
-    return [pscustomobject]@{ failed = @($failed); pending = @($pending); missing = @($missing) }
+    $decision = [pscustomobject]@{ failed = @($failed); pending = @($pending); missing = @($missing) }
+    if ($Handoff) { Set-FactoryProperty $decision 'jobs' $jobs.ToArray() }
+    return $decision
 }
 
 function Get-PrMasterSnapshot {
@@ -460,15 +576,27 @@ if ((Get-FactoryPublicationMode $null $task) -eq 'pr-only') {
     $slug = $pr.repository
     $next = 'pr-checks'
     $detail = ''
+    $testGap = ''
+    $evidence = $null
     try {
         $pull = Get-PrPull $slug $pr.number
         Assert-PrPull $pull $slug $commit $pr.base $pr.branch
         if ($pull.number -ne $pr.number -or $pull.state -ne 'open') { throw "Expected open PR #$($pr.number). Check its disposition on GitHub." }
-        $checks = Get-PrCheckDecision $slug $commit ([string]$pull.merge_commit_sha) @($plan.developmentChecks) $pr.number -Handoff
+        $testMerge = if ($plan.developmentChecks.Count) { Get-PrVerifiedTestMerge $pull $slug $commit } else { '' }
+        $checks = Get-PrCheckDecision $slug $commit $testMerge @($plan.developmentChecks) $pr.number -Handoff
         # gh pr checks selects by number. Check the head again before binding results.
         $after = Get-PrPull $slug $pr.number
         Assert-PrPull $after $slug $commit $pr.base $pr.branch
         if ($after.number -ne $pr.number -or $after.state -ne 'open') { throw 'PR changed while reading CI.' }
+        $evidence = [pscustomobject]@{
+            commit=$commit;mergeCommit=$testMerge;testResults=@();pendingRuns=@();warning=''
+            jobs=@(Get-FactoryNestedValue $checks 'jobs' @() | ForEach-Object {
+                [pscustomobject]@{
+                    name=ConvertTo-FactoryEvidenceText $_.name 200;status=ConvertTo-FactoryEvidenceText $_.status 40
+                    link=ConvertTo-FactoryEvidenceText $_.link 1000
+                }
+            })
+        }
         if ($checks.failed.Count) { $next = 'pr-failed'; $detail = $checks.failed -join ', ' }
         elseif ($checks.pending.Count) {
             $detail = $checks.pending -join ', '
@@ -478,11 +606,23 @@ if ((Get-FactoryPublicationMode $null $task) -eq 'pr-only') {
         } else {
             $next = 'pr-ready'
             $passed = if ($plan.developmentChecks.Count) { $plan.developmentChecks } else { $checks.passed }
-            $detail = "Team owns merge. CI passed: $($passed -join ', ')"
+            $changedTests = @(Get-FactoryNestedValue $task.review 'changedTests' @())
+            $artifacts = @(Get-FactoryNestedValue (Get-FactoryNestedValue (Read-FactoryJson $context.configPath) 'publication') 'testResultArtifacts' @())
+            if ($changedTests.Count -and $artifacts.Count) {
+                # Missing evidence is reported. It never changes the CI gate.
+                try {
+                    $read = Get-PrTestResults $slug $commit $changedTests $artifacts
+                    $evidence.testResults = $read.results
+                    $evidence.pendingRuns = $read.pendingRuns
+                    $evidence.warning = ConvertTo-FactoryEvidenceText ($read.warnings -join ' ') 600
+                } catch { $evidence.warning = ConvertTo-FactoryEvidenceText "Could not read CI test results: $($_.Exception.Message)" 600 }
+            }
+            Set-FactoryProperty $task.pr 'checks' ([pscustomobject]@{commit=$commit;evidence=$evidence})
+            $testGap = ConvertTo-FactoryEvidenceText (Get-FactoryTestGap (Get-FactoryTestEvidence $task)) 900
+            $detail = "Team owns merge. $testGap CI passed: $($passed -join ', ')" -replace ' {2,}', ' '
         }
     } catch { $next = 'pr-failed'; $detail = $_.Exception.Message }
-    $detail = (Remove-FactoryAnsiSequences $detail) -replace '[\x00-\x1f\x7f]', ' '
-    if ($detail.Length -gt 1200) { $detail = $detail.Substring(0,1200) }
+    $detail = ConvertTo-FactoryEvidenceText $detail 1200
     $lock = Enter-FactoryMutex $context.projectKey
     try {
         $latest = Read-FactoryJson $context.statePath
@@ -494,7 +634,9 @@ if ((Get-FactoryPublicationMode $null $task) -eq 'pr-only') {
         $current.status = $next
         $current.error = if ($next -eq 'pr-failed') { $detail } else { $null }
         $current.updatedAt = Get-FactoryUtcTimestamp
-        Set-FactoryProperty $current.pr 'checks' ([pscustomobject]@{commit=$commit;status=$next;summary=$detail;observedAt=$current.updatedAt})
+        Set-FactoryProperty $current.pr 'checks' ([pscustomobject]@{
+            commit=$commit;status=$next;summary=$detail;testGap=$testGap;evidence=$evidence;observedAt=$current.updatedAt
+        })
         $latest.updatedAt = $current.updatedAt
         Write-FactoryJsonAtomic $context.statePath $latest
     } finally { Exit-FactoryMutex $lock }

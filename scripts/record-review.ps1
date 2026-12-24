@@ -13,6 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "factory-common.ps1")
 . (Join-Path $PSScriptRoot 'reviewer.ps1')
+. (Join-Path $PSScriptRoot 'test-evidence.ps1')
 
 function Test-ReviewPathInsideRoot {
     param([string]$Path, [string]$Root)
@@ -143,6 +144,7 @@ try {
     $integrationPlan = $null
     $series = $null
     $projectChecks = $null
+    $testChanges = $null
     $mirrorCheck = $null
     if ($verdict -eq "approved") {
         $publicationMode = Get-FactoryPublicationMode -Config $config -Task $task
@@ -191,6 +193,7 @@ try {
             throw "Changes to the Factory plugin itself are MY CALL. Set humanCall.required=true with category factory-plugin, plan, risks and rollback."
         }
 
+        if ($handoff) { $testChanges = Get-FactoryTestChanges $worktree "$($series.baseCommit)..$reviewCommit" }
         if ($profile) {
             $projectChecks = & (Join-Path $PSScriptRoot 'project-checks.ps1') -Repository $context.repositoryRoot -TaskId $TaskId -Scope review -ExpectedCommit $reviewCommit | ConvertFrom-Json -DateKind String
         }
@@ -312,6 +315,11 @@ try {
         integrationPlan = $integrationPlan
     })
     if ($projectChecks) { Set-FactoryProperty $task.review 'projectChecks' $projectChecks }
+    if ($null -ne $testChanges) {
+        Set-FactoryProperty $task.review 'changedTests' $testChanges.tests
+        Set-FactoryProperty $task.review 'changedTestSupport' $testChanges.support
+        Set-FactoryProperty $task.review 'changedCiConfig' $testChanges.ciConfig
+    }
     if ($mirrorCheck) { Set-FactoryProperty $task.review 'publicMirrorCheck' $mirrorCheck }
     if ($ReviewerSnapshot) {
         Set-FactoryProperty $task.review 'runtime' $selectedReviewer.runtime

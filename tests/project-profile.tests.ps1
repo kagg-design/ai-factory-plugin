@@ -132,10 +132,14 @@ $wpConfig = Join-Path $wp 'wp-config.php'
     $item.branch = $worker.branch
     $item.worktree = $worker.worktree
     $prompt = Get-Content -LiteralPath (Join-Path $context.sessionsPath "$(ConvertTo-FactoryTaskArtifactName $item.id)-a1-prompt.txt") -Raw
-    Assert-Profile ($prompt -match '"verificationMode":\s*"ci"' -and $prompt -match 'Regression details' -and $prompt -match 'projectCheckScript') 'Worker lost CI instructions or discussion.'
+    Assert-Profile ($prompt -match '"verificationMode":\s*"ci"' -and $prompt -match 'Regression details' -and $prompt -match 'projectCheckScript' -and
+        $prompt -match 'deferred until the PR exists' -and $prompt -match 'not test\s+execution') 'Worker lost CI instructions or discussion.'
     Assert-Profile (-not (Test-Path (Join-Path $item.worktree '.env'))) 'Copied the development environment into the CI worker.'
     Assert-Profile ((Invoke-ProfileGit $item.worktree @('rev-parse','HEAD')) -ceq (Invoke-ProfileGit $repo @('rev-parse','origin/main'))) 'Worker accepted a GitHub-supplied base.'
     [IO.File]::WriteAllText((Join-Path $item.worktree 'change.txt'),'change')
+    $mediaTest = 'tests/integration/MediaLibraryAttachmentTest.php'
+    $null = [IO.Directory]::CreateDirectory((Join-Path $item.worktree 'tests/integration'))
+    [IO.File]::WriteAllText((Join-Path $item.worktree $mediaTest),'<?php')
     $null = Invoke-ProfileGit $item.worktree @('add','.')
     $null = Invoke-ProfileGit $item.worktree @('commit','-m','Worker')
     $item.commit = Invoke-ProfileGit $item.worktree @('rev-parse','HEAD')
@@ -171,7 +175,13 @@ $wpConfig = Join-Path $wp 'wp-config.php'
             Write-FactoryJsonAtomic $reviewPath $review
             $null = Invoke-ProfileScript scripts/record-review.ps1 ($actionArgs + @('-ReviewPath',$reviewPath)) -Refuse
             Assert-Profile (-not (Read-FactoryJson $context.statePath).tasks[0].review) 'Failing check was approved.'
-            $config.projectProfile.checks = @('git diff --check')
+            # Passing checks with a broken report still allow the review.
+            $config.projectProfile.checks = @("Set-Content (Join-Path `$env:FACTORY_TEST_RESULTS_DIR junit.xml) '<testsuite>'")
+            Write-FactoryJsonAtomic $context.configPath $config
+            $report = Invoke-ProfileScript scripts/project-checks.ps1 ($actionArgs + @('-Scope','review')) | ConvertFrom-Json
+            Assert-Profile ($report.tests[-1].status -eq 'passed' -and -not $report.testResults.Count -and
+                $report.testResultsWarning -match 'Could not read local test results') 'A broken local report blocked the checks.'
+            $config.projectProfile.checks = @("Set-Content (Join-Path `$env:FACTORY_TEST_RESULTS_DIR junit.xml) ('<testsuite><testcase file=`"' + (Get-Location) + '/$mediaTest`"/></testsuite>')")
             Write-FactoryJsonAtomic $context.configPath $config
         }
         Write-FactoryJsonAtomic $reviewPath $review
@@ -181,6 +191,11 @@ $wpConfig = Join-Path $wp 'wp-config.php'
         $saved = (Read-FactoryJson $context.statePath).tasks[0]
         Assert-Profile ($saved.status -eq $expected -and -not $saved.review.integrationPlan.autoPushDevelopment -and $saved.review.integrationPlan.version -eq 3) 'Invalid handoff.'
         $null = Assert-FactoryIntegrationPlan $saved.review.integrationPlan $saved.id $saved.commit
+        Assert-Profile ($saved.review.changedTests.Count -eq 1 -and $saved.review.changedTests[0] -ceq $mediaTest) 'The review lost its changed tests.'
+        $localResults = @($saved.review.projectChecks.testResults)
+        if ($delivery -eq 'local') {
+            Assert-Profile ($localResults.Count -eq 1 -and $localResults[0].status -eq 'passed' -and $localResults[0].source -eq 'local') 'Local JUnit evidence was not recorded.'
+        } else { Assert-Profile ($localResults.Count -eq 0) 'Deferred tests gained execution evidence.' }
         $null = Invoke-ProfileScript scripts/task-action.ps1 ($actionArgs + @('-Action','go')) -Refuse
         $null = Invoke-ProfileScript scripts/task-action.ps1 ($actionArgs + @('-Action','go','-AutoGo')) -Refuse
         $null = Invoke-ProfileScript scripts/confirm-merge-gate.ps1 ($actionArgs + @('-Yes')) -Refuse
@@ -210,6 +225,7 @@ $wpConfig = Join-Path $wp 'wp-config.php'
     [IO.File]::WriteAllText((Join-Path $temp 'checks'),(ConvertTo-Json -InputObject $check -Compress))
     $pushResult = Invoke-ProfileScript factory.ps1 @('pr',$item.id,'-NoReconcile')
     Assert-Profile ($pushResult -match 'pr-ready' -and $pushResult -match 'WordPress tests') 'Team handoff missed successful branch CI.'
+    Assert-Profile ($pushResult.Contains("unconfirmed for changed test files: $mediaTest")) 'A green job hid the unconfirmed integration test.'
     $pull.head.sha = 'e' * 40
     [IO.File]::WriteAllText((Join-Path $temp 'opened'),($pull | ConvertTo-Json -Depth 6 -Compress))
     $mismatch = Invoke-ProfileScript factory.ps1 @('pr',$item.id,'-NoReconcile')

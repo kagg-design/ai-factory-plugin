@@ -23,6 +23,18 @@
   recovery commands. `factory doctor` now runs `claude mcp list` from an empty
   folder, so its health check does not start the repository's servers. Guide: `docs/dev/PROJECT-CONFIG.md`.
 
+- Separate successful CI jobs from executed tests on `pr-only` tasks.
+  `factory inspect` lists the observed jobs and each added or changed test file,
+  and the handoff summary, status and notice name tests whose execution is
+  unconfirmed. JUnit results from trusted local checks
+  (`FACTORY_TEST_RESULTS_DIR`) or from artifacts named in
+  `publication.testResultArtifacts` confirm individual files. Evidence is bound
+  to the reviewed commit, and a required job on a test merge counts only when
+  that merge contains the reviewed head. Worker and reviewer instructions
+  describe tests as deferred until the PR exists. The summary also says when the
+  reviewed diff changes the CI configuration itself. Merge gates of managed PRs are
+  unchanged. Setup: `docs/dev/PROJECT-CONFIG.md`.
+
 - Allow an explicit `factory incident retry ID` after a dirty checkout or a
   different branch blocked installation before integration began. On clean
   `main`, recheck the original candidate and all approvals, preserve the

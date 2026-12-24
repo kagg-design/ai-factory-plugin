@@ -490,6 +490,8 @@ try {
     foreach ($file in @('agents/worker.md', 'resources/codex-worker-instructions.md')) {
         $contract = Get-Content -LiteralPath (Join-Path $PluginRoot $file) -Raw
         Assert-Ci ($contract.Contains('default worker policy is targeted')) "$file still requires blanket full suites."
+        Assert-Ci ($contract -match 'analyzers\s+until the PR exists' -and $contract -match 'as not executed' -and
+            $contract -match 'not test\s+execution') "$file presents deferred tests as executed."
         Assert-Ci ($contract.Contains('testLeaseScript') -and $contract.Contains('syncScript')) "$file lost safe sync/full-suite leases."
     }
     $launcher = Get-Content -LiteralPath (Join-Path $PluginRoot 'scripts/start-worker-session.ps1') -Raw

@@ -112,6 +112,7 @@
     "mode": "direct",
     "developmentChecks": [],
     "developmentPostMergeChecks": [],
+    "testResultArtifacts": [],
     "productionChecks": []
   },
   "productionMode": "merge-develop",

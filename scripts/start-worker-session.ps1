@@ -366,7 +366,9 @@ try {
 Follow projectProfile. When dependencies is none, do not install dependencies.
 When verificationMode is ci, this overrides general local test instructions.
 Add appropriate regression coverage. Do not start local services or run project
-suites in this mode. Report project tests as deferred to GitHub CI.
+suites in this mode. Report project tests as deferred until the PR exists and
+list each added or changed test file as not executed. A clean diff is not test
+execution. Do not state that CI will run a test unless a job is known to.
 After sync use projectCheckScript -Repository <repository> -TaskId <taskId>
 -Scope worker for the diff and configured checks. Report its results.
 After checks, run securityScript with -Repository and -TaskId.

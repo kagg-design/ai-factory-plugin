@@ -8,6 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'factory-common.ps1')
+. (Join-Path $PSScriptRoot 'test-evidence.ps1')
 $context = & (Join-Path $PSScriptRoot 'project-context.ps1') -Repository $Repository | ConvertFrom-Json -DateKind String
 $config = Read-FactoryJson $context.configPath
 $profile = Get-FactoryProjectProfile $config
@@ -38,9 +39,11 @@ Assert-CheckTarget
 $range = "refs/remotes/$($config.remote)/$($config.developmentBranch)...$head"
 $null = Read-CheckGit @('diff','--check','--no-ext-diff','--no-textconv',$range,'--')
 $results = [Collections.Generic.List[object]]::new()
+$testResults = @()
+$testResultsWarning = ''
 $results.Add([pscustomobject]@{command="git diff --check $range";status='passed';summary='Clean diff.'})
 if ($profile.verification -eq 'ci') {
-    $results.Add([pscustomobject]@{command='GitHub CI';status='skipped';summary='Project tests deferred to the PR.'})
+    $results.Add([pscustomobject]@{command='GitHub CI';status='skipped';summary='Project tests deferred until the PR exists. No suite ran here. The diff check is not test execution.'})
 } elseif ($profile.checks.Count) {
     $environment = @{}
     $database = Get-FactoryTestDatabaseSettings $config $context.repositoryRoot
@@ -58,13 +61,21 @@ if ($profile.verification -eq 'ci') {
             }
         }
     } finally { if ([IO.File]::Exists($resultPath)) { [IO.File]::Delete($resultPath) } }
-    foreach ($check in $profile.checks) {
+    # A trusted check can write JUnit XML here to prove which tests it ran.
+    $reports = [IO.Directory]::CreateTempSubdirectory('factory-test-results-').FullName
+    $environment['FACTORY_TEST_RESULTS_DIR'] = $reports
+    try {
+        foreach ($check in $profile.checks) {
+            Assert-CheckTarget
+            $program = '$ErrorActionPreference="Stop"; $global:LASTEXITCODE=0; ' + $check + '; if (-not $?) { exit 1 }; exit $LASTEXITCODE'
+            $run = Invoke-FactoryNativeProcess pwsh @('-NoProfile','-Command',$program) -WorkingDirectory $root -Environment $environment
+            if ($run.exitCode) { throw "Project check failed ($($run.exitCode)): $check" }
+            $results.Add([pscustomobject]@{command=$check;status='passed';summary='Exited successfully.'})
+        }
         Assert-CheckTarget
-        $program = '$ErrorActionPreference="Stop"; $global:LASTEXITCODE=0; ' + $check + '; if (-not $?) { exit 1 }; exit $LASTEXITCODE'
-        $run = Invoke-FactoryNativeProcess pwsh @('-NoProfile','-Command',$program) -WorkingDirectory $root -Environment $environment
-        if ($run.exitCode) { throw "Project check failed ($($run.exitCode)): $check" }
-        $results.Add([pscustomobject]@{command=$check;status='passed';summary='Exited successfully.'})
-    }
-    Assert-CheckTarget
+        # The checks passed. A broken report only leaves the tests unconfirmed.
+        try { $testResults = @(Read-FactoryTestResults $reports $root $head (Get-FactoryTestChanges $root $range).tests 'local') }
+        catch { $testResultsWarning = ConvertTo-FactoryEvidenceText "Could not read local test results: $($_.Exception.Message)" }
+    } finally { Remove-Item -LiteralPath $reports -Recurse -Force }
 }
-[ordered]@{commit=$head;scope=$Scope;tests=@($results)} | ConvertTo-Json -Depth 8
+[ordered]@{commit=$head;scope=$Scope;tests=@($results);testResults=$testResults;testResultsWarning=$testResultsWarning} | ConvertTo-Json -Depth 8

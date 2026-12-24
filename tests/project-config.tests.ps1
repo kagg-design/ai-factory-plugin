@@ -22,6 +22,7 @@ try {
     Assert-Config ($expanded.preview.enabled -and $expanded.orchestrator.attentionBridge -eq $false) 'Nested defaults or overrides were lost.'
     Assert-Config ($expanded.publication.developmentChecks -is [Array] -and @($expanded.publication.developmentChecks).Count -eq 0) 'An empty default array became null.'
     Assert-Config ($expanded.publication.developmentPostMergeChecks -is [Array] -and @($expanded.publication.developmentPostMergeChecks).Count -eq 0) 'An empty post-merge check array became null.'
+    Assert-Config ($expanded.publication.testResultArtifacts -is [Array] -and -not @($expanded.publication.testResultArtifacts).Count) 'Test result artifacts are not off by default.'
     Assert-Config ($expanded.metricsReporterNames -is [Array]) 'A null legacy list was not normalized.'
 
     Assert-Config ((Get-FactoryPublicationMode $expanded) -eq 'direct' -and $expanded.developmentBranch -eq 'develop') 'Legacy branch or delivery default changed.'

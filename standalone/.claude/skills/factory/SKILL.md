@@ -650,7 +650,9 @@ Choose `Next:` from the actual task data:
 
 - `local-ready`: show the reviewed local branch, worktree and `factory inspect <id>`.
 - `pr-checks`, `pr-ready`, `pr-failed`: show the PR URL and CI status. For
-  failed checks show `factory pr <id>` to refresh after a rerun. The team
+  failed checks show `factory pr <id>` to refresh after a rerun. Repeat any
+  unconfirmed test execution from the summary. A green job does not prove that
+  a changed test ran. The team
   handles merging. Never suggest GO or direct approval on handoff routes.
 - `queued`: say it will start automatically; use `/factory resume` only if the
   factory is paused/inactive.
@@ -821,7 +823,8 @@ If `alreadyCurrent` is true, report that no synchronization or retesting was
 needed. Otherwise, validate the rebased result in the returned `worktree`:
 
 1. If projectProfile.verification is ci, only run the diff check and report
-   project tests as deferred to GitHub. Otherwise use the previous test
+   project tests as deferred until the PR exists, never as executed.
+   Otherwise use the previous test
    results, changed files, repository documentation,
    configured `workerRequiredChecks`, and project scripts to choose appropriate
    focused tests and the nearest lint/static-analysis checks.

@@ -195,7 +195,7 @@ $settings.preview.enabled = $preview
 $settings.ide.phpstormWorktreeProject = $false
 $settings.copyIgnoredFiles = @()
 if ($ciOnly) {
-    $settings.workerRequiredChecks = @('Run git diff --check after sync. Report project tests as deferred to GitHub CI.')
+    $settings.workerRequiredChecks = @('Run git diff --check after sync. Report project tests as deferred until the PR exists. A clean diff is not test execution.')
 }
 if ($mode -eq 'direct') { $settings.integrationTestCommands = @($checks) }
 Set-FactoryProperty $settings 'projectProfile' $profile

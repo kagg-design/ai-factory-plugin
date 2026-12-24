@@ -1330,7 +1330,10 @@ function Get-FactoryOperatorActionEvents {
         if ($status -in @('local-ready','pr-ready','pr-failed')) {
             $reason = switch ($status) {
                 'local-ready' { "Reviewed branch retained locally: $($task.branch)" }
-                'pr-ready' { "GitHub checks passed. Team owns merge: $($task.pr.url)" }
+                'pr-ready' {
+                    $testGap = [string](Get-FactoryNestedValue (Get-FactoryNestedValue $task.pr 'checks') 'testGap')
+                    "GitHub checks passed. $(if ($testGap) { "$testGap " })Team owns merge: $($task.pr.url)"
+                }
                 'pr-failed' { "PR needs attention: $($task.error)" }
             }
             $events.Add([pscustomobject][ordered]@{

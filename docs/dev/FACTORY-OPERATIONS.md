@@ -754,9 +754,12 @@ different repository requires an explicit `--force`. Repeating a link
 A local result stops at `local-ready`. Inspect the retained worktree and
 commit. With `pr-only`, Factory opens the worker PR after review, observes
 checks as `pr-checks`, and reports `pr-ready` or `pr-failed`. Use `factory pr ID`
-to refresh CI for the exact reviewed head. Both modes omit GO. Team members
-decide whether and how to merge. The publication steps below describe
-managed PR merges and direct publication only.
+to refresh CI for the exact reviewed head. `pr-ready` can still name changed
+tests whose execution is unconfirmed. If results were pending because a run was
+in progress, `factory pr ID` reads them again. See
+[test evidence](PROJECT-CONFIG.md#evidence-that-changed-tests-ran).
+Both modes omit GO. Team members decide whether and how to merge. The
+publication steps below describe managed PR merges and direct publication only.
 
 ### Create a task from Asana
 

@@ -87,6 +87,106 @@ fixture for `worker`, `sync` and `review` with the same attestation as
 The hook owns fixture provisioning and lifetime. CI-only verification skips
 these local suites and reports their deferral separately from the diff check.
 
+### Evidence that changed tests ran
+
+A green job proves that the job ran. It does not prove that a new test was part
+of it. For `pr-only` tasks, Factory lists the test files added or changed in the
+reviewed diff, using the path rules of the change map in `factory inspect`, and
+keeps three facts apart:
+
+* Deferral. Before the PR exists, CI-only tests have not run. A clean diff check
+  is not test execution.
+* Jobs. `factory inspect` lists the observed jobs for the exact reviewed head.
+  With an empty `developmentChecks`, any successful job can still lead to
+  `pr-ready`, so a single unit job is enough. The handoff summary then names
+  the changed tests whose execution is unconfirmed.
+* Tests. A test file counts as executed only when a JUnit XML record names it
+  in a `file` attribute on the `testcase` or an enclosing `testsuite`. A record
+  with only skipped cases does not count. Reports without `file` prove nothing.
+
+Only files with a test name are expected in a report, for example
+`MediaTest.php`, `test-media.php` or `media.spec.js`. Other files under `tests/`,
+such as `bootstrap.php`, `TestCase.php` or `README.md`, are listed as test support
+files that JUnit cannot confirm.
+
+If the reviewed diff changes the code that produces this evidence, the summary
+says `CI configuration changed in this diff` even when every test is confirmed.
+This covers `.github/workflows`, `.github/actions` and other CI definitions,
+PHPUnit, Codeception and JavaScript test runner config, and test bootstrap files.
+It does not cover scripts in `composer.json` or `package.json`.
+
+Results belong to one commit. Rework, a changed PR head or a new review discards
+them. A job reported on GitHub's test merge counts only if that merge has the
+reviewed commit as its second parent.
+
+**Setup 1: require an integration job on GitHub.** No local services are needed.
+
+```json
+{
+  "projectProfile": {
+    "version": 1, "stack": "wordpress", "verification": "ci",
+    "dependencies": "none", "checks": []
+  },
+  "publication": {
+    "mode": "pr-only",
+    "developmentChecks": ["Integration tests"],
+    "testResultArtifacts": ["integration-junit"]
+  }
+}
+```
+
+Use the job name exactly as GitHub shows it, including any matrix suffix.
+Factory waits for that job, and only for the listed jobs. A missing job stays
+pending and fails the handoff after 60 minutes. A failed or skipped job fails it
+at once. A new name applies from the next review. The name shows that the job
+ran, but a filter inside it can still leave a test out.
+
+`testResultArtifacts` is optional. It names artifacts that hold JUnit XML, for
+example from `phpunit --log-junit junit.xml` and `actions/upload-artifact`.
+Factory reads an artifact of at most 10 MB from the latest run for the reviewed
+commit, even while other jobs of that run are in progress. Only `.xml` entries
+are read: at most 50 files, 20 MB each and 50 MB in total. Factory ignores an
+artifact uploaded before the latest attempt, so rerun all jobs rather than only
+the failed ones. A missing or unreadable report leaves the test unconfirmed and
+does not change the CI result.
+
+Factory reads the results when the task becomes `pr-ready`. If the report is not
+there yet, `factory inspect` shows `CI test results pending: run N in progress`.
+The scheduler does not check again. After the run completes, `factory pr ID`
+reads the results again.
+
+**Setup 2: run a trusted targeted check with an isolated WordPress fixture.**
+
+```json
+{
+  "projectProfile": {
+    "version": 1, "stack": "wordpress", "verification": "targeted",
+    "dependencies": "none",
+    "checks": ["php vendor/bin/phpunit -c phpunit.integration.xml --log-junit \"$env:FACTORY_TEST_RESULTS_DIR/integration.xml\""]
+  },
+  "publication": { "mode": "pr-only" },
+  "isolatedTestSetup": {
+    "enabled": true,
+    "command": "pwsh",
+    "arguments": [
+      "-NoProfile", "-File", "C:/factory-tools/wordpress-fixture.ps1",
+      "-Worktree", "{worktree}", "-Scope", "{scope}",
+      "-Commit", "{commit}", "-ResultPath", "{resultPath}"
+    ]
+  }
+}
+```
+
+The fixture script must supply the WordPress test site and the dependencies in
+the worktree. Factory creates `FACTORY_TEST_RESULTS_DIR` for each run, reads the
+XML files in it and deletes it. An unreadable report is shown as a warning and
+does not fail the review. The review run on the exact commit is the
+recorded local evidence.
+
+Both setups live in the private project config, which the operator edits with
+`factory config edit`. A workflow file, task text, worker result or reviewer
+suggestion cannot add a check, an artifact name or a command.
+
 Projects without `projectProfile` retain the historical defaults and command
 inference. The compatibility path is also used when setup is skipped.
 No changes to live projects or old plan hashes are needed.
@@ -153,6 +253,7 @@ default values and command arrays is `config.default.json`.
 | `autoPushDevelopment`, `autoPromoteToProduction` | `false`, `false` | Publication authorization switches. |
 | `publication.mode` | `direct` | Legacy direct default. New profiles support local, pr-only, pr (pr-merge) and direct. |
 | `publication.developmentChecks`, `publication.productionChecks` | empty arrays | Named CI checks required for PR publication on each target branch. |
+| `publication.testResultArtifacts` | empty array | Names of GitHub artifacts with JUnit XML that `pr-only` observation may read as [test execution evidence](#evidence-that-changed-tests-ran). Never a gate. |
 | `publication.developmentPostMergeChecks` | empty array | Commit checks required on the exact development merge before Factory opens a production PR. A missing check blocks after 10 minutes; a pending check blocks after 60 minutes; a failed check blocks immediately. For example, set `["deploy/pipeline/Deploy to Stage"]` to require a stage deployment status. |
 | `productionMode`, `allowUnrelatedDevelopCommitsToProduction` | `merge-develop`, `true` | Production merge policy; the two settings must form `merge-develop/true` or `task-only/false`. |
 | `integrationTestCommands`, `releaseTestCommands` | empty arrays | Trusted local checks for integration and production candidates. Configure integration commands before enabling publication. |

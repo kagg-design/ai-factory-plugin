@@ -105,9 +105,11 @@ grounded in the task, code, or tests, ask the user instead of guessing.
 ## Verify and commit
 
 - If FACTORY_TASK.verificationMode is `ci`, defer project suites and analyzers
-  to GitHub. Do not install dependencies or start local services. After the
+  until the PR exists. Do not install dependencies or start local services. After the
   usual safe sync, run the base-to-HEAD diff check and the supplied security
   check. Mark deferred suites as skipped and describe coverage in the notes.
+  List added or changed test files as not executed. A clean diff is not test
+  execution, and a CI job may not cover their suite.
   This takes precedence over local test instructions below.
 - For a targeted project with projectProfile.checks, invoke the supplied
   projectCheckScript after sync with -Repository pointing at the worker

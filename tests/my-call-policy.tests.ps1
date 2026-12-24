@@ -26,6 +26,9 @@ foreach ($category in $policy.categories) {
 }
 Assert-MyCall ($instruction -match 'If unsure' -and $instruction -match 'category uncertain') 'The reviewer prompt does not treat uncertainty as high-risk.'
 
+Assert-MyCall ($instruction -match 'deferred\s+until the PR exists' -and $instruction -match 'not test\s+execution' -and
+    $instruction -notmatch 'run on GitHub after PR creation') 'The reviewer prompt presents deferred tests as executed.'
+
 foreach ($relative in @('README.md', 'docs/dev/FACTORY-OPERATIONS.md', 'standalone/.claude/skills/factory/SKILL.md')) {
     $document = Get-Content -LiteralPath (Join-Path $PluginRoot $relative) -Raw
     foreach ($category in $policy.categories) {

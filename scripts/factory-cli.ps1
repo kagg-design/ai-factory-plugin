@@ -43,6 +43,7 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'console-autostart.ps1')
 . (Join-Path $PSScriptRoot 'console-setup.ps1')
 . (Join-Path $PSScriptRoot 'autopilot-intake.ps1')
+. (Join-Path $PSScriptRoot 'test-evidence.ps1')
 # The CLI acts for whoever typed it, never for an actor inherited from a worker or the scheduler.
 Set-FactoryEventActor -Actor $(if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { 'orchestrator' } else { 'operator' })
 
@@ -106,16 +107,6 @@ function Get-CliShortId {
     return $text.Substring(0, 8)
 }
 
-function Get-CliChangeGroup {
-    param([string]$Path)
-
-    $pathText = $Path.Replace('\', '/')
-    if ($pathText -match '(?i)(^|/)(fixtures|__snapshots__)/|\.snap$') { return 'fixtures' }
-    if ($pathText -match '(?i)(^|/)(tests?|__tests__)/|Test\.php$|\.(test|spec)\.[^/]+$') { return 'tests' }
-    if ($pathText -match '(?i)(^|/)docs/|\.md$') { return 'docs' }
-    return 'other'
-}
-
 function Get-CliChangeMap {
     param($Result)
 
@@ -125,7 +116,7 @@ function Get-CliChangeMap {
     $counts = @{ fixtures = 0; tests = 0; docs = 0; other = 0 }
     $fixtures = New-Object Collections.Generic.List[string]
     foreach ($file in $files) {
-        $group = Get-CliChangeGroup -Path $file
+        $group = Get-FactoryChangeGroup -Path $file
         $counts[$group]++
         if ($group -eq 'fixtures') { $fixtures.Add($file) }
     }
@@ -260,6 +251,9 @@ function Get-CliTaskReason {
         if ($text) { return $text }
     }
 
+    if ([string](Get-CliProperty $Task 'status') -eq 'pr-ready') {
+        return ConvertTo-CliLine (Get-CliProperty (Get-CliProperty (Get-CliProperty $Task 'pr') 'checks') 'testGap')
+    }
     if ([string](Get-CliProperty -InputObject $Task -Name "status") -eq "awaiting-input") {
         $plan = Get-CliProperty -InputObject $Task -Name "plan"
         $questions = @(Get-CliProperty -InputObject $plan -Name "questions" -Default @())
@@ -953,12 +947,48 @@ function Write-CliStatus {
 
 function Add-CliInspectLine {
     param([Collections.Generic.List[string]]$Lines, [string]$Text)
+    # Task records hold text from GitHub, workers and sources. Keep it inert here.
+    $Text = (Remove-FactoryAnsiSequences $Text) -replace '[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]', ''
     if ($Text) {
         Add-CliWrappedLine `
             -Lines $Lines `
             -FirstPrefix "$($script:Tree.Branch)$($script:Tree.Horizontal) " `
             -ContinuationPrefix "$($script:Tree.Vertical)  " `
             -Text $Text
+    }
+}
+
+function Add-CliTestEvidence {
+    param([Collections.Generic.List[string]]$Lines, $Evidence, $Task)
+
+    if ($Evidence.jobs.Count) {
+        $merge = if ($Evidence.mergeCommit) { " and test merge $($Evidence.mergeCommit)" } else { '' }
+        Add-CliInspectLine -Lines $Lines -Text "CI evidence: head $($Task.commit)$merge. A passed job proves that the job ran, not which tests it ran."
+    }
+    foreach ($job in $Evidence.jobs) { Add-CliInspectLine -Lines $Lines -Text "CI job: $(ConvertTo-CliLine $job.name) / $($job.status)" }
+    if ($Evidence.ciConfig.Count) {
+        Add-CliInspectLine -Lines $Lines -Text "CI configuration changed in this diff: $(ConvertTo-FactoryEvidenceText (Get-FactoryPathSummary $Evidence.ciConfig)). Job names and test results come from the changed code."
+    }
+    if ($Evidence.pendingRuns.Count) {
+        Add-CliInspectLine -Lines $Lines -Text "CI test results pending: run $($Evidence.pendingRuns -join ', ') in progress. Read them again with: factory pr $($Task.id)"
+    }
+    if ($Evidence.warning) { Add-CliInspectLine -Lines $Lines -Text "CI test results: $(ConvertTo-CliLine $Evidence.warning)" }
+    if ($Evidence.localWarning) { Add-CliInspectLine -Lines $Lines -Text "Local test results: $(ConvertTo-CliLine $Evidence.localWarning)" }
+    $mode = Get-FactoryPublicationMode -Config $null -Task $Task
+    foreach ($test in $Evidence.tests) {
+        $results = @($test.results | ForEach-Object {
+            "$($_.status) in $(if ($_.source -eq 'ci') { 'CI' } else { 'local checks' }) ($($_.passed) passed, $($_.failed) failed, $($_.skipped) skipped)"
+        })
+        if (-not $test.executed) {
+            $results = @(if ($mode -eq 'pr-only' -and -not $Evidence.observed) { 'execution unconfirmed, no CI result for this commit' } else { 'execution unconfirmed' }) + $results
+        }
+        Add-CliInspectLine -Lines $Lines -Text "Changed test: $(ConvertTo-CliLine $test.path) / $($results -join '; ')"
+    }
+    if ($Evidence.support.Count) {
+        Add-CliInspectLine -Lines $Lines -Text "Test support files: $(ConvertTo-FactoryEvidenceText (Get-FactoryPathSummary $Evidence.support)). JUnit results cannot confirm them."
+    }
+    if (-not $Evidence.recorded -and $mode -eq 'pr-only' -and (Test-FactoryTaskHasCurrentApprovedReview -Task $Task)) {
+        Add-CliInspectLine -Lines $Lines -Text 'Changed tests: not recorded by this earlier review'
     }
 }
 
@@ -1016,14 +1046,18 @@ function Write-CliInspect {
         if ($value) { Add-CliInspectLine -Lines $lines -Text "$($field.Label): $value" }
     }
     $pr = Get-CliProperty -InputObject $task -Name 'pr'
+    $testEvidence = Get-FactoryTestEvidence $task
     if ($null -ne $pr) {
         Add-CliInspectLine -Lines $lines -Text "PR: $(ConvertTo-CliLine (Get-CliProperty $pr 'status')) / #$([string](Get-CliProperty $pr 'number')) / $(ConvertTo-CliLine (Get-CliProperty $pr 'url') -Fallback 'URL pending')"
         Add-CliInspectLine -Lines $lines -Text "PR commit: $([string](Get-CliProperty $pr 'commit'))"
         $checks = Get-CliProperty $pr 'checks'
-        if ($checks) { Add-CliInspectLine -Lines $lines -Text "PR checks: $($checks.status) / $(ConvertTo-CliLine $checks.summary)" }
+        if ($checks -and $testEvidence.staleChecks) {
+            Add-CliInspectLine -Lines $lines -Text "PR checks: stale. Observed for $($checks.commit), not for the current reviewed commit."
+        } elseif ($checks) { Add-CliInspectLine -Lines $lines -Text "PR checks: $($checks.status) / $(ConvertTo-CliLine $checks.summary)" }
         $prError = ConvertTo-CliLine (Get-CliProperty $pr 'error')
         if ($prError) { Add-CliInspectLine -Lines $lines -Text "PR error: $prError" }
     }
+    Add-CliTestEvidence -Lines $lines -Evidence $testEvidence -Task $task
     $previewWorktree = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $task -Name "worktree")
     if ((Get-CliProperty (Get-CliProperty $Config 'preview') 'enabled' $true) -and $previewWorktree -and $status -notin @("approved", "integrating", "production", "cleaning", "done")) {
         Add-CliInspectLine -Lines $lines -Text "Browser preview: factory preview $TaskId"
