@@ -1146,10 +1146,13 @@ edge. Success with skipped/neutral companions is `passed`. Private
 `ciMonitoring.requireSuccessfulRunOn` may list branch names or wildcard
 patterns, for example `["master", "release/*"]`: these branches require a
 successful run; other branches may have no Actions runs by design. An empty
-array declares no required CI; the default `null` keeps no visible runs pending
-and accepts completed skipped/neutral-only sets. Known failures block every
-branch regardless of this setting. Existing skipped-only unverified evidence
-is reclassified automatically without operator action.
+array declares no required CI. With the default `null`, a SHA with no visible
+push runs stays pending for seven days. After that, a complete, error-free
+empty observation with no recorded runs or failures becomes `skipped` with
+the reason shown in `factory ci`. This rule excludes entries that were never
+polled and branches that require success. Known failures block every branch
+regardless of this setting. Existing eligible entries are reclassified
+automatically without operator action.
 
 Unverified publications notify once per repository/branch/SHA within seven
 days, then remain visible in status without waking default waits again. Missing

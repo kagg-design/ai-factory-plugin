@@ -67,8 +67,14 @@ companions are skipped or neutral, the aggregate passes. Detail output retains
 the run conclusions. Cancelled runs remain unverified. A passed workflow is not
 a claim that every optional job/test ran.
 
-Private `ciMonitoring.requireSuccessfulRunOn` defaults to `null`: completed
-skipped/neutral workflows are quiet, while no visible workflow remains pending.
+Private `ciMonitoring.requireSuccessfulRunOn` defaults to `null`. Completed
+skipped/neutral workflows are quiet. A SHA with no visible push runs stays
+pending through the seven-day observation window. Once the window closes,
+Factory marks it `skipped` if the last poll returned a complete, error-free
+empty snapshot and there are no recorded runs or failures. This can happen
+when a push starts workflows only for its tip. `factory ci` shows the reason
+and keeps the original SHA and last check time. Each SHA keeps its own result.
+
 To declare branches that require a successful run, set an array of branch names
 or PowerShell wildcard patterns, for example:
 
@@ -139,10 +145,11 @@ No task-state schema migration or runtime move is needed. Old configs default
 to monitoring future GitHub publications. `ciMonitoring.enabled: false` opts
 out of registering new pushes, but does not erase existing evidence or bypass
 known failures. Previously published tasks are not automatically backfilled.
-Existing error-free unverified entries containing only completed skipped or
-neutral runs are reclassified automatically unless their branch explicitly
-requires success. Status and attention apply this rule immediately; the next
-CI synchronization persists it once, including entries older than seven days.
+The same rules apply to existing journals. Eligible pending entries with no
+runs and error-free unverified entries with only completed skipped or neutral
+runs become `skipped` unless their branch explicitly requires success. Status
+and attention reflect the change immediately. The next CI synchronization
+saves it once, including for entries older than seven days.
 No operator journal edits or additional GitHub calls are needed for migration.
 
 Existing native schedulers load the updated reconciliation and integration

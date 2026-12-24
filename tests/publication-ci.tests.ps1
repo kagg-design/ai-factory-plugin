@@ -163,6 +163,55 @@ try {
     Save-CiFixture $journal
     Set-FactoryCiObservation $entry ([pscustomobject]@{ complete = $true; runs = @() })
     Assert-Ci ($entry.status -eq 'pending') 'No workflow was treated as passing CI.'
+    # A batch push may only start workflows for its tip. The earlier SHA
+    # has a complete empty snapshot, and will never be polled after day seven.
+    & {
+        $now = [DateTime]::UtcNow
+        $first = $entry.PSObject.Copy()
+        $first.publishedAt = $now.AddDays(-8).ToString('o')
+        $first.lastPollAt = $now.AddDays(-1).AddMinutes(-1).ToString('o')
+        $tip = $first.PSObject.Copy()
+        $tip.sha = $nextSha
+        $tip.key = "fixture/project|develop|$nextSha"
+        Set-FactoryCiObservation $tip ([pscustomobject]@{ complete = $true; runs = @((New-CiRun $nextSha success)) })
+        Save-CiFixture ([pscustomobject]@{ version = 1; entries = @($first, $tip) })
+        $view = Get-FactoryCiStatus $ciContext
+        Assert-Ci (-not $view.error -and -not $view.blocked -and ($view.entries.status -join ',') -eq 'skipped,passed') 'An expired SHA without runs stayed pending or inherited the tip result.'
+        Assert-Ci ((Read-FactoryCiJournal $ciContext).entries[0].status -eq 'pending') 'Reading CI status wrote the journal.'
+        $required = [pscustomobject]@{ ciMonitoring = [pscustomobject]@{ requireSuccessfulRunOn = @('dev*') } }
+        Assert-Ci ((Get-FactoryCiStatus $ciContext $required).entries[0].status -eq 'pending') 'Expiry waived a required workflow.'
+
+        $script:CiReadCount = 0
+        function Get-FactoryCiRuns { $script:CiReadCount++; throw 'Unexpected poll outside the observation window.' }
+        $synced = Sync-FactoryPublicationCi $ciContext
+        $saved = (Read-FactoryCiJournal $ciContext).entries[0]
+        Assert-Ci (-not $synced.error -and $script:CiReadCount -eq 0 -and $saved.status -eq 'skipped' -and
+            $saved.skipReason -match 'No .*runs.*7.day' -and $saved.lastPollAt -ceq $first.lastPollAt -and -not $saved.runs.Count) 'Expiry did not preserve the last observation and explain the skip offline.'
+        Assert-Ci (-not (Update-FactoryCiSkippedEntries $synced.entries $null)) 'Expiry was not idempotent.'
+
+        $boundary = $first.PSObject.Copy()
+        $boundary.publishedAt = $now.AddDays(-7)
+        $neverPolled = $first.PSObject.Copy()
+        $neverPolled.lastPollAt = $null
+        $unavailable = $first.PSObject.Copy()
+        Set-FactoryCiObservation $unavailable $null -ErrorText 'Timeout'
+        $running = $first.PSObject.Copy()
+        Set-FactoryCiObservation $running ([pscustomobject]@{ complete = $true; runs = @((New-CiRun $sha)) })
+        $controls = @($boundary, $neverPolled, $unavailable, $running)
+        Assert-Ci (-not (Update-FactoryCiSkippedEntries $controls $null -NowUtc $now) -and
+            @($controls | Where-Object status -ne 'pending').Count -eq 0) 'Expiry hid a still eligible, unobserved, unreadable or running publication.'
+
+        # A failed run on the same push still blocks and stays eligible for reruns.
+        Set-FactoryCiObservation $tip ([pscustomobject]@{ complete = $true; runs = @((New-CiRun $nextSha failure 2)) })
+        $tip.lastPollAt = $first.lastPollAt
+        Save-CiFixture ([pscustomobject]@{ version = 1; entries = @($first, $tip) })
+        $red = Get-FactoryCiStatus $ciContext
+        Assert-Ci ($red.blocked -and ($red.entries.status -join ',') -eq 'skipped,failed' -and
+            @(Get-FactoryCiAttentionEvents $ciContext -Status $red).Count -eq 1) 'Expiry hid a failure or depended on a different SHA passing.'
+        $due = @(Get-FactoryCiDueEntries @($boundary, $first, $tip) -NowUtc $now)
+        Assert-Ci ($due.Count -eq 2 -and $boundary -in $due -and $tip -in $due) 'Expiry and the polling cutoff disagreed.'
+    }
+    Save-CiFixture $journal
     $run = New-CiRun $sha
     Set-FactoryCiObservation $entry ([pscustomobject]@{ complete = $true; runs = @($run) })
     Assert-Ci ($entry.status -eq 'pending') 'Running CI was not pending.'

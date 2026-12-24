@@ -701,6 +701,10 @@ function Add-CliCiLines {
         $suffix = if ($entry.failures.Count -and -not @(Get-FactoryCiUnacknowledgedFailures $entry).Count) { ' (operator acknowledged; not green)' } else { '' }
         $skipped = @($entry.runs | Where-Object { $_.conclusion -eq 'skipped' }).Count
         if ($skipped -gt 0) { $suffix += " ($skipped workflow(s) skipped)" }
+        if ($entry.status -eq 'skipped') {
+            $reason = Get-CliProperty $entry 'skipReason'
+            if ($reason) { $suffix += " ($reason)" }
+        }
         Add-CliWrappedLine -Lines $Lines -FirstPrefix "$($script:Tree.Vertical)  " -ContinuationPrefix "$($script:Tree.Vertical)  " `
             -Text (ConvertTo-CliLine "$($entry.status)$suffix - $($entry.title) - $($entry.branch) @ $($entry.sha)")
         $urls = @($entry.failures | ForEach-Object { $_.url })

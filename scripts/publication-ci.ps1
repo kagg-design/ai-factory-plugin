@@ -5,6 +5,7 @@ Set-StrictMode -Version 2.0
 if (-not (Get-Command Read-FactoryJson -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot "factory-common.ps1")
 }
+$script:FactoryCiObservationDays = 7
 
 function Get-FactoryCiPath {
     param($Context)
@@ -92,19 +93,26 @@ function Get-FactoryCiBranchPolicy {
 }
 
 function Update-FactoryCiSkippedEntries {
-    param([object[]]$Entries, $Config)
+    param([object[]]$Entries, $Config, [DateTime]$NowUtc = [DateTime]::UtcNow)
+    $cutoff = $NowUtc.ToUniversalTime().AddDays(-$script:FactoryCiObservationDays)
     $changed = $false
     foreach ($entry in $Entries) {
-        # Migrate only complete, error-free evidence. Never turn an unknown
-        # snapshot or a retained failure into an exemption from CI.
-        if ($entry.status -ne 'unverified' -or $entry.error -or @($entry.failures).Count -or -not @($entry.runs).Count) { continue }
-        $policy = Get-FactoryCiBranchPolicy -Config $Config -Branch $entry.branch
-        if (-not $policy.requireSuccess -and -not @($entry.runs | Where-Object {
+        if ($entry.status -notin @('pending', 'unverified') -or $entry.error -or @($entry.failures).Count) { continue }
+        if ($entry.status -eq 'pending') {
+            # Registration also starts with an empty list. Require a completed
+            # observation before retiring a SHA that never received a push run.
+            if ($entry.runs -isnot [array] -or $entry.runs.Count -or -not $entry.lastPollAt -or
+                (Get-FactoryNestedValue $entry 'observationFailures' 0) -or
+                (ConvertTo-FactoryUtcDateTime $entry.publishedAt) -ge $cutoff) { continue }
+        } elseif (-not @($entry.runs).Count -or @($entry.runs | Where-Object {
             $_.status -ne 'completed' -or $_.conclusion -notin @('skipped', 'neutral')
-        }).Count) {
-            $entry.status = 'skipped'
-            $changed = $true
+        }).Count) { continue }
+        if ((Get-FactoryCiBranchPolicy -Config $Config -Branch $entry.branch).requireSuccess) { continue }
+        if ($entry.status -eq 'pending') {
+            Set-FactoryProperty $entry 'skipReason' "No push workflow runs observed during the $script:FactoryCiObservationDays-day window"
         }
+        $entry.status = 'skipped'
+        $changed = $true
     }
     return $changed
 }
@@ -260,7 +268,7 @@ function Get-FactoryCiDueEntries {
         $interval = if ($entry.status -in @('passed', 'skipped', 'unverified')) { 300 } else { 30 }
         $pollDue = $null -eq $lastPollAtUtc -or
             ($NowUtc.ToUniversalTime() - $lastPollAtUtc).TotalSeconds -ge $interval
-        if (($ageDays -le 7 -or $unresolved) -and $pollDue) {
+        if (($ageDays -le $script:FactoryCiObservationDays -or $unresolved) -and $pollDue) {
             [pscustomobject]@{
                 entry = $entry
                 lastPollAtUtc = if ($null -eq $lastPollAtUtc) { [DateTime]::MinValue } else { $lastPollAtUtc }
@@ -347,7 +355,7 @@ function Get-FactoryCiAttentionEvents {
     foreach ($entry in $status.entries) {
         $failures = @(Get-FactoryCiUnacknowledgedFailures $entry)
         if (-not $failures.Count -and [string]$entry.status -ne 'unverified') { continue }
-        if (-not $failures.Count -and ([DateTime]::UtcNow - (ConvertTo-FactoryUtcDateTime $entry.publishedAt)).TotalDays -gt 7) { continue }
+        if (-not $failures.Count -and ([DateTime]::UtcNow - (ConvertTo-FactoryUtcDateTime $entry.publishedAt)).TotalDays -gt $script:FactoryCiObservationDays) { continue }
         $reason = if ($failures.Count) {
             "Publications blocked: $($entry.branch) $($entry.sha). " +
             (($failures | ForEach-Object { "$($_.name): $($_.conclusion) (attempt $($_.attempt)) $($_.url)" }) -join '; ')
