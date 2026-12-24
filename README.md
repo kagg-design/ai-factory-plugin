@@ -1073,6 +1073,11 @@ worker-launch path for the installed CLI is a required failure. The worker Git
 guard fails closed when its hook payload cannot be parsed; an internal guard
 error is never treated as permission to run a prohibited Git operation.
 
+A repository with `.mcp.json` can make a background Claude worker wait for MCP
+approval, even with `--auto`. See
+[MCP servers in Claude workers](docs/dev/PROJECT-CONFIG.md#mcp-servers-in-claude-workers)
+to start workers without those servers.
+
 
 A session that stops without `FACTORY_RESULT` is machine-held and can be resumed
 with `retry`, or supplied durable decisions with `answer`. A `starting` or

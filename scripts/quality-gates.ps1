@@ -180,6 +180,30 @@ function Get-FactoryClaudeTranscriptActivity {
     }
 }
 
+function Get-FactoryClaudeTranscriptPaths {
+    # Candidate transcripts of this worker session; they may not exist.
+    param($Task, $SessionRow = $null)
+
+    $session = Get-FactoryNestedValue $Task 'backgroundSession'
+    $paths = @((Get-FactoryNestedValue $session 'transcriptPath'), (Get-FactoryNestedValue $SessionRow 'transcriptPath'))
+    # Before the first Stop, Agent View may omit the transcript. Probe only
+    # this UUID in the worker's Claude project, never a sibling attempt.
+    $sessionId = [string](Get-FactoryNestedValue $session 'sessionId')
+    $worktree = [string](Get-FactoryNestedValue $Task 'worktree')
+    if ($sessionId -match '\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z' -and [IO.Path]::IsPathFullyQualified($worktree)) {
+        $root = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.claude' }
+        $projects = [IO.Path]::Combine($root, 'projects')
+        $project = $worktree.TrimEnd('\', '/') -replace '[^a-zA-Z0-9]', '-'
+        $folders = @([IO.Path]::Combine($projects, $project))
+        if ($project.Length -gt 200) {
+            # Claude cuts a longer name to 200 characters and appends a hash.
+            try { $folders += [IO.Directory]::GetDirectories($projects, $project.Substring(0, 200) + '-*') } catch { }
+        }
+        $paths += $folders | ForEach-Object { [IO.Path]::Combine($_, "$sessionId.jsonl") }
+    }
+    return @($paths | Where-Object { $_ } | Select-Object -Unique)
+}
+
 function Get-FactoryWorkerActivity {
     param($Task, $SessionRow = $null, $Event = $null, [string]$RepositoryRoot = '', [ref]$ToolInterruptionAt)
     if ($null -ne $ToolInterruptionAt) { $ToolInterruptionAt.Value = $null }
@@ -193,16 +217,9 @@ function Get-FactoryWorkerActivity {
     $paths = @((Get-FactoryNestedValue $session 'transcriptPath'), (Get-FactoryNestedValue $SessionRow 'transcriptPath'))
     $message = $null
     if ((Get-FactoryNestedValue $session 'runtime' 'claude') -eq 'claude') {
-        # Before the first Stop, Agent View may omit the transcript. Probe only
-        # this UUID in the worker's Claude project, never a sibling attempt.
         $sessionId = [string](Get-FactoryNestedValue $session 'sessionId')
-        $worktree = [string](Get-FactoryNestedValue $Task 'worktree')
-        if ($sessionId -match '\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z' -and [IO.Path]::IsPathFullyQualified($worktree)) {
-            $root = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path ([Environment]::GetFolderPath('UserProfile')) '.claude' }
-            $project = $worktree.TrimEnd('\', '/') -replace '[^a-zA-Z0-9]', '-'
-            $paths += [IO.Path]::Combine($root, 'projects', $project, "$sessionId.jsonl")
-        }
-        foreach ($path in ($paths | Select-Object -Unique)) {
+        $paths = @(Get-FactoryClaudeTranscriptPaths $Task $SessionRow)
+        foreach ($path in $paths) {
             if (-not [IO.File]::Exists($path)) { continue }
             $candidate = Get-FactoryClaudeTranscriptActivity $path $sessionId
             if ($candidate -and (-not $message -or $candidate.time -gt $message.time)) { $message = $candidate }

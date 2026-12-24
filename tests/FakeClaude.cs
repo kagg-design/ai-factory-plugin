@@ -107,6 +107,7 @@ public static class FakeClaude
                 };
                 if (fields.Length > 6) Int64.TryParse(fields[6], out rows[id].StartedAt);
                 if (fields.Length > 7) rows[id].UpdatedAt = fields[7];
+                if (fields.Length > 8 && fields[8] == "consent") rows[id].TranscriptPath = "";
             }
             else if (operation == "stop" && rows.ContainsKey(id))
             {
@@ -142,6 +143,9 @@ public static class FakeClaude
             ? ",\"waitingFor\":\"permission prompt\",\"pendingToolCall\":{\"name\":\"" +
               Json(Env("CLAUDE_FACTORY_TEST_PERMISSION_PROMPT_TOOL")) + "\"}"
             : "";
+        string waitingFor = Env("CLAUDE_FACTORY_TEST_WAITING_FOR");
+        if (permission == "" && row.Id == "test1234" && !String.IsNullOrEmpty(waitingFor))
+            permission = ",\"waitingFor\":\"" + Json(waitingFor) + "\"";
         return "{" + pid + "\"id\":\"" + Json(row.Id) + "\",\"sessionId\":\"" +
             Json(row.SessionId) + "\",\"state\":\"" + Json(row.State) +
             "\",\"status\":\"" + Json(status) + "\",\"kind\":\"background\",\"name\":\"" +
@@ -164,6 +168,16 @@ public static class FakeClaude
             string version = Env("CLAUDE_FACTORY_TEST_VERSION");
             if (String.IsNullOrEmpty(version)) version = "2.1.218";
             Console.WriteLine(version + " (Claude Code)");
+            return 0;
+        }
+
+        if (args.Length > 0 && args[0] == "--help")
+        {
+            string help = Env("CLAUDE_FACTORY_TEST_HELP");
+            if (help == "fail") return 7;
+            if (help == "hang") System.Threading.Thread.Sleep(60000);
+            Console.WriteLine("  --mcp-config <configs...>  Load MCP servers");
+            if (Env("CLAUDE_FACTORY_TEST_NO_STRICT_MCP") != "1") Console.WriteLine("  --strict-mcp-config  Only use servers from --mcp-config");
             return 0;
         }
 
@@ -242,6 +256,9 @@ public static class FakeClaude
 
         if (args.Length > 0 && args[0] == "mcp")
         {
+            string mcpDirectory = Env("CLAUDE_FACTORY_TEST_MCP_DIRECTORY_FILE");
+            if (!String.IsNullOrEmpty(mcpDirectory))
+                File.WriteAllText(mcpDirectory, Directory.GetFileSystemEntries(".").Length + "\t" + Environment.CurrentDirectory, new UTF8Encoding(false));
             Console.WriteLine("asana: connected");
             return 0;
         }
@@ -336,7 +353,14 @@ public static class FakeClaude
         if (Has(args, "--bg")) {
             string launchState = Env("CLAUDE_FACTORY_TEST_AGENT_STATUS");
             if (String.IsNullOrEmpty(launchState)) launchState = "working";
-            AppendEvent("launch", backgroundId, Environment.CurrentDirectory, After(args, "--name"), launchState);
+            // Unapproved project servers hold the session before its first
+            // prompt. Record the wait instead of running any configured command.
+            string mcpLog = Env("CLAUDE_FACTORY_TEST_MCP_LOG");
+            bool isolated = Has(args, "--strict-mcp-config") && After(args, "--mcp-config") == "{\"mcpServers\":{}}";
+            bool consent = !String.IsNullOrEmpty(mcpLog) && File.Exists(".mcp.json") && !isolated;
+            if (!String.IsNullOrEmpty(mcpLog))
+                File.AppendAllText(mcpLog, (consent ? "consent" : "prompt") + "\t" + String.Join("\t", args) + Environment.NewLine, new UTF8Encoding(false));
+            AppendEvent("launch", backgroundId, Environment.CurrentDirectory, After(args, "--name"), launchState, "", "", "", consent ? "consent" : "");
         }
         if (fallback)
         {

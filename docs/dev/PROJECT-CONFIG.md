@@ -147,6 +147,7 @@ default values and command arrays is `config.default.json`.
 | `workerLaunchTimeoutSeconds`, `blockedSessionTimeoutMinutes`, `stallHours` | `300`, `30`, `2` | Launch, blocked-session, and stalled-worker timeouts. |
 | `defaultStartMode`, `conversationLanguage` | `interactive`, `English` | Worker start mode and user-facing conversation language. |
 | `workerAgent`, `workerModel`, `workerEffort`, `workerPermissionMode` | `claude`, `inherit`, `high`, `auto` | Worker runtime and launch options. |
+| `workerMcpMode` | `project` | `project` keeps Claude's normal MCP configuration. `isolated` starts background Claude workers without configured MCP servers. See [MCP servers in Claude workers](#mcp-servers-in-claude-workers). |
 | `codexCommand`, `codexModel`, `codexReasoningEffort` | `codex`, `inherit`, `inherit` | Codex runner options when Codex is selected. |
 | `ide.phpstormWorktreeProject` | `true` | For every Factory, Factory startup opens the existing PhpStorm projects for the main repository and its computed worktree container; worker startup checks the container again. It only opens a project when PhpStorm is running, its `.idea` exists, and its named window is absent. Factory never creates or edits `.idea`. Workers receive a worktree-specific search glob. Set `false` to disable this behavior for one repository. |
 | `autoPushDevelopment`, `autoPromoteToProduction` | `false`, `false` | Publication authorization switches. |
@@ -739,6 +740,62 @@ Migration: the board poll no longer runs for a factory with `asana.enabled`
 and pickup off; `factory status` and `factory doctor` show "No board intake"
 for it. Tickets that are Factory = Ready today are older than the cutoff of a
 newly enabled factory and must be added by hand (`factory add <url>`).
+
+### MCP servers in Claude workers
+
+Claude Code asks for approval before it uses servers from a repository's
+`.mcp.json`. The approval can be needed again in each new worktree. A background
+worker cannot answer it and waits before its first turn.
+
+Auto start and MCP consent are separate. `defaultStartMode: "auto"` and `--auto`
+only skip Factory's plan approval. They do not approve an MCP server. Factory
+never approves servers for you and never edits Claude's trust or MCP settings.
+
+To start workers without these servers, open the private config with
+`factory config edit` and set:
+
+```json
+"workerMcpMode": "isolated"
+```
+
+Every new Claude worker launch, retry and fallback then receives
+`--strict-mcp-config` and an empty `--mcp-config`. The effect is wider than
+`.mcp.json`:
+
+* Servers from the project, your user configuration and plugins are not loaded,
+  including PhpStorm search. The worker gets no PhpStorm search instructions and
+  searches with its own tools. `ide.phpstormWorktreeProject` has no effect on it.
+* Claude's documentation does not say whether claude.ai connectors are skipped.
+  Do not rely on this setting to block them. Use Claude's
+  `disableClaudeAiConnectors` setting instead.
+* An organization's managed MCP file has its own rules. See Claude's
+  [managed MCP documentation](https://code.claude.com/docs/en/managed-mcp).
+* Hooks, tool permissions, worktree guards and session identity stay the same.
+  Orchestrators, reviewers and Codex or Google workers are not affected.
+
+Isolation needs Claude Code 2.1.246 or newer. With an older CLI, or one that
+does not list both flags in `claude --help`, the launch fails before any session
+starts. It also fails if `claude --help` returns an error or does not finish. `factory doctor` reports the same problem as `workerMcp`.
+
+To return to normal project MCP, set `workerMcpMode` to `project` or remove the
+key. The change applies to the next launch; running workers keep their mode.
+In this mode, `factory init` and `factory doctor` warn when the development
+branch has servers in `.mcp.json`. The warning means that approval is possible,
+not that a worker is waiting.
+
+If a live Claude worker records no first turn within
+`workerLaunchTimeoutSeconds`, `factory status` shows `SESSION BLOCKED` and
+attention reports a `prompt-stall` with the task ID. An open startup dialog is
+reported without this delay. Run the `claude attach` command from the message to
+see what the session is waiting for, and answer it there. To start again instead,
+follow the relaunch step in the same message. A stalled rework needs its original
+instructions again, because the first launch already marked them as delivered.
+
+The report does not change the task state, but the usual timeouts still apply. If
+Claude reports the session as blocked, the task becomes `blocked` after
+`blockedSessionTimeoutMinutes`. If the session has no activity for `stallHours`,
+Factory stops it and the task becomes `failed`. Both errors include the
+explanation from the report.
 
 ## Retired fields
 

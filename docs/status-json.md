@@ -217,7 +217,7 @@ a CI event. Without an event, the stage decides and `owner` is never `operator`.
 | `go` | `awaiting-approval` (operator), `auto-go` (orchestrator, under the persisted auto-go policy). |
 | `my-call` | `my-call`. |
 | `merge-gate` | `merge-gate`. |
-| `blocked` | `blocked`, `worker-session-blocked`, `permission-prompt-exhausted`, `stalled-launch`. A permission prompt is the operator's; other blocks go to the orchestrator first. |
+| `blocked` | `blocked`, `worker-session-blocked`, `permission-prompt-exhausted`, `stalled-launch`, `prompt-stall`. A permission prompt is the operator's, as is a `prompt-stall` (a live session that has not reached its worker prompt); other blocks go to the orchestrator first. |
 | `failed` | `failed` (orchestrator), `pr-failed` (operator). |
 | `handoff` | `local-ready`, `pr-ready`: the operator or team owns the retained branch or PR. |
 | `sync` | `sync-required`; stage `syncing`. |

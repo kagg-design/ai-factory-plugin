@@ -98,6 +98,7 @@
     }
   },
   "workerPermissionMode": "auto",
+  "workerMcpMode": "project",
   "workerAgent": "claude",
   "workerModel": "inherit",
   "workerEffort": "high",

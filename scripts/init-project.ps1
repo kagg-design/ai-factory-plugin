@@ -3,6 +3,7 @@
 param([string]$Repository, [string[]]$Options = @(), [switch]$Yes)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'factory-common.ps1')
+. (Join-Path $PSScriptRoot 'worker-mcp.ps1')
 
 # Discovery reads Git objects, never worktree symlinks, .env, or install scripts.
 function Read-SetupGit {
@@ -131,6 +132,8 @@ Write-Output "Source: $(if ($slug) { "GitHub $slug, " })local text or file"
 Write-Output "Base: origin/$base · $historyCount recent commits · remote branches: $(@($branches | Select-Object -First 8) -join ', ')"
 Write-Output "Detected: $($signals -join ', ')"
 Write-Output "GitHub Actions: $($workflows.Count) workflows · pull_request: $prWorkflow"
+$mcpNotice = Get-FactoryProjectMcpNotice (Read-SetupFile '.mcp.json')
+if ($mcpNotice) { Write-Output "Claude workers: $mcpNotice" }
 if ($history -and $slug) {
     $prs = Invoke-FactoryNativeProcess gh @('pr','list','--repo',$slug,'--state','merged','--limit','20','--json','baseRefName') -WorkingDirectory $root -TimeoutSeconds 15
     if ($prs.exitCode -ne 0) { throw 'Could not read recent PRs. Check gh authentication or omit --github.' }

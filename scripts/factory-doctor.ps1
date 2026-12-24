@@ -9,6 +9,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "orchestrator-session.ps1")
 . (Join-Path $PSScriptRoot "worker-launch.ps1")
 . (Join-Path $PSScriptRoot "codex-runtime.ps1")
+. (Join-Path $PSScriptRoot 'worker-mcp.ps1')
 $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "project-context.ps1") -Repository $Repository -Initialize) |
     ConvertFrom-Json -DateKind String
 $config = Read-FactoryJson -Path $context.configPath
@@ -121,6 +122,28 @@ Add-DoctorCheck `
     -Passed $(if ($workerRuntime -ne "claude") { $true } else { $workerAgentOk -and $versionOk -and -not $noWorkingResolution }) `
     -Severity $(if ($workerRuntime -ne "claude") { "info" } else { "required" }) `
     -Detail $(if ($workerRuntime -ne "claude") { "Claude worker resolution is inactive; selected runtime is $workerRuntime." } else { $resolutionDetail })
+
+if ($workerRuntime -ne 'claude') {
+    Add-DoctorCheck -Name 'workerMcp' -Passed $true -Severity 'info' -Detail "applies to Claude workers; selected runtime is $workerRuntime"
+} else {
+    try {
+        if ((Get-FactoryWorkerMcpMode $config) -ceq 'isolated') {
+            if (-not $versionOk) { throw 'Cannot check MCP isolation without a supported Claude Code version.' }
+            Assert-FactoryWorkerMcpIsolation -ClaudeCommand $ClaudeCommand -ClaudeVersion $currentClaudeVersion
+            Add-DoctorCheck -Name 'workerMcp' -Passed $true -Detail 'isolated: new Claude workers load no MCP servers from the project, user configuration or plugins'
+        } else {
+            # Read the ref that new worktrees start from, not the open checkout.
+            $mcpBase = "$(Get-FactoryNestedValue $config 'remote' 'origin')/$($config.developmentBranch)"
+            $mcpEntry = Invoke-FactoryNativeProcess git @('-C', [string]$context.repositoryRoot, 'ls-tree', '--name-only', $mcpBase, '--', '.mcp.json')
+            $mcpFile = if ($mcpEntry.exitCode -eq 0 -and $mcpEntry.stdout) {
+                Invoke-FactoryNativeProcess git @('-C', [string]$context.repositoryRoot, 'show', "${mcpBase}:.mcp.json")
+            } else { $mcpEntry }
+            $mcpNotice = if ($mcpFile.exitCode -ne 0) { "could not read .mcp.json from $mcpBase; fetch the branch and run factory doctor again" }
+                elseif ($mcpEntry.stdout) { Get-FactoryProjectMcpNotice $mcpFile.stdout }
+            Add-DoctorCheck -Name 'workerMcp' -Passed (-not $mcpNotice) -Severity 'warning' -Detail $(if ($mcpNotice) { $mcpNotice } else { 'project: no servers in the committed .mcp.json' })
+        }
+    } catch { Add-DoctorCheck -Name 'workerMcp' -Passed $false -Detail $_.Exception.Message }
+}
 
 $codexCapabilities = if ($workerRuntime -eq "codex") {
     Get-FactoryCodexCapabilities -CodexCommand $CodexCommand
@@ -416,10 +439,16 @@ if ($null -ne $claudeRemote) {
 
 $connectorCommand = if ($workerRuntime -eq "codex") { $CodexCommand } else { $ClaudeCommand }
 $mcpText = if ($workerRuntime -eq 'google') { '' } else {
+    # Claude's list runs a health check that can start configured servers. Keep
+    # the repository's own servers out of it by listing from an empty folder.
+    $mcpDirectory = $null
     try {
-        $mcpResult = Invoke-FactoryNativeProcess -Command $connectorCommand -Arguments @("mcp", "list")
+        if ($workerRuntime -eq 'claude') { $mcpDirectory = [IO.Directory]::CreateTempSubdirectory('factory-doctor-').FullName }
+        $mcpResult = Invoke-FactoryNativeProcess -Command $connectorCommand -Arguments @("mcp", "list") -WorkingDirectory ([string]$mcpDirectory)
         ([string]$mcpResult.output).Trim()
-    } catch { $_.Exception.Message }
+    } catch { $_.Exception.Message } finally {
+        if ($mcpDirectory) { try { [IO.Directory]::Delete($mcpDirectory, $true) } catch { } }
+    }
 }
 $asanaMentioned = $mcpText -match '(?i)\basana\b'
 Add-DoctorCheck `
@@ -431,7 +460,7 @@ Add-DoctorCheck `
     } elseif ($workerRuntime -ne "claude") {
         "not connected; optional for local tasks created with factory new"
     } else {
-        "Asana was not found in 'claude mcp list'; confirm it inside the factory session with /mcp."
+        "Asana was not found in 'claude mcp list' outside the repository; confirm it inside the factory session with /mcp."
     })
 
 $schedulerCheck = Invoke-FactoryNativeProcess -Command "pwsh" -Arguments @(

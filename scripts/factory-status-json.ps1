@@ -12,7 +12,7 @@ $script:FactoryStatusEventTypes = @{
     'asana-question' = 'question'; 'awaiting-input' = 'question'
     'awaiting-approval' = 'go'; 'auto-go' = 'go'; 'my-call' = 'my-call'; 'merge-gate' = 'merge-gate'
     'awaiting-review' = 'review'; 'review-failed' = 'review'; 'review-blocked' = 'review'; 'review-changes-required' = 'review'
-    'blocked' = 'blocked'; 'worker-session-blocked' = 'blocked'; 'permission-prompt-exhausted' = 'blocked'; 'stalled-launch' = 'blocked'
+    'blocked' = 'blocked'; 'worker-session-blocked' = 'blocked'; 'permission-prompt-exhausted' = 'blocked'; 'stalled-launch' = 'blocked'; 'prompt-stall' = 'blocked'
     'failed' = 'failed'; 'pr-failed' = 'failed'; 'local-ready' = 'handoff'; 'pr-ready' = 'handoff'
     'sync-required' = 'sync'; 'pr-opening' = 'integration'; 'cleanup-interrupted' = 'cleanup'; 'worker-stopped' = 'held'
     'publication-ci' = 'ci'; 'ci-monitor' = 'ci'

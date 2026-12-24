@@ -2,6 +2,16 @@
 
 ## Unreleased — 4.0.0
 
+- Add the private `workerMcpMode` setting. `isolated` starts Claude workers
+  without project, user or plugin MCP servers, so a new worktree does not wait
+  for MCP approval. It needs Claude Code 2.1.246 or newer and fails before
+  launch on an older CLI. The default, `project`, keeps the current behavior.
+  Setup and `factory doctor` warn when the development branch defines project
+  servers. A live Claude worker without a first turn after
+  `workerLaunchTimeoutSeconds` is reported as a `prompt-stall` with attach and
+  recovery commands. `factory doctor` now runs `claude mcp list` from an empty
+  folder, so its health check does not start the repository's servers. Guide: `docs/dev/PROJECT-CONFIG.md`.
+
 - Allow an explicit `factory incident retry ID` after a dirty checkout or a
   different branch blocked installation before integration began. On clean
   `main`, recheck the original candidate and all approvals, preserve the

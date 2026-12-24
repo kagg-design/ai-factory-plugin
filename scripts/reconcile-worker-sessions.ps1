@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "codex-runtime.ps1")
 . (Join-Path $PSScriptRoot "worker-event.ps1")
 . (Join-Path $PSScriptRoot 'quality-gates.ps1')
+. (Join-Path $PSScriptRoot 'worker-mcp.ps1')
 . (Join-Path $PSScriptRoot 'session-backfill.ps1')
 
 if (-not $ClaudeCommand) {
@@ -434,6 +435,12 @@ $reconcilePass = {
             Set-FactoryProperty -Target $task.backgroundSession -Name "transcriptPath" -Value ([string]$latestEvent.transcriptPath)
             Set-FactoryProperty -Target $task.backgroundSession -Name "lastAssistantMessage" -Value ([string]$latestEvent.lastAssistantMessage)
         }
+        if ($sessionRuntime -eq 'claude' -and -not $WorkerStopTaskId -and $sessionLookupAvailable) {
+            $promptRow = if ($null -ne $sessionRow -and $rowIsAuthoritative) { $sessionRow }
+            if (Update-FactoryWorkerPromptStall $task $promptRow $latestEventIsCurrent $permissionPrompt $workerLaunchTimeoutSeconds) {
+                $metadataChanged = $true
+            }
+        }
         $toolInterruptionAt = $null
         if (-not $WorkerStopTaskId -and ($before -in @('starting', 'planning', 'running') -or
             ($before -eq 'awaiting-review' -and -not $hasCompletedResult)) -and
@@ -460,6 +467,8 @@ $reconcilePass = {
                 $hours = [Math]::Max(0.01, [double](Get-FactoryNestedValue $config 'stallHours' 2))
                 if (-not $toolInterruptionAt -and ([DateTime]::UtcNow - $activity.ToUniversalTime()).TotalHours -ge $hours) {
                     $reason = "stalled, no activity since $($activity.ToUniversalTime().ToString('o'))"
+                    $promptStall = Get-FactoryNestedValue $task.backgroundSession 'promptStall'
+                    if ($promptStall) { $reason += ". $($promptStall.reason)" }
                     Set-FactoryProperty -Target $task -Name 'status' -Value 'failed'
                     Set-FactoryProperty -Target $task -Name 'error' -Value $reason
                     Set-FactoryProperty -Target $task -Name 'updatedAt' -Value (Get-FactoryUtcTimestamp)
@@ -941,6 +950,7 @@ $reconcilePass = {
                     })
                 } elseif (-not $permissionPrompt -and $blockedSeconds -ge ($blockedSessionTimeoutMinutes * 60)) {
                     $blockedReason = [string](Get-FactoryNestedValue -Target $task.backgroundSession -Name "blockedReason" -Default "reason unavailable")
+                    $blockedReason = [string](Get-FactoryNestedValue (Get-FactoryNestedValue $task.backgroundSession 'promptStall') 'reason' $blockedReason)
                     $blockedMinutes = [Math]::Floor($blockedSeconds / 60)
                     $holdReason = "Worker session remained blocked for at least $blockedMinutes minute(s). Waiting for: $blockedReason"
                     Set-FactoryProperty -Target $task -Name "status" -Value "blocked"

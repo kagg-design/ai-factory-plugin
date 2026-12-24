@@ -689,7 +689,8 @@ current directory. Missing, empty or oversized files fail without adding a task.
 The previous title-then-file order is rejected with a hint to put the file first.
 
 By default the worker plans and waits for approval. Add `--auto` to start
-implementation immediately; this does not skip review or integration gates:
+implementation immediately; this does not skip review or integration gates.
+It also does not approve [project MCP servers](PROJECT-CONFIG.md#mcp-servers-in-claude-workers):
 
 ```powershell
 factory new --auto "C:\Tasks\TASK-REPORTS-UI-011.md"
@@ -1316,6 +1317,15 @@ seconds by default), records its start/failure timestamps, and does not consume
 capacity. A failed launch may be retried even if worktree creation never
 completed; other retry paths still require their retained worktree. Every retry
 refuses a task that already has a validated commit/result.
+
+A Claude session that started but recorded no first turn within the same timeout
+appears as `SESSION BLOCKED` with a `prompt-stall` item. The report does not
+change the task state. Attach with the command in the message: a startup dialog,
+such as MCP approval, can only be answered there. The usual timeouts still apply:
+a session that Claude reports as blocked moves the task to `blocked` after
+`blockedSessionTimeoutMinutes`, and a session without activity for `stallHours`
+is stopped and its task fails. Both errors keep the explanation. See
+[MCP servers in Claude workers](PROJECT-CONFIG.md#mcp-servers-in-claude-workers).
 
 Before stopping a Claude worker that appears stuck in `working`, inspect
 `runtime/projects/<project>/events/<task-artifact-name>/latest.json` in the

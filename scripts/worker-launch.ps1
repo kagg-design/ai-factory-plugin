@@ -110,7 +110,8 @@ function Invoke-FactoryWorkerLaunch {
         [string]$Model = "",
         [string]$Effort = "",
         [hashtable]$Environment = @{},
-        [switch]$PinFactoryContext
+        [switch]$PinFactoryContext,
+        [switch]$IsolateMcp
     )
 
     # Factory already placed the worker in its worktree. Keep Claude's
@@ -131,6 +132,9 @@ function Invoke-FactoryWorkerLaunch {
         # event actor so ledger writes from the worker's tools and hooks are its own.
         $baseArguments += @('--settings', (@{ env = @{ CLAUDE_FACTORY_EVENT_ACTOR = 'worker' } } | ConvertTo-Json -Compress))
     }
+    # Every resolution shares these arguments, so no fallback can load an
+    # excluded server. The next option ends the variadic --mcp-config list.
+    if ($IsolateMcp) { $baseArguments += @('--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}') }
     $additionalArguments = @()
     $additionalPromptHash = $null
     if ($AdditionalSystemPrompt) {

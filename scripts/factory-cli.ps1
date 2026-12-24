@@ -246,7 +246,8 @@ function Get-CliTaskReason {
     }
     $session = Get-CliProperty -InputObject $Task -Name "backgroundSession"
     $blockedReason = if ((Get-CliEffectiveStatus -Task $Task) -eq "session-blocked") {
-        Get-CliProperty -InputObject $session -Name "blockedReason"
+        $promptStall = Get-CliProperty -InputObject $session -Name "promptStall"
+        if ($promptStall) { $promptStall.reason } else { Get-CliProperty -InputObject $session -Name "blockedReason" }
     } else { $null }
     foreach ($candidate in @(
         $blockedReason,
@@ -282,7 +283,8 @@ function Get-CliEffectiveStatus {
     if (Test-FactoryTaskMergeGatePending -Task $Task) { return 'merge-gate' }
     $session = Get-CliProperty -InputObject $Task -Name "backgroundSession"
     $sessionState = [string](Get-CliProperty -InputObject $session -Name "state")
-    if ($sessionState -eq "blocked" -and $status -in @("starting", "planning", "running")) {
+    if (($sessionState -eq "blocked" -or ($sessionState -eq "working" -and (Get-CliProperty $session 'promptStall'))) -and
+        $status -in @("starting", "planning", "running")) {
         return "session-blocked"
     }
     if ($status -eq "awaiting-review" -and (Test-FactoryTaskHasActiveSession -Task $Task)) {
@@ -311,7 +313,7 @@ function Get-CliBlockedSessionAge {
     param($Task)
 
     $session = Get-CliProperty -InputObject $Task -Name "backgroundSession"
-    $blockedAt = Get-CliProperty -InputObject $session -Name "blockedAt"
+    $blockedAt = Get-CliProperty (Get-CliProperty $session 'promptStall') 'launchedAt' (Get-CliProperty $session 'blockedAt')
     $parsed = ConvertFrom-FactoryRoundtripTimestamp -Value $blockedAt
     if (-not [bool]$parsed.success) { return 0 }
     return [Math]::Max(0, [int]([DateTime]::UtcNow - ([DateTime]$parsed.value)).TotalSeconds)

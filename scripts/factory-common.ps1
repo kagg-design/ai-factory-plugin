@@ -1229,6 +1229,16 @@ function Get-FactoryOperatorActionEvents {
             $session = Get-FactoryNestedValue $task 'backgroundSession'
             $sessionState = [string](Get-FactoryNestedValue $session 'state' (Get-FactoryNestedValue $session 'status'))
             $sessionId = [string](Get-FactoryNestedValue $session 'id' (Get-FactoryNestedValue $session 'sessionId'))
+            $promptStall = Get-FactoryNestedValue $session 'promptStall'
+            if ($sessionId -and $promptStall -and $sessionState -in @('working', 'blocked')) {
+                # Only the operator can answer a startup dialog such as MCP consent.
+                $events.Add([pscustomobject][ordered]@{
+                    kind = 'prompt-stall'; taskId = $taskId; title = $title; status = $status; identity = $sessionId
+                    audience = 'human'; aiActionable = $false; humanDecision = $true; includeInDefaultWait = $true
+                    reason = $promptStall.reason; occurredAt = $promptStall.detectedAt; command = "factory chat $taskId"
+                })
+                continue
+            }
             if ($sessionId -and $sessionState -eq 'blocked') {
                 $blockedReason = [string](Get-FactoryNestedValue $session 'blockedReason' 'The runtime did not report a reason.')
                 # Older state may only have the reason recorded from the runtime's waitingFor field.

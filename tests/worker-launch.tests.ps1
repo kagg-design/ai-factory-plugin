@@ -35,6 +35,16 @@ foreach ($resolution in 'plugin', 'inline-fallback', 'system-prompt') {
     if ($mode -lt 0 -or $argv[$mode + 1] -cne $launch.PermissionMode -or $argv[-1] -cne $launch.ShortPrompt) {
         throw "$resolution changed the configured permission mode or lost the prompt pointer."
     }
+    if ($argv -match 'mcp-config') { throw "$resolution isolated MCP without operator consent." }
+
+    $null = Invoke-FactoryWorkerLaunch @launch -PreferredResolution $resolution -IsolateMcp
+    $isolated = $script:workerCall.argv
+    $config = [array]::IndexOf($isolated, '--mcp-config')
+    if ($isolated -cnotcontains '--strict-mcp-config' -or $isolated[$config + 1] -cne '{"mcpServers":{}}' -or $isolated[$config + 2] -notlike '--*') {
+        throw "$resolution must pass an empty strict MCP config and terminate its list before the prompt."
+    }
+    $rest = @($isolated | Where-Object { $_ -notin '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}' })
+    if (($rest -join "`n") -cne ($argv -join "`n")) { throw "$resolution isolation changed other launch arguments." }
 }
 $systemPrompt = [IO.File]::ReadAllText($launch.SystemPromptPath)
 if ($systemPrompt -notmatch 'current directory is already .*isolated worktree' -or $systemPrompt -notmatch 'Never call .*EnterWorktree.*ExitWorktree') {
