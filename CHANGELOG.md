@@ -2,6 +2,10 @@
 
 ## Unreleased — 4.0.0
 
+- Add `factory source asana-reports off` to decline pending production
+  comments and stop future ones in one project. Asana source completion
+  and release history are unchanged. Comments default to on.
+
 - Show the recorded Factory security result in `factory inspect`, review
   evidence, direct approval and Asana DONE comments. A skipped check displays
   `skipped` with its reason even when a worker reports it as passed, and a

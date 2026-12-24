@@ -724,9 +724,8 @@ Enable automatic GO for one owning project with this private override:
 Leave it unset (default `false`) to keep human GO for every approval. A string
 such as `"true"` does not enable it. A `MY CALL` review, a legacy review
 without a classification and an operator-direct approval always wait for the
-operator. When an auto-GO task reaches production, Factory raises one
-`production-report` edge; see
-[FACTORY-OPERATIONS.md](FACTORY-OPERATIONS.md#automatic-go-for-low-risk-work).
+operator. By default, an auto-GO release raises a `production-report` event.
+See [Factory operations](FACTORY-OPERATIONS.md#automatic-go-for-low-risk-work).
 The `MY CALL` categories live in `resources/my-call-policy.json`, not in project
 config, so a project cannot weaken them.
 
@@ -738,6 +737,7 @@ config, so a project cannot weaken them.
 | `asana.fields.*`, `asana.sections.*` | empty strings | Custom field option and section GIDs for the configured project. |
 | `asana.operatorGid` | empty | Identity required for comment-based operator approvals and answers. |
 | `asana.postStartComment`, `postCompletionComment`, `markCompleteAfterProduction` | `false` | Optional Asana updates. |
+| `asana.postProductionReports` | `true` | Use `factory source asana-reports off` to decline pending Asana production comments and suppress future ones for this project. Source completion remains independent. |
 | `poll.intervalMinutes`, `poll.maxParallelWorkers` | `5`, `2` | Autopilot pickup cadence and the cap on open picked-up tasks. |
 | `autopilot.*` | off | Board pickup routing; see [Autopilot intake](#autopilot-intake). |
 | `questions.answerPollMinutes`, `questions.timeoutHours` | `5`, `24` | Asana answer checks and timeout. |

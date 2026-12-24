@@ -17,6 +17,19 @@ function Invoke-ReportSource { param([string[]]$Arguments)
         (Join-Path $PluginRoot 'scripts/source-completion.ps1'), '-Repository', $repository) + $Arguments) -TimeoutSeconds 60
     return $run
 }
+function Invoke-ReportCli { param([string[]]$Arguments)
+    $run = Invoke-FactoryNativeProcess -Command pwsh -Arguments (@('-NoProfile', '-File',
+        (Join-Path $PluginRoot 'factory.ps1'), '-Repository', $repository) + $Arguments) -TimeoutSeconds 90
+    if ($run.exitCode) { throw $run.output }
+    return $run.stdout
+}
+function New-ReportTask([string]$Id) {
+    $copy = $task | ConvertTo-Json -Depth 10 | ConvertFrom-Json -DateKind String
+    $copy.id = $Id
+    $copy.source.id = $Id
+    $copy.url = $copy.source.url = "https://app.asana.com/0/0/$Id"
+    return $copy
+}
 
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('factory-production-report-' + [Guid]::NewGuid().ToString('N'))
 $repository = Join-Path $fixture 'repository'
@@ -128,7 +141,85 @@ try {
         $saved.productionReport.report.kind -ceq 'low-risk-production') 'The confirmed report stayed pending or lost its structured record.'
     $after = Sync-FactoryAttentionState -Context $context -State (Read-FactoryJson $context.statePath) -Config $config
     Assert-Report ($after.revision -eq $first.revision -and -not @($after.activeKeys | Where-Object { $_ -like '*production-report*' }).Count) 'A confirmed report raised or kept an edge.'
-    Write-Output 'Low-risk production report passed (structure, redaction, eligibility, single edge, idempotent receipt).'
+    # One project can decline Asana comments without touching its previously
+    # posted report, the source completion channel, or a second checkout.
+    $other = Join-Path $fixture 'other'
+    & git init -q $other
+    $otherContext = & (Join-Path $PluginRoot 'scripts/project-context.ps1') -Repository $other -Initialize | ConvertFrom-Json -DateKind String
+    $otherState = Read-FactoryJson $otherContext.statePath
+    $otherState.tasks = @((New-ReportTask '7002'))
+    Save-ReportState $otherContext $otherState
+    $otherConfigBefore = [IO.File]::ReadAllText($otherContext.configPath)
+    $otherStateBefore = [IO.File]::ReadAllText($otherContext.statePath)
+
+    $state = Read-FactoryJson $context.statePath
+    $pendingTask = New-ReportTask '7002'
+    $pendingReport = Get-FactoryPendingProductionReport $pendingTask $config
+    $state.tasks = @($saved, $pendingTask)
+    Save-ReportState $context $state
+    $beforeOff = Sync-FactoryAttentionState $context $state $config
+    $edge = @($beforeOff.events | Where-Object { $_.kind -eq 'production-report' -and $_.taskId -eq '7002' })
+    Assert-Report ($edge.Count -eq 1 -and $edge[0].key -in $beforeOff.activeKeys) 'Default-on report missing.'
+    $current = Invoke-ReportCli @('source','asana-reports') | ConvertFrom-Json
+    Assert-Report ($current.enabled -and $current.projectKey -ceq $context.projectKey -and -not $current.declined.Count) 'Reading the setting changed reports.'
+    $off = Invoke-ReportCli @('source','asana-reports','off') | ConvertFrom-Json
+    Assert-Report (-not $off.enabled -and $off.declined.Count -eq 1 -and $off.declined[0].marker -ceq $pendingReport.marker) 'Wrong operator decision.'
+    $disabled = Read-FactoryJson $context.configPath
+    $state = Read-FactoryJson $context.statePath
+    $closed = Get-FactoryTask $state '7002'
+    $decision = $closed.productionReport
+    Assert-Report ($disabled.asana.postProductionReports -eq $false -and $decision.status -eq 'declined' -and
+        $decision.reason -ceq 'declined by the operator' -and $decision.declinedAt -and
+        $decision.fingerprint -ceq $pendingReport.fingerprint -and -not $decision.PSObject.Properties['reportedAt'] -and
+        $closed.status -eq 'done' -and $closed.production.mergeCommit -ceq $task.production.mergeCommit) 'Decline lost release history or fabricated a posted report.'
+    Assert-Report ((Get-FactoryTask $state '7001').productionReport.reportedAt -ceq $saved.productionReport.reportedAt) 'A posted receipt changed.'
+    $journal = Read-FactoryJson (Get-FactoryAttentionPath $context)
+    Assert-Report ($edge[0].key -notin $journal.activeKeys -and $edge[0].key -notin $journal.events.key) 'A delayed consumer could post a declined report.'
+    Write-FactoryJsonAtomic $receiptPath @{fingerprint=$pendingReport.fingerprint;url=$pendingTask.url;observedText=$pendingReport.text}
+    $late = Invoke-ReportSource @('-Action','report','-TaskId','7002','-File',$receiptPath)
+    Assert-Report ($late.exitCode -ne 0 -and $late.output -match 'declined by the operator') 'Declined report was treated as confirmed.'
+    $againOff = Invoke-ReportCli @('source','asana-reports','off') | ConvertFrom-Json
+    Assert-Report ($againOff.declined.Count -eq 0) 'Repeated off declined a report twice.'
+
+    $future = New-ReportTask '7003'
+    $state.tasks += $future
+    Save-ReportState $context $state
+    $events = @(Get-FactoryOperatorActionEvents $state $disabled)
+    Assert-Report (-not @($events | Where-Object kind -eq 'production-report').Count -and
+        @($events | Where-Object { $_.kind -eq 'source-completion' -and $_.taskId -eq '7002' }).Count -eq 1) 'Off suppressed source completion or raised a report.'
+    $noReports = (Invoke-ReportSource @('-Action','reports')).stdout | ConvertFrom-Json -NoEnumerate
+    Assert-Report ($noReports.Count -eq 0) 'Disabled report was listed for posting.'
+    $github = New-ReportTask '7004'
+    $github.source.adapter = 'github'
+    $github.url = 'https://github.com/example/app/issues/1'
+    Assert-Report ($null -ne (Get-FactoryPendingProductionReport $github $disabled)) 'Asana policy affected GitHub.'
+    Assert-Report ($null -eq (Get-FactoryLowRiskProductionReport $rock $disabled)) 'ROCK received a disabled Asana comment.'
+    foreach ($item in $state.tasks) {
+        $completion = Get-FactoryPendingSourceCompletion $item $disabled
+        Write-FactoryJsonAtomic $receiptPath @{fingerprint=$completion.fingerprint;url=$item.url;completed=$true;observedText='Completed'}
+        $done = Invoke-ReportSource @('-Action','confirm','-TaskId',$item.id,'-File',$receiptPath)
+        Assert-Report ($done.exitCode -eq 0 -and ($done.stdout | ConvertFrom-Json).confirmed) "Source completion failed: $($done.output)"
+    }
+    $state = Read-FactoryJson $context.statePath
+    Assert-Report (-not @(Get-FactoryOperatorActionEvents $state $disabled | Where-Object aiActionable).Count) 'Off left an AI action after source confirmation.'
+    $history = Invoke-ReportCli @('status','done','-NoReconcile')
+    Assert-Report ($history -match 'AI actions 0' -and $history -match '7002') 'Done history or AI count changed unexpectedly.'
+    $otherConfig = Read-FactoryJson $otherContext.configPath
+    Assert-Report ($otherConfig.asana.postProductionReports -and $null -ne (Get-FactoryPendingProductionReport $otherState.tasks[0] $otherConfig) -and
+        [IO.File]::ReadAllText($otherContext.configPath) -ceq $otherConfigBefore -and [IO.File]::ReadAllText($otherContext.statePath) -ceq $otherStateBefore) 'A second project changed.'
+    Sync-FactoryDisabledAsanaReports $context $state $disabled
+    $state = Read-FactoryJson $context.statePath
+    Assert-Report ((Get-FactoryTask $state '7003').productionReport.status -eq 'declined') 'A disabled release could be posted later.'
+    # A release between scheduler ticks must also stay closed after re-enabling.
+    $state.tasks += New-ReportTask '7006'
+    Save-ReportState $context $state
+    $on = Invoke-ReportCli @('source','asana-reports','on') | ConvertFrom-Json
+    $state = Read-FactoryJson $context.statePath
+    $enabled = Read-FactoryJson $context.configPath
+    Assert-Report ($on.enabled -and $on.declined.Count -eq 1 -and $on.declined[0].taskId -eq '7006' -and
+        $null -ne (Get-FactoryPendingProductionReport (New-ReportTask '7005') $enabled) -and
+        -not @(Get-FactoryOperatorActionEvents $state $enabled | Where-Object kind -eq 'production-report').Count) 'Re-enabling resurrected old reports or blocked fresh ones.'
+    Write-Output 'Production reports passed (redaction, eligibility, idempotent receipt, project opt-out, decline, history and source completion).'
 } finally {
     $env:CLAUDE_FACTORY_HOME = $savedHome
     if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }

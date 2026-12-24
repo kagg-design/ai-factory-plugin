@@ -44,6 +44,7 @@ param(
             "stats" { "--days" }
             "completion" { "status", "enable" }
             "config" { "path", "edit" }
+            "source" { "list", "confirm", "reports", "report", "asana-reports" }
             "runtime" { "status", "migrate" }
             "incident" { "list", "status", "report", "configure", "run", "retry", "resolve", "supersede", "reject", "acknowledge" }
             "rock" { "status", "questions", "answer", "pause", "resume", "import", "retry" }

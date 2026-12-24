@@ -123,10 +123,23 @@ function Sync-FactoryAttentionState {
         foreach ($key in $attention.ciNotifiedKeys) { $null = $ciNotified.Add([string]$key) }
         $notifiedThrough = [Math]::Max([long]$attention.waitAcknowledgedRevision, [long]$attention.orchestratorAcknowledgedRevision)
         $journal = New-Object Collections.Generic.List[object]
+        # A delayed wait can replay journal entries even after the active key
+        # disappears. Retire only the exact report declined in the task ledger.
+        $declinedReports = @{}
+        foreach ($task in $State.tasks) {
+            $decision = Get-FactoryNestedValue $task 'productionReport'
+            if ((Get-FactoryNestedValue $decision 'status') -ne 'declined') { continue }
+            $key = Get-FactoryAttentionEventKey ([pscustomobject]@{
+                kind='production-report'; taskId=$task.id; status='awaiting-production-report'
+                identity=$decision.fingerprint; command='factory source reports'
+            })
+            $declinedReports[$key] = $true
+        }
         foreach ($saved in @((Get-FactoryNestedValue -Target $attention -Name "events" -Default @()))) {
             if ($saved.kind -in @('source-completion', 'production-report')) {
                 $key = [string]$saved.key
                 $null = $sourceCompletionSeen.Add($key)
+                if ($declinedReports.ContainsKey($key)) { continue }
                 if (-not $sourceCompletionJournal.Add($key)) { continue }
             }
             $journal.Add($saved)

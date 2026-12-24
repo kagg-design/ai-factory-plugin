@@ -1427,12 +1427,15 @@ always remains human-owned even when that setting is true. Each owning project
 opts in separately; only a JSON `true` enables it.
 
 A `production-report` edge means a low-risk auto-GO task reached production.
-Run `factory source reports`, look for the report's `marker` on the exact
+Run `factory source reports` before posting. If the task is no longer listed,
+skip the comment. The operator can disable these Asana comments per project
+with `factory source asana-reports off` and resume with `on`. Always handle
+`source-completion` independently. Look for the listed report's `marker` on the exact
 ticket through existing authorized access, and post its `text` only if the
 marker is absent. Save a receipt with `fingerprint`, ticket `url` and the
 freshly observed comment as `observedText`, then run `factory source report
 TASK_ID --file RECEIPT`. Never add paths, secrets or other text. ROCK-owned
-tickets get the same structured report in their ROCK done event instead.
+tickets get the structured report in their ROCK done event when enabled.
 
 ### Conversational `rock <Asana URL>` onboarding
 

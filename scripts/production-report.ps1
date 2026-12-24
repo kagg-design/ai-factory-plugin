@@ -1,7 +1,7 @@
 #requires -Version 7.6
 Set-StrictMode -Version 2.0
 
-# A low-risk auto-GO task posts one short ticket report after production. The
+# By default a low-risk auto-GO task gets one ticket report after production. The
 # structured record is built only from native state so a later inbox or event
 # log can display it. Text leaves the machine: redact secrets and local paths.
 function ConvertTo-FactoryReportText {
@@ -20,8 +20,22 @@ function ConvertTo-FactoryReportText {
     return $value
 }
 
+function Test-FactoryAsanaProductionReportsEnabled {
+    param($Config)
+    $value = Get-FactoryNestedValue (Get-FactoryNestedValue $Config 'asana') 'postProductionReports' $true
+    # Only an explicit JSON false authorizes a permanent operator decline.
+    return $value -isnot [bool] -or $value
+}
+
 function Get-FactoryLowRiskProductionReport {
-    param($Task, $Config)
+    param($Task, $Config, [switch]$ForDecline)
+    $source = Get-FactoryNestedValue $Task 'source'
+    $asana = [string](Get-FactoryNestedValue $source 'adapter') -ceq 'asana'
+    if ($ForDecline) {
+        if (-not $asana) { return $null }
+    } elseif ($asana -and -not (Test-FactoryAsanaProductionReportsEnabled $Config)) {
+        return $null
+    }
     $commit = [string](Get-FactoryNestedValue $Task 'commit')
     # Cleanup clears the live approval when it marks the task done and keeps
     # its source and commit in completedApproval.
@@ -40,7 +54,6 @@ function Get-FactoryLowRiskProductionReport {
     $productionBranch = [string](Get-FactoryNestedValue $plan 'productionBranch')
     $production = Get-FactoryNestedValue $Task 'production'
     if ($productionBranch -and [string](Get-FactoryNestedValue $production 'status') -cne 'published') { return $null }
-    $source = Get-FactoryNestedValue $Task 'source'
     $ticket = [string](Get-FactoryNestedValue $Task 'url' (Get-FactoryNestedValue $source 'url'))
     if ([string](Get-FactoryNestedValue $source 'adapter') -cnotin @('asana', 'github') -or
         $ticket -notmatch '\Ahttps://(app\.asana\.com|github\.com)/[^\s]+\z') { return $null }
@@ -50,6 +63,10 @@ function Get-FactoryLowRiskProductionReport {
     $productionMerge = [string](Get-FactoryNestedValue $production 'mergeCommit')
     $fingerprint = Get-FactoryTextSha256 ("low-risk-production/$id/$(Get-FactoryNestedValue $Task 'runId')/" +
         "$([int](Get-FactoryNestedValue $Task 'attempts' 0))/$commit/$developmentMerge/$productionMerge")
+    $marker = "factory-report:$($fingerprint.Substring(0, 16))"
+    if ($ForDecline) {
+        return [pscustomobject]@{taskId=$id; ticket=$ticket; fingerprint=$fingerprint; marker=$marker}
+    }
     $evidence = Get-FactoryCheckEvidence $Task @(Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'workerResult') 'tests' @())
     $tests = @($evidence.checks)
     $securityText = ConvertTo-FactoryReportText (Format-FactorySecurityOutcome $evidence.security)
@@ -73,7 +90,7 @@ function Get-FactoryLowRiskProductionReport {
             security = [ordered]@{ status = $evidence.security.status; scope = $evidence.security.scope; text = $securityText }
             published = @(@('development', $(if ($productionBranch) { 'production' })) | Where-Object { $_ })
         }
-        marker = "factory-report:$($fingerprint.Substring(0, 16))"; fingerprint = $fingerprint
+        marker = $marker; fingerprint = $fingerprint
     }
     $merged = @("$($report.development.branch) $developmentMerge")
     if ($productionBranch) { $merged += "$productionBranch $productionMerge" }
@@ -94,12 +111,49 @@ function Get-FactoryLowRiskProductionReport {
 # ROCK-owned and legacy Asana-mode tickets keep their own channels; the ROCK
 # done event carries the same structured report for its coordinator.
 function Get-FactoryPendingProductionReport {
-    param($Task, $Config)
-    if ([bool](Get-FactoryNestedValue $Task 'asanaMode' $false) -or [string](Get-FactoryNestedValue $Task 'rockId') -or
+    param($Task, $Config, [switch]$ForDecline)
+    if ([string](Get-FactoryNestedValue $Task 'status') -cne 'done' -or
+        [bool](Get-FactoryNestedValue $Task 'asanaMode' $false) -or [string](Get-FactoryNestedValue $Task 'rockId') -or
         (Test-FactoryTaskHasLiveSession $Task)) { return $null }
-    $report = Get-FactoryLowRiskProductionReport $Task $Config
+    $report = Get-FactoryLowRiskProductionReport $Task $Config -ForDecline:$ForDecline
     if ($null -eq $report -or [string](Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'productionReport') 'fingerprint') -ceq $report.fingerprint) {
         return $null
     }
     return $report
+}
+
+# The caller holds the project mutex. A declined fingerprint is terminal just
+# like a confirmed one, but has no reportedAt or evidence of a posted comment.
+function Close-FactoryAsanaProductionReports {
+    param($State, $Config)
+    foreach ($task in $State.tasks) {
+        $pending = Get-FactoryPendingProductionReport $task $Config -ForDecline
+        if ($null -eq $pending) { continue }
+        Set-FactoryProperty $task 'productionReport' ([pscustomobject][ordered]@{
+            status = 'declined'; actor = 'operator'; reason = 'declined by the operator'
+            declinedAt = Get-FactoryUtcTimestamp; fingerprint = $pending.fingerprint
+            marker = $pending.marker; ticket = $pending.ticket
+        })
+        [pscustomobject]@{taskId = $pending.taskId; marker = $pending.marker}
+    }
+}
+
+# A private config edit or a release while disabled can also need a decision.
+# Avoid taking the state lock on idle ticks. Recheck both files under the lock.
+function Sync-FactoryDisabledAsanaReports {
+    param($Context, $State, $Config)
+    if (Test-FactoryAsanaProductionReportsEnabled $Config) { return }
+    foreach ($task in $State.tasks) {
+        if ($null -eq (Get-FactoryPendingProductionReport $task $Config -ForDecline)) { continue }
+        $mutex = Enter-FactoryMutex $Context.projectKey
+        try {
+            $current = Read-FactoryJson $Context.configPath
+            if (Test-FactoryAsanaProductionReportsEnabled $current) { return }
+            $latest = Read-FactoryJson $Context.statePath
+            if (@(Close-FactoryAsanaProductionReports $latest $current).Count) {
+                Write-FactoryJsonAtomic $Context.statePath $latest
+            }
+        } finally { Exit-FactoryMutex $mutex }
+        return
+    }
 }

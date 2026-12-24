@@ -772,6 +772,8 @@ function Invoke-SchedulerTick {
             }
             $state = Read-FactoryJson -Path ([string]$context.statePath)
         }
+        try { Sync-FactoryDisabledAsanaReports -Context $context -State $state -Config $asanaConfig }
+        catch { $errors.Add("Asana production reports: $($_.Exception.Message)") }
         # Ends the pickup period once pickup is seen off, paused or not, so a
         # re-enable does not take the tickets created in between. One write.
         try { $null = Close-FactoryAutopilotPeriod -Context $context -Config $asanaConfig -State $state }

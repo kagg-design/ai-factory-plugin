@@ -1,10 +1,49 @@
 #requires -Version 7.6
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$Repository,[ValidateSet('list','confirm','reports','report')][string]$Action='list',[string]$TaskId='',[string]$File='')
+param(
+    [Parameter(Mandatory=$true)][string]$Repository,
+    [ValidateSet('list','confirm','reports','report','asana-reports')][string]$Action='list',
+    [string]$TaskId='', [string]$File='',
+    [ValidateSet('on','off')][string]$Mode
+)
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'factory-common.ps1')
 $context=& (Join-Path $PSScriptRoot 'project-context.ps1') -Repository $Repository | ConvertFrom-Json -DateKind String
 $config=Read-FactoryJson $context.configPath
+if ($Action -eq 'asana-reports') {
+    $declined = @()
+    if ($Mode) {
+        . (Join-Path $PSScriptRoot 'attention-state.ps1')
+        $mutex = Enter-FactoryMutex $context.projectKey
+        try {
+            $config = Read-FactoryJson $context.configPath
+            $state = Read-FactoryJson $context.statePath
+            $enabled = $Mode -eq 'on'
+            $wasEnabled = Test-FactoryAsanaProductionReportsEnabled $config
+            # Disable before sweeping. When turning back on, retire releases
+            # from the disabled period before exposing any new reports.
+            if (-not $enabled -and $wasEnabled) {
+                Set-FactoryProperty $config.asana 'postProductionReports' $false
+                Write-FactoryJsonAtomic $context.configPath $config
+            }
+            if (-not $enabled -or -not $wasEnabled) {
+                $declined = @(Close-FactoryAsanaProductionReports $state $config)
+                if ($declined.Count) { Write-FactoryJsonAtomic $context.statePath $state }
+            }
+            if ($enabled -and -not $wasEnabled) {
+                Set-FactoryProperty $config.asana 'postProductionReports' $true
+                Write-FactoryJsonAtomic $context.configPath $config
+            }
+        } finally { Exit-FactoryMutex $mutex }
+        $null = Sync-FactoryAttentionState -Context $context -State $state -Config $config
+    }
+    [pscustomobject]@{
+        projectKey = $context.projectKey
+        enabled = Test-FactoryAsanaProductionReportsEnabled $config
+        declined = $declined
+    } | ConvertTo-Json -Depth 4
+    return
+}
 if($Action -eq 'list'){
     $state=Read-FactoryJson $context.statePath
     if([bool]$state.paused){return}
@@ -22,12 +61,14 @@ if($Action -eq 'report'){
     $receipt=Read-FactoryJson ([IO.Path]::GetFullPath($File))
     $mutex=Enter-FactoryMutex ([string]$context.projectKey)
     try{
+        $config=Read-FactoryJson $context.configPath
         $state=Read-FactoryJson $context.statePath
         if([bool]$state.paused){throw 'Factory is paused; the production report is deferred.'}
         $task=Get-FactoryTask -State $state -TaskId $TaskId
         $fingerprint=[string](Get-FactoryNestedValue $receipt 'fingerprint')
         $previous=Get-FactoryNestedValue $task 'productionReport'
         if($null -ne $previous -and [string]$previous.fingerprint -ceq $fingerprint){
+            if((Get-FactoryNestedValue $previous 'status') -eq 'declined'){throw 'This production report was declined by the operator.'}
             @{taskId=$TaskId;alreadyConfirmed=$true}|ConvertTo-Json -EscapeHandling EscapeHtml;return
         }
         $pending=Get-FactoryPendingProductionReport $task $config

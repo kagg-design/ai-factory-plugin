@@ -158,6 +158,7 @@
     "operatorGid": "",
     "postStartComment": false,
     "postCompletionComment": false,
+    "postProductionReports": true,
     "markCompleteAfterProduction": false,
     "tokenEnv": "FACTORY_ASANA_TOKEN",
     "workspace": "",

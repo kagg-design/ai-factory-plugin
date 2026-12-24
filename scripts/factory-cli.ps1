@@ -2350,7 +2350,12 @@ function Write-CliHelp {
             ) | Write-Output
         }
         'source' {
-            @('factory source list','factory source confirm TASK_ID --file READBACK_RECEIPT','factory source reports','factory source report TASK_ID --file TICKET_RECEIPT','Native done Asana add tasks emit a source-completion edge. Complete the exact card through existing authorized access, read back completed=true and confirm its fingerprint. ROCK sources remain coordinator-owned; local worker communication stays unchanged.','A low-risk auto-GO task in production emits one production-report edge. Post its text once (skip if the marker is already on the ticket), then record the observed comment: fingerprint, url and observedText.') | Write-Output
+            @('factory source list','factory source confirm TASK_ID --file READBACK_RECEIPT',
+              'factory source reports','factory source report TASK_ID --file TICKET_RECEIPT',
+              'factory source asana-reports [on|off]',
+              'Native done Asana add tasks emit a source-completion edge. Complete the exact card through existing authorized access, read back completed=true and confirm its fingerprint. ROCK sources remain coordinator-owned. Local worker communication stays unchanged.',
+              'Post a listed production report once, checking its marker first. Record the observed comment with fingerprint, url and observedText.',
+              'Asana production comments default to on. Off declines pending reports in this project and keeps source completion enabled. Omit on/off to show the setting.') | Write-Output
         }
         'incident' {
             @('factory incident configure --file REVIEWED_POLICY','factory incident report --file EVIDENCE','factory incident list|status [ID]','factory incident acknowledge "ALERT_KEY"','factory incident run [ID]','factory incident retry ID','factory incident review ID --file REVIEW_RECEIPT','factory incident resolve ID --file INSTALLED_RECEIPT','factory incident supersede ID --file MIGRATION_RECEIPT','factory incident reject ID --file REJECTION_RECEIPT','Acknowledgement records only that the operator saw the exact alert. It does not review, resolve, approve, or restart anything.','Review receipt: version=1, exact attemptId and patchHash, verdict approved|changes-required|needs-human, bounded summary, restartScope and restartReason.','Event-driven Factory repair and durable origin review. With autoInstall enabled, unanimous approval installs a validated candidate on clean Factory main. Conflicts or exhausted rework require human attention.','Optional autoPush defaults to false. Enable it only to publish verified repairs on Factory source main after installation or manual resolve.')|Write-Output
@@ -2929,11 +2934,17 @@ if($normalizedCommand -eq 'incident'){
     exit 0
 }
 if ($normalizedCommand -eq 'source') {
-    if ($anyDestructiveOptionsUsed -or $startOptionsUsed) { throw 'Use: factory source list|confirm|reports|report' }
+    if ($anyDestructiveOptionsUsed -or $startOptionsUsed) { throw 'Use: factory source list|confirm|reports|report|asana-reports' }
     $sourceAction = if ($Target) { $Target.ToLowerInvariant() } else { 'list' }
     $sourceArgs = @{Repository=[string]$context.repositoryRoot;Action=$sourceAction}
     $sourceValues = @($remainingValues)
     if ($sourceAction -in @('list','reports')) { if ($sourceValues.Count -or $File) { throw "Use: factory source $sourceAction" } }
+    elseif ($sourceAction -eq 'asana-reports') {
+        if ($File -or $sourceValues.Count -gt 1 -or ($sourceValues.Count -and $sourceValues[0] -notin @('on','off'))) {
+            throw 'Use: factory source asana-reports [on|off]'
+        }
+        if ($sourceValues.Count) { $sourceArgs.Mode = $sourceValues[0] }
+    }
     elseif ($sourceAction -in @('confirm','report')) {
         if ($sourceValues.Count -eq 1 -and $File) { $sourceArgs.TaskId=$sourceValues[0];$sourceArgs.File=$File }
         elseif ($sourceValues.Count -eq 3 -and $sourceValues[1] -ceq '--file' -and -not $File) { $sourceArgs.TaskId=$sourceValues[0];$sourceArgs.File=$sourceValues[2] }

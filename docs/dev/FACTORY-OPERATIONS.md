@@ -952,7 +952,7 @@ orchestrator run `factory go <id> --auto-go` for an approved review with
 This change does not enable it for any live factory; that is an operator
 decision.
 
-After an auto-GO task reaches production (`done`, development published and,
+By default, after an auto-GO task reaches production (`done`, development published and,
 when configured, production published), Factory raises one `production-report`
 edge for the orchestrator. `factory source reports` lists the structured report:
 task, ticket, what changed, commit, PR, merge commits, verification counts and
@@ -971,6 +971,20 @@ The receipt holds `fingerprint`, ticket `url` and `observedText`. A repeated
 confirmation reports `alreadyConfirmed`; the edge never returns for the same
 fingerprint. ROCK-owned tickets receive the same report as `productionReport`
 in their ROCK done event, and legacy Asana-mode tasks keep their own comment.
+
+Run `factory source asana-reports` in the project to see whether Asana
+production comments are enabled. The default is on. The operator can run
+`factory source asana-reports off` to set `asana.postProductionReports` to
+JSON `false` and retire pending reports immediately. Each task records the
+fingerprint, marker, operator decision and `declinedAt` in `productionReport`.
+A declined report has no `reportedAt`. Existing posted receipts are preserved.
+
+While off, no Asana production comment appears in `factory source reports`
+or AI actions. ROCK done events omit the optional report. Source completion,
+GitHub reports, review rules and `factory status done` are unchanged. Run
+`factory source asana-reports on` to resume for future releases without
+backfilling the disabled period. A running scheduler reads changes each tick.
+After installing this feature, restart a scheduler that still runs older code.
 
 If the result is acceptable:
 

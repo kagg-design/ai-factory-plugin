@@ -972,10 +972,15 @@ The private config may explicitly set
 This setting never turns a `MY CALL` review into an automatic `go`. Only an
 approved review explicitly marked `humanCall.required=false` can produce an
 `auto-go` event. Each owning project opts in through its own private config;
-only a JSON `true` counts. After such a task reaches production, Factory raises
+only a JSON `true` counts. By default, when the task reaches production, Factory raises
 one `production-report` edge. The orchestrator posts the short report from
 `factory source reports` to the ticket once and records the observed comment
 with `factory source report TASK_ID --file RECEIPT`.
+
+Run `factory source asana-reports off` in a project to decline pending Asana
+production comments and stop new ones. Tasks still close in Asana, and
+`factory status done` keeps the release history. Omit `off` to check the
+setting, or use `on` to resume comments for future releases.
 
 Claude orchestrators receive attention through plugin-owned SessionStart/Stop
 async rewake hooks. AI edges request action; operator input and Asana questions
