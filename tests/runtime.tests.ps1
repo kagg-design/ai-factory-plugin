@@ -1464,6 +1464,11 @@ try {
     Write-FactoryTestState -Context $context -Value $schedulerBusyCleanup
 
     Write-RuntimeTiming 'scheduler'
+}
+
+$testRuntimeWait = {
+    param($Context)
+
     $waitState = Read-FactoryJson -Path $context.statePath
     $waitTask = New-FactoryTestTask -Id "wait-for-worker-close" -Title "Result captured while worker closes" -Now (Get-FactoryUtcTimestamp)
     $waitTask.status = "awaiting-review"
@@ -1483,16 +1488,11 @@ try {
         activityTaskTitle = $null; activitySince = $null; activityHeartbeatAt = $null; lastExitReason = $null
     }
     Write-FactoryTestState -Context $context -Value $waitState
-    # Earlier Claude scheduler fixtures now journal their edges too. Start this
-    # manual-wait scenario after that history without touching the AI cursor.
-    $null = Update-FactoryAttentionRecord -Context $context -Mutator {
-        param($record)
-        Set-FactoryProperty -Target $record -Name 'waitAcknowledgedRevision' -Value ([long]$record.revision)
-    }
     Assert-Equal 1 (Get-FactoryLaunchedWorkerCount -State $waitState) "An awaiting-review task released its slot before its worker session closed."
     $waitWhileClosing = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\wait-factory.ps1") `
         -Repository $repository -TimeoutSeconds 1 -PollMilliseconds 100) | ConvertFrom-Json -DateKind String
     Assert-True (-not [bool]$waitWhileClosing.signaled -and [bool]$waitWhileClosing.timedOut) "Factory wait treated awaiting-review with a live worker as actionable."
+    Assert-Equal 0 $waitWhileClosing.cursor "The live worker wait inherited an attention event."
     $waitReadyState = Read-FactoryJson -Path $context.statePath
     $waitReadyTask = Get-FactoryTask -State $waitReadyState -TaskId "wait-for-worker-close"
     $waitReadyTask.backgroundSession.state = "done"
@@ -1501,7 +1501,9 @@ try {
     $waitReady = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\wait-factory.ps1") `
         -Repository $repository -TimeoutSeconds 1 -PollMilliseconds 100) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$waitReady.signaled -and -not [bool]$waitReady.timedOut) "Factory wait did not return when review became actionable."
+    Assert-Equal 1 @($waitReady.actions).Count "Factory wait returned unrelated attention events."
     $waitReadyAction = @($waitReady.actions)[0]
+    Assert-Equal $waitTask.id $waitReadyAction.taskId "Factory wait returned a review for another task."
     Assert-Equal "awaiting-review" ([string]$waitReadyAction.kind) "Factory wait returned the wrong operator event."
     $waitReadyAgain = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\wait-factory.ps1") `
         -Repository $repository -TimeoutSeconds 1 -PollMilliseconds 100) | ConvertFrom-Json -DateKind String
@@ -1561,7 +1563,9 @@ try {
     $waitCleanup.scheduler.pid = $null
     $waitCleanup.scheduler.processStartTimeUtc = $null
     Write-FactoryTestState -Context $context -Value $waitCleanup
+}
 
+$testRuntimeMigrationAndIntake = {
     $legacyConfig = Read-FactoryJson -Path $context.configPath
     $legacyConfig.version = 2
     $legacyConfig.autoPushDevelopment = $false
@@ -4544,6 +4548,18 @@ try {
 
     if ($RuntimeGroup -in 'All','Orchestration') {
         . $testRuntimeOrchestration
+        # A late scheduler scan can append an edge even after a cursor reset.
+        # Give the state writes and every wait subprocess their own journal.
+        $savedFactoryHome = $env:CLAUDE_FACTORY_HOME
+        try {
+            $env:CLAUDE_FACTORY_HOME = Join-Path $testRoot 'wait-home'
+            $waitContext = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\project-context.ps1") -Repository $repository -Initialize) | ConvertFrom-Json -DateKind String
+            Assert-True ($waitContext.attentionPath -ne $context.attentionPath) "Factory wait shares the scheduler fixture's journal."
+            & $testRuntimeWait -Context $waitContext
+        } finally {
+            $env:CLAUDE_FACTORY_HOME = $savedFactoryHome
+        }
+        . $testRuntimeMigrationAndIntake
     } else {
         # Set up the same configuration reached after migration and intake.
         # All database maintenance in these groups must use the fixture client.

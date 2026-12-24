@@ -68,18 +68,43 @@ try {
     # every writer's events read so far are 1..n with no hole.
     $racing = Join-Path $fixtureRoot 'racing'
     New-Item -ItemType Directory -Path $racing -Force | Out-Null
-    $go = Join-Path $fixtureRoot 'race-go'; $done = Join-Path $fixtureRoot 'race-done'
+    $done = Join-Path $fixtureRoot 'race-done'
+    $rounds = 10
+    $raceSetup = {
+        function Wait-RaceMarker([string]$Path) {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [IO.File]::Exists($Path)) {
+                if ($watch.Elapsed.TotalSeconds -ge 60) { throw "Timed out waiting for $Path." }
+                Start-Sleep -Milliseconds 10
+            }
+        }
+    }
     $readers = @(1..3 | ForEach-Object {
-        Start-Job -ArgumentList $PluginRoot, $racing, $go, $done -ScriptBlock {
-            param($Root, $ProjectData, $Go, $Done)
+        Start-Job -InitializationScript $raceSetup -ArgumentList $PluginRoot, $racing, "race-$_", $rounds, $done -ScriptBlock {
+            param($Root, $ProjectData, $Writer, $Rounds, $Done)
             $ErrorActionPreference = 'Stop'
             . (Join-Path $Root 'scripts\factory-common.ps1')
-            while (-not [IO.File]::Exists($Go)) { Start-Sleep -Milliseconds 10 }
+            # Pause once per read after the real segment listing, before opening
+            # the active file. Let the paired writer rotate, then scan normally.
+            $listSegments = ${function:Get-FactoryEventLogSegments}
+            $started = [Collections.Generic.HashSet[int]]::new()
+            function Get-FactoryEventLogSegments {
+                param($Paths)
+                $segments = @(& $listSegments -Paths $Paths)
+                if ($reads -lt $Rounds -and $started.Add($reads)) {
+                    $gate = Join-Path $ProjectData "$Writer-$reads"
+                    [IO.File]::WriteAllText("$gate.ready", '')
+                    Wait-RaceMarker "$gate.written"
+                }
+                return $segments
+            }
             $reads = 0; $racingReads = 0; $incomplete = 0; $violations = @()
             while ($reads -lt 80 -or -not [IO.File]::Exists($Done)) {
-                $writing = -not [IO.File]::Exists($Done)
                 $read = Read-FactoryEvents -ProjectData $ProjectData -Detailed
-                $reads++; if ($writing) { $racingReads++ }; if (-not $read.complete) { $incomplete++ }
+                $reads++
+                if ($read.passes -gt 1) { $racingReads++ }
+                elseif ($reads -le $Rounds) { $violations += "$Writer read $reads missed its rotation." }
+                if (-not $read.complete) { $incomplete++ }
                 foreach ($group in @($read.events | Group-Object taskId)) {
                     $sequence = @($group.Group | ForEach-Object { [int]$_.data.seq })
                     if (($sequence -join ',') -ne ((1..$sequence.Count) -join ',')) { $violations += "$($group.Name): $($sequence -join ',')" }
@@ -90,20 +115,25 @@ try {
     })
     $jobs += $readers
     $raceWriters = @(1..3 | ForEach-Object {
-        Start-Job -ArgumentList $PluginRoot, $racing, "race-$_", $go -ScriptBlock {
-            param($Root, $ProjectData, $Writer, $Go)
+        Start-Job -InitializationScript $raceSetup -ArgumentList $PluginRoot, $racing, "race-$_", $rounds -ScriptBlock {
+            param($Root, $ProjectData, $Writer, $Rounds)
             $ErrorActionPreference = 'Stop'
             . (Join-Path $Root 'scripts\factory-common.ps1')
-            while (-not [IO.File]::Exists($Go)) { Start-Sleep -Milliseconds 10 }
-            for ($i = 1; $i -le 150; $i++) {
-                $event = [pscustomobject]@{ schemaVersion = 1; eventId = [Guid]::NewGuid().ToString(); taskId = $Writer; type = 'test'; data = @{ seq = $i; padding = ('r' * 120) } }
-                if (-not (Write-FactoryEvents -ProjectData $ProjectData -Events @($event) -MaxBytes 3000 -LockTimeoutMilliseconds 30000)) { throw "Write $i failed." }
+            $i = 0
+            for ($round = 0; $round -lt $Rounds; $round++) {
+                $gate = Join-Path $ProjectData "$Writer-$round"
+                Wait-RaceMarker "$gate.ready"
+                # Fifteen events exceed 3000 bytes even from an empty log.
+                for ($n = 0; $n -lt 15; $n++) {
+                    $i++
+                    $event = [pscustomobject]@{ schemaVersion = 1; eventId = [Guid]::NewGuid().ToString(); taskId = $Writer; type = 'test'; data = @{ seq = $i; padding = ('r' * 120) } }
+                    if (-not (Write-FactoryEvents -ProjectData $ProjectData -Events @($event) -MaxBytes 3000 -LockTimeoutMilliseconds 30000)) { throw "Write $i failed." }
+                }
+                [IO.File]::WriteAllText("$gate.written", '')
             }
         }
     })
     $jobs += $raceWriters
-    Start-Sleep -Seconds 2
-    [IO.File]::WriteAllText($go, 'go')
     $null = Wait-Job -Job $raceWriters -Timeout 180
     foreach ($job in $raceWriters) { Assert-EventLog ($job.State -eq 'Completed') "Racing writer ended as $($job.State): $(Receive-Job $job 2>&1)" }
     [IO.File]::WriteAllText($done, 'done')
