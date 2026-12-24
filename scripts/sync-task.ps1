@@ -283,7 +283,6 @@ try {
             $checks = & (Join-Path $PSScriptRoot 'project-checks.ps1') -Repository $context.repositoryRoot -TaskId $TaskId -Scope sync -ExpectedCommit $head | ConvertFrom-Json -DateKind String
             $tests += @($checks.tests)
         }
-        $passedCount = 0
         for ($testIndex = 0; $testIndex -lt $tests.Count; $testIndex++) {
             $test = $tests[$testIndex]
             $testCommand = [string](Get-FactoryNestedValue -Target $test -Name "command" -Default "")
@@ -298,9 +297,11 @@ try {
             if ($testStatus -eq "failed") {
                 throw "Sync check failed: $testCommand - $testSummary"
             }
-            if ($testStatus -eq "passed") { $passedCount++ }
         }
-        if ($passedCount -eq 0) {
+        # Only a scan of the new HEAD counts. The recorded commit is still the old one.
+        $evidence = Get-FactoryCheckEvidence -Task $task -Tests $tests -Commit $head
+        if ($evidence.security.scope -eq 'current' -and $evidence.security.status -eq 'failed') { throw "Sync check failed: the Factory security check failed." }
+        if ($evidence.passed -eq 0) {
             throw "Sync test report '$resolvedTestsPath' field 'tests' requires at least one passed check."
         }
 

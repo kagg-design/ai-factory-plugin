@@ -272,7 +272,9 @@ try {
     $task = New-ChatWaitingTask
 
     # Sanctioned amend retains parent/branch and never writes commit into state.
-    $task.status = 'running'; Save-ChatTask $task
+    $task.status = 'running'
+    Set-FactoryProperty $task 'security' ([pscustomobject]@{ status = 'failed'; summary = 'Security: fixture'; exitCode = 1; commit = $originalCommit; attempt = 1 })
+    Save-ChatTask $task
     Add-Content -LiteralPath (Join-Path $worktree 'change.txt') -Value 'amended'
     & git -C $worktree add change.txt
     $amended = Invoke-ChatScript 'amend-task-commit.ps1' @('-Repository',$repository,'-TaskId','chat-task')
@@ -280,6 +282,7 @@ try {
     $amend = $amended.stdout | ConvertFrom-Json -DateKind String
     Assert-Chat ($amend.oldCommit -eq $originalCommit -and $amend.commit -ne $originalCommit -and $amend.parent -eq $parent -and -not (& git -C $worktree status --porcelain)) 'Amend broke parent, SHA, or clean-tree postconditions.'
     Assert-Chat ($null -eq (Read-FactoryJson $context.statePath).tasks[0].commit) 'Amend wrote a commit into Factory state.'
+    Assert-Chat ((Read-FactoryJson $context.statePath).tasks[0].security.status -eq 'failed') 'Amend cleared a failed security check without a new scan.'
     $invalidated = (Read-FactoryJson $context.statePath).tasks[0].resultInvalidatedAt
     Assert-Chat ([bool]$invalidated) 'Amend did not invalidate earlier result events.'
     $oldPayload = [pscustomobject]@{ taskId = 'chat-task'; status = 'completed'; branch = 'factory-worker/chat-task'; commit = $originalCommit; worktree = $worktree

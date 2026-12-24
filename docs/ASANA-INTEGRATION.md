@@ -149,7 +149,40 @@ checks the worker worktree before constructing candidates and after candidate
 tests, before publishing. Nonzero security exits set Failed and retain the
 worktree. Missing commands are skipped with `Security: command not present yet`;
 unconfigured repositories report `Security: not configured for this repo`.
-DONE includes the final task HEAD and the security summary.
+DONE includes the final task HEAD and the recorded security outcome.
+
+A skip and a pass both exit with zero. `security-check.ps1 -Json` prints the
+saved outcome instead of the `Security:` line:
+
+```json
+{"version":1,"taskId":"...","security":{"status":"skipped","reason":"not-configured","summary":"not configured for this repo","exitCode":0,"commit":"...","attempt":1,"checkedAt":"..."}}
+```
+
+`status` is `passed`, `failed` or `skipped`. `reason` is `scan-passed`,
+`scan-failed`, `not-configured` or `command-not-present`. The outcome counts
+only for the recorded commit and attempt, so a retry, sync or rework makes it
+stale. A scan of uncommitted files and older records without these fields are
+shown as unbound; they stay readable but certify nothing. Inspection, review
+evidence, direct approval and the production report use this record. A
+worker's own row for `security-check.ps1` is shown as a claim and never counts
+as a passed check. The same holds for any row whose command or name mentions
+`security-check.ps1` or `securityScript`, for example a piped or wrapped run.
+A failed worker row always counts as a failed check, and so does a row whose
+status is not `passed`, `skipped` or `failed`.
+
+A failed record blocks `go --direct` until a newer scan of a clean commit
+replaces it, even when it is stale or unbound. To clear it, fix the finding, commit it in the worker
+worktree, and run the check again. A rework does this as part of its checks.
+To rescan the current commit by hand:
+
+```powershell
+pwsh -NoProfile -File scripts/security-check.ps1 -Repository <repository> -TaskId <id>
+```
+
+A pass or an optional skip removes the block only when the scan is tied to a
+commit, which requires a clean worktree. An unbound pass or skip is saved with
+`unresolvedFailure: true` and keeps the block: the commit may still contain the
+finding.
 
 Security commands must mask secrets and prefix summary lines with `Security:`,
 `Summary:` or `[security-summary]`. Only these lines enter Factory state and

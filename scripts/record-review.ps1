@@ -104,13 +104,14 @@ try {
         if ($existingCommit -eq $reviewCommit -and $existingVerdict -in @("changes-required", "blocked")) {
             throw "Direct approval cannot override the existing '$existingVerdict' review for '$reviewCommit'. Resolve it through rework and review."
         }
-        $workerTests = @(Get-FactoryNestedValue -Target $task.workerResult -Name "tests" -Default @())
-        $failedWorkerTests = @($workerTests | Where-Object { [string]$_.status -eq "failed" })
-        $passedWorkerTests = @($workerTests | Where-Object { [string]$_.status -eq "passed" })
-        if ($failedWorkerTests.Count -gt 0) {
+        $evidence = Get-FactoryCheckEvidence -Task $task -Tests @(Get-FactoryNestedValue -Target $task.workerResult -Name "tests" -Default @())
+        if ($evidence.securityFailed) {
+            throw "Direct approval refuses a failed Factory security check. Commit the fix and run the check again in the clean worktree."
+        }
+        if ($evidence.failed -gt 0) {
             throw "Direct approval refuses a worker result with failed tests."
         }
-        if ($passedWorkerTests.Count -eq 0) {
+        if ($evidence.passed -eq 0) {
             throw "Direct approval requires at least one passed worker check."
         }
     }

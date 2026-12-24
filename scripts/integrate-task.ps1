@@ -474,8 +474,7 @@ try {
     $sourceWait = Get-PipelineSourceWait
     if ($sourceWait) { $sourceWait | ConvertTo-Json -EscapeHandling EscapeHtml; return }
     $currentStage = 'security'
-    $security = Invoke-FactorySecurityCheck -Config $config -Repository ([string]$context.repositoryRoot) -Worktree ([string]$task.worktree)
-    Save-FactoryGateProperty -Context $context -Task $task -Name 'security' -Value $security
+    $security = Invoke-FactoryTaskSecurityCheck -Context $context -Config $config -Task $task
     if ($security.exitCode -ne 0) { $currentStage = 'security'; throw "Security: $($security.summary)" }
     $currentStage = 'validation'
 
@@ -624,8 +623,7 @@ try {
         # Enforce the security gate again after native tests, immediately before
         # publication. Neither scan saves or relays raw scanner output.
         $currentStage = 'security'
-        $security = Invoke-FactorySecurityCheck -Config $config -Repository ([string]$context.repositoryRoot) -Worktree ([string]$task.worktree)
-        Save-FactoryGateProperty -Context $context -Task $task -Name 'security' -Value $security
+        $security = Invoke-FactoryTaskSecurityCheck -Context $context -Config $config -Task $task
         if ($security.exitCode -ne 0) { throw "Security: $($security.summary)" }
         $currentStage = 'integration'
         if (-not $developmentOnly) {

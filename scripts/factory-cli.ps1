@@ -1067,7 +1067,15 @@ function Write-CliInspect {
     foreach ($file in @(Get-CliProperty $result 'conflictsResolvedToBase' @())) {
         Add-CliInspectLine -Lines $lines -Text "Conflict resolved to base: $(ConvertTo-CliLine -Value $file)"
     }
-    foreach ($test in @(Get-CliProperty -InputObject $result -Name "tests" -Default @())) {
+    $evidence = Get-FactoryCheckEvidence -Task $task -Tests @(Get-CliProperty -InputObject $result -Name "tests" -Default @())
+    if ($null -ne $result -or $evidence.security.scope -ne 'missing') {
+        Add-CliInspectLine -Lines $lines -Text "Security (Factory): $(ConvertTo-CliLine -Value (Format-FactorySecurityOutcome $evidence.security))"
+    }
+    foreach ($claim in $evidence.securityClaims) {
+        $claimStatus = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $claim -Name "status") -Fallback "unknown"
+        Add-CliInspectLine -Lines $lines -Text "Worker claim, not Factory verification: security check reported $claimStatus"
+    }
+    foreach ($test in $evidence.checks) {
         $testCommand = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $test -Name "command") -Fallback "unnamed check"
         $testStatus = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $test -Name "status") -Fallback "unknown"
         Add-CliInspectLine -Lines $lines -Text "Test: $testStatus $($script:Tree.Horizontal) $testCommand"

@@ -91,12 +91,17 @@ function Get-FactoryReviewEvidence {
     $history = Read-FactoryReviewGit $worktree ($historyArgs + @($range,'--'))
     $check = Invoke-FactoryNativeProcess git @('-C',$worktree,'diff','--check','--no-ext-diff','--no-textconv',$range,'--') -TimeoutSeconds 30
     if ($check.exitCode -notin @(0,2)) { throw 'Unable to independently check the task diff.' }
+    $evidence = Get-FactoryCheckEvidence -Task $Task -Tests @(Get-FactoryNestedValue $Task.workerResult 'tests' @())
     $data = [ordered]@{
         requirements = $Task.brief
         acceptanceCriteria = Get-FactoryNestedValue $Task 'acceptanceCriteria' @()
         plan = Get-FactoryNestedValue $Task 'plan'
         workerNotes = Get-FactoryNestedValue $Task.workerResult 'notes'
-        workerTests = Get-FactoryNestedValue $Task.workerResult 'tests' @()
+        workerTests = @($evidence.checks)
+        factorySecurity = $evidence.security
+        workerSecurityClaims = @($evidence.securityClaims | ForEach-Object {
+            [ordered]@{ command = [string](Get-FactoryNestedValue $_ 'command'); status = [string](Get-FactoryNestedValue $_ 'status' 'unknown') }
+        })
         workerCommits = Get-FactoryNestedValue $Task.workerResult 'commits' @()
         conflictsResolvedToBase = @(Get-FactoryNestedValue $Task.workerResult 'conflictsResolvedToBase' @())
         baseCommit = $tip
@@ -134,6 +139,12 @@ from independent diff checks. Require changes for concrete defects, blocked for 
 With verificationMode ci, assess coverage in the diff. Project tests intentionally
 run on GitHub after PR creation. Never treat deferred tests as passing or a
 missing local project suite as a defect in that mode.
+factorySecurity is the Factory's own recorded scan. It covers this commit only with scope current.
+Status skipped means no scan ran: neither a pass nor, by itself, a defect. Require changes for a
+current failed scan. unresolvedFailure true with another status means an earlier failed scan was not
+cleared by a scan of a clean commit. workerSecurityClaims are the worker's own unverified rows for that scan, with the
+command as reported. They never replace factorySecurity. A failed row in workerTests is a failed check.
+Factory scans again before publication, so a missing, stale or unbound record is only a residual risk.
 Never claim to have run a test. Give actionable file-specific findings and list any residual risks.
 Reply with exactly one JSON object, no markdown. Copy the full final commit hash exactly.
 {"commit":"40 lowercase hex digits","verdict":"approved","summary":"concise review","riskNotes":[],"humanCall":{"required":false,"reason":"","categories":[],"plan":"","risks":[],"rollback":""}}

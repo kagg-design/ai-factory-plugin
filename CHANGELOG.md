@@ -2,6 +2,17 @@
 
 ## Unreleased — 4.0.0
 
+- Show the recorded Factory security result in `factory inspect`, review
+  evidence, direct approval and Asana DONE comments. A skipped check displays
+  `skipped` with its reason even when a worker reports it as passed, and a
+  worker's row for that check no longer counts as a passed check. A failed
+  worker row or a failed last scan blocks direct approval; only a scan of a
+  clean commit clears a failed one. Low-risk production
+  reports include the recorded result. Results are
+  tied to the exact commit and attempt; stale and older unbound records are
+  labelled. `security-check.ps1 -Json` prints the outcome; the default output
+  and exit codes are unchanged. The Google worker now reports both skip cases.
+
 - Add the private `workerMcpMode` setting. `isolated` starts Claude workers
   without project, user or plugin MCP servers, so a new worktree does not wait
   for MCP approval. It needs Claude Code 2.1.246 or newer and fails before

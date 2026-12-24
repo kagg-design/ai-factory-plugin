@@ -62,6 +62,26 @@ try {
     Assert-Report ($report.text -match 'scripts/app\.php' -and $report.text -match 'pull/12' -and $report.text.StartsWith('DONE (factory):') -and
         $report.text.Contains($report.marker)) 'The production report text lost its public facts or marker.'
     Assert-Report ((Get-FactoryLowRiskProductionReport $task $config).fingerprint -ceq $report.fingerprint) 'The report fingerprint is not stable on retry.'
+    # The Factory scan is reported separately. A worker's row for it is not a
+    # passed check, a failed one still counts, and the summary is redacted.
+    Assert-Report ($report.verification.security.scope -ceq 'missing' -and $report.text.Contains('Security: not recorded')) 'A missing security record was not reported.'
+    $scanned = $task | ConvertTo-Json -Depth 10 | ConvertFrom-Json -DateKind String
+    $native = [pscustomobject]@{ command = 'security-check.ps1'; status = 'passed' }
+    $scanned.workerResult.tests = @($scanned.workerResult.tests) + @($native)
+    $scanned | Add-Member -NotePropertyName security -NotePropertyValue ([pscustomobject]@{ status = 'skipped'; reason = 'not-configured'
+        summary = 'not configured for this repo'; exitCode = 0; commit = $sha; attempt = 1 })
+    $seen = Get-FactoryLowRiskProductionReport $scanned $config
+    Assert-Report ($seen.verification.workerChecks.passed -eq 1 -and $seen.verification.workerChecks.failed -eq 0 -and
+        $seen.verification.security.status -ceq 'skipped' -and $seen.verification.security.scope -ceq 'current' -and
+        $seen.text.Contains('worker checks 1 passed, 0 failed, 1 skipped.') -and
+        $seen.text.Contains('Security: skipped - not configured for this repo (commit bbbbbbbb, attempt 1)')) "The report counted a skipped scan as a pass: $($seen.text)"
+    $native.command = 'pwsh -File scripts/security-check.ps1 -TaskId x | tail -5'
+    Assert-Report ((Get-FactoryLowRiskProductionReport $scanned $config).verification.workerChecks.passed -eq 1) 'The report counted a piped security check as a passed worker check.'
+    $native.command = 'security-check.ps1'; $native.status = 'failed'
+    $scanned.security.status = 'passed'; $scanned.security.summary = 'Summary: clean, log in C:' + '\Users\someone\scan.txt'
+    $seen = Get-FactoryLowRiskProductionReport $scanned $config
+    Assert-Report ($seen.verification.workerChecks.failed -eq 1 -and $seen.text.Contains('Security: passed - Summary: clean, log in [path]') -and
+        -not ($seen | ConvertTo-Json -Depth 10).Contains('someone')) "The report hid a failed row or leaked a local path: $($seen.text)"
     # Cleanup clears the live approval and keeps its source in completedApproval.
     $cleaned = $task | ConvertTo-Json -Depth 10 | ConvertFrom-Json -DateKind String
     $cleaned.approval = $null

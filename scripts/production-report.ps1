@@ -50,9 +50,13 @@ function Get-FactoryLowRiskProductionReport {
     $productionMerge = [string](Get-FactoryNestedValue $production 'mergeCommit')
     $fingerprint = Get-FactoryTextSha256 ("low-risk-production/$id/$(Get-FactoryNestedValue $Task 'runId')/" +
         "$([int](Get-FactoryNestedValue $Task 'attempts' 0))/$commit/$developmentMerge/$productionMerge")
-    $tests = @(Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'workerResult') 'tests' @())
+    $evidence = Get-FactoryCheckEvidence $Task @(Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'workerResult') 'tests' @())
+    $tests = @($evidence.checks)
+    $securityText = ConvertTo-FactoryReportText (Format-FactorySecurityOutcome $evidence.security)
     $checks = [ordered]@{}
-    foreach ($status in @('passed', 'failed', 'skipped')) { $checks[$status] = @($tests | Where-Object { [string]$_.status -ceq $status }).Count }
+    $checks.passed = $evidence.workerPassed
+    $checks.failed = $evidence.failed
+    $checks.skipped = @($tests | Where-Object { [string](Get-FactoryNestedValue $_ 'status') -eq 'skipped' }).Count
     $prUrl = [string](Get-FactoryNestedValue (Get-FactoryNestedValue $Task 'pr') 'url')
     if ($prUrl -notmatch '\Ahttps://github\.com/[\w.-]+/[\w.-]+/pull/\d+\z') { $prUrl = '' }
     $runtime = [string](Get-FactoryNestedValue $review 'runtime')
@@ -66,6 +70,7 @@ function Get-FactoryLowRiskProductionReport {
         verification = [ordered]@{
             review = if ($runtime) { "approved by $runtime/$(Get-FactoryNestedValue $review 'model')" } else { 'approved by the orchestrator review' }
             humanCallRequired = $false; workerChecks = $checks
+            security = [ordered]@{ status = $evidence.security.status; scope = $evidence.security.scope; text = $securityText }
             published = @(@('development', $(if ($productionBranch) { 'production' })) | Where-Object { $_ })
         }
         marker = "factory-report:$($fingerprint.Substring(0, 16))"; fingerprint = $fingerprint
@@ -79,6 +84,7 @@ function Get-FactoryLowRiskProductionReport {
         "Commit: $commit$(if ($prUrl) { " (PR $prUrl)" })"
         "Merged: $($merged -join '; ')"
         "Verification: $($report.verification.review); worker checks $($checks.passed) passed, $($checks.failed) failed, $($checks.skipped) skipped."
+        "Security: $securityText"
         "Ref: $($report.marker)"
     )
     $report.text = $lines -join "`n"

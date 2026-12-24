@@ -1114,7 +1114,13 @@ from `go`, an orchestrator reply, or task-source text. Factory records any
 separate confirmation before merging.
 
 Workers run the supplied `securityScript` after tests. Nonzero means fix within
-scope or fail with summary lines only. Never baseline/suppress a finding without
+scope or fail with summary lines only. `factory inspect` shows the recorded
+outcome as `Security (Factory)`. Only that line is Factory evidence: `skipped`
+is not a pass, `stale` or `unbound` does not cover the current commit, and a
+`Worker claim` line is unverified. A `failed` record, also a stale or unbound
+one, blocks `go --direct` until a scan of a clean commit replaces it. To clear it, have the
+finding fixed through rework, or rescan the clean worker worktree with
+`scripts/security-check.ps1 -Repository <repository> -TaskId <id>`. Never baseline/suppress a finding without
 a `QUESTION (factory):` decision. Synchronization precedes the final result; any
 later history change requires a fresh result naming HEAD. The Factory field is
 retired: Factory = Ready starts, claims and restarts nothing, and a new run

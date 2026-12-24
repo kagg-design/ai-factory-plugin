@@ -113,8 +113,9 @@ foreach ($task in @($state.tasks | Where-Object {
             $productionSha = [string](Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $task -Name 'production') -Name 'mergeCommit' -Default '')
             $spec = [string](Get-FactoryNestedValue -Target $task -Name 'asanaSpecPath' -Default '')
             $checks = @(Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $task -Name 'workerResult') -Name 'tests' -Default @())
-            $testText = Format-FactoryAsanaTestSummary -Checks $checks
-            $securityText = [string](Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $task -Name 'security') -Name 'summary' -Default 'not configured for this repo')
+            $evidence = Get-FactoryCheckEvidence -Task $task -Tests $checks
+            $testText = Format-FactoryAsanaTestSummary -Checks $evidence.checks
+            $securityText = Format-FactorySecurityOutcome $evidence.security
             $message = "DONE (factory):`nHEAD: $($task.commit)`nMerged: $($config.developmentBranch) $developmentSha, $($config.productionBranch) $productionSha`nSpec: $spec`nTests: $testText`nSecurity: $securityText`nNotes: Verify the published change."
             $comments = @(Get-FactoryAsanaComments -Config $config -Gid $gid)
             if (-not [string](Get-FactoryNestedValue $task 'rockId') -and -not @($comments | Where-Object { [string]$_.text -eq $message }).Count) {

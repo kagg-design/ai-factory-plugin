@@ -412,10 +412,7 @@ function Get-PrPublicSnapshot {
 }
 
 function Invoke-PrSecurityGate {
-    $security = Invoke-FactorySecurityCheck -Config (Read-FactoryJson -Path ([string]$context.configPath)) `
-        -Repository ([string]$context.repositoryRoot) -Worktree ([string]$task.worktree)
-    Save-FactoryGateProperty -Context $context -Task $task -Name 'security' -Value $security
-    return $security
+    return Invoke-FactoryTaskSecurityCheck -Context $context -Config (Read-FactoryJson -Path ([string]$context.configPath)) -Task $task
 }
 
 function Request-PrRework {

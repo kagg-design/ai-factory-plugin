@@ -37,6 +37,36 @@ try {
     Write-GoogleFixtureState $Context $state
     $evidence = Get-FactoryReviewEvidence $Context $config $task
     Assert-GooglePilot ($evidence.payload.Contains('Updated fixture README') -and -not $evidence.payload.Contains($Root)) 'Review lacks the exact diff or contains private routing metadata.'
+    # The reviewer sees the recorded skip, not a worker's claimed pass.
+    $checked = $task | ConvertTo-Json -Depth 40 | ConvertFrom-Json -DateKind String
+    $unit = [pscustomobject]@{ command = 'phpunit tests/SecurityTest.php'; status = 'passed'; summary = 'ok' }
+    $checked.workerResult.tests = @($unit, [pscustomobject]@{ command = 'security-check.ps1'; status = 'passed'; summary = 'claimed-pass-text' })
+    $sentinel = 'raw-scanner-sentinel-do-not-relay'
+    $scanConfig = $config | ConvertTo-Json -Depth 40 | ConvertFrom-Json -DateKind String
+    Set-FactoryProperty $scanConfig 'repo' 'reviewer-fixture'
+    # Record each outcome with the real check, then build the real review input.
+    $scan = { param([string]$Command)
+        Set-FactoryProperty $scanConfig 'repos' ([pscustomobject]@{ 'reviewer-fixture' = [pscustomobject]@{ securityCommand = $Command } })
+        Write-FactoryJsonAtomic $Context.configPath $scanConfig
+        $null = Invoke-FactoryNativeProcess pwsh @('-NoProfile','-File',(Join-Path $PluginRoot 'scripts/security-check.ps1'),'-Repository',$Context.repositoryRoot,'-TaskId',$TaskId)
+        Set-FactoryProperty $checked 'security' (Get-FactoryTask (Read-FactoryJson $Context.statePath) $TaskId).security
+    }
+    foreach ($case in @(@{ exit = 0; status = 'passed' }, @{ exit = 7; status = 'failed' })) {
+        & $scan "Write-Output '$sentinel'; Write-Output 'Summary: scanned'; exit $($case.exit)"
+        $payload = (Get-FactoryReviewEvidence $Context $config $checked).payload
+        $seen = $payload | ConvertFrom-Json -DateKind String
+        Assert-GooglePilot ($seen.factorySecurity.status -eq $case.status -and $seen.factorySecurity.scope -eq 'current' -and
+            $seen.factorySecurity.summary -ceq 'Summary: scanned' -and -not $payload.Contains($sentinel)) "The reviewer lost a $($case.status) scan or received raw scanner output."
+    }
+    & $scan ''
+    Write-FactoryJsonAtomic $Context.configPath $config
+    Write-GoogleFixtureState $Context $state
+    $payload = (Get-FactoryReviewEvidence $Context $config $checked).payload
+    $seen = $payload | ConvertFrom-Json -DateKind String
+    Assert-GooglePilot ($seen.factorySecurity.status -eq 'skipped' -and $seen.factorySecurity.scope -eq 'current' -and
+        @($seen.workerTests).Count -eq 1 -and $seen.workerTests[0].command -ceq $unit.command -and
+        @($seen.workerSecurityClaims).Count -eq 1 -and $seen.workerSecurityClaims[0].status -ceq 'passed' -and
+        $seen.workerSecurityClaims[0].command -ceq 'security-check.ps1' -and -not $payload.Contains('claimed-pass-text')) 'Review evidence presented a skipped security check as passed.'
     $good = [ordered]@{
         commit = $commit; verdict = 'approved'; summary = 'Synthetic independent review.'; riskNotes = @()
         humanCall = @{ required = $true; reason = 'A human decision is required.'; categories = @('uncertain')

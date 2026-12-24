@@ -82,7 +82,8 @@ try {
     $clean = [IO.File]::ReadAllText($envFile)
     Assert-Quality ($clean -notmatch 'erase|more' -and $clean -match 'APP_KEY=keep' -and $clean -match 'DB_PASSWORD=db-keep' -and $clean -match 'OTHER=keep') 'Environment sanitizing lost DB/APP_KEY or retained a secret.'
     $security = Invoke-FactorySecurityCheck $config $repository $repository
-    Assert-Quality ($security.summary -eq 'command not present yet') 'Missing composer security was not skipped.'
+    Assert-Quality ($security.status -eq 'skipped' -and $security.reason -eq 'command-not-present' -and
+        $security.exitCode -eq 0 -and $security.summary -eq 'command not present yet') 'Missing composer security was not skipped.'
     [IO.File]::WriteAllText((Join-Path $repository 'composer.json'), '{"scripts":{"security":"fixture"}}')
     $config.repos.exampleapp.securityCommand = "Write-Output 'raw credential: never-relay'; Write-Output 'Summary: clean'; exit 0"
     $security = Invoke-FactorySecurityCheck $config $repository $repository
@@ -94,8 +95,11 @@ try {
     $security = Invoke-FactorySecurityCheck $config $repository $repository
     Assert-Quality ($security.summary -eq 'Summary: [REDACTED]') 'A known credential leaked through a scanner summary.'
     $config.repo = 'example-profiles'
-    Assert-Quality ((Invoke-FactorySecurityCheck $config $repository $repository).summary -eq 'not configured for this repo') 'Unconfigured security was not skipped.'
+    $security = Invoke-FactorySecurityCheck $config $repository $repository
+    Assert-Quality ($security.status -eq 'skipped' -and $security.reason -eq 'not-configured' -and
+        $security.summary -eq 'not configured for this repo') 'Unconfigured security was not skipped.'
     $config.repo = 'exampleapp'
+    & (Join-Path $PSScriptRoot 'security-outcome-cases.ps1') -PluginRoot $PluginRoot -Root $root
 
     $global:QualityremoteValue = [string]$config.asana.fields.taken; $global:QualityreadBackTaken = $true
     $global:Qualityposts = New-Object Collections.Generic.List[string]; $global:Qualitycomments = @(); $global:QualityfixtureTasks = @(); $global:QualityfixtureStories = @{}

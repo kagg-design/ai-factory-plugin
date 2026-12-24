@@ -171,9 +171,15 @@ function Invoke-GoogleWorkerChecks {
 
 function Invoke-GoogleWorkerSecurityCheck {
     param($Context, $Task)
-    $security = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile','-File',(Join-Path $PSScriptRoot 'security-check.ps1'),'-Repository',$Context.repositoryRoot,'-TaskId',$Task.id) -TimeoutSeconds 600 -KillProcessTreeOnTimeout
+    $security = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile','-File',(Join-Path $PSScriptRoot 'security-check.ps1'),'-Repository',$Context.repositoryRoot,'-TaskId',$Task.id,'-Json') -TimeoutSeconds 600 -KillProcessTreeOnTimeout
     if ($security.exitCode -ne 0) { throw 'Google worker: security check failed.' }
-    if ($security.stdout -notmatch 'Security: not configured') {
-        [ordered]@{command='security-check.ps1';status='passed';summary=([string]$security.stdout -split '\r?\n' | Where-Object { $_ -like 'Security:*' }) -join ' '}
-    }
+    # Read the saved outcome, never the wording: a skip also exits with zero.
+    $outcome = $null
+    try {
+        $line = @([string]$security.stdout -split '\r?\n' | Where-Object { $_.Trim() })[-1]
+        $outcome = ($line | ConvertFrom-Json -DateKind String).security
+    } catch { $outcome = $null }
+    $status = [string](Get-FactoryNestedValue $outcome 'status')
+    if ($status -cnotin @('passed','skipped')) { throw 'Google worker: invalid security check outcome.' }
+    [ordered]@{command='security-check.ps1';status=$status;summary="Security: $($outcome.summary)"}
 }

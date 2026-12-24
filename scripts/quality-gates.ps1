@@ -36,7 +36,7 @@ function Invoke-FactorySecurityCheck {
     $repo = Get-FactoryOwnRepo -Config $Config -Repository $Repository
     $profile = Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $Config -Name 'repos') -Name $repo
     $command = [string](Get-FactoryNestedValue -Target $profile -Name 'securityCommand' -Default '')
-    if (-not $command) { return [pscustomobject]@{ status = 'skipped'; summary = 'not configured for this repo'; exitCode = 0 } }
+    if (-not $command) { return [pscustomobject]@{ status = 'skipped'; reason = 'not-configured'; summary = 'not configured for this repo'; exitCode = 0 } }
     $presentWhen = [string](Get-FactoryNestedValue -Target $profile -Name 'securityPresentWhen' -Default '')
     if ($presentWhen) {
         if ($presentWhen -ne 'composer.json has scripts.security') { throw 'Unsupported securityPresentWhen condition.' }
@@ -46,7 +46,7 @@ function Invoke-FactorySecurityCheck {
             $composer = Read-FactoryJson -Path $composerPath
             $present = $null -ne (Get-FactoryNestedValue -Target (Get-FactoryNestedValue -Target $composer -Name 'scripts') -Name 'security')
         }
-        if (-not $present) { return [pscustomobject]@{ status = 'skipped'; summary = 'command not present yet'; exitCode = 0 } }
+        if (-not $present) { return [pscustomobject]@{ status = 'skipped'; reason = 'command-not-present'; summary = 'command not present yet'; exitCode = 0 } }
     }
     if ($command.Length -gt 4096 -or $command -match '[\r\n]') { throw 'Invalid security command in repository config.' }
     $run = Invoke-FactoryNativeProcess -Command 'pwsh' -Arguments @('-NoProfile', '-Command', ($command + '; if (-not $?) { exit 1 }; exit $LASTEXITCODE')) -WorkingDirectory $Worktree
@@ -63,7 +63,35 @@ function Invoke-FactorySecurityCheck {
             if ($secret) { $summary = $summary.Replace($secret, '[REDACTED]') }
         }
     }
-    return [pscustomobject]@{ status = $(if ($run.exitCode -eq 0) { 'passed' } else { 'failed' }); summary = $summary; exitCode = [int]$run.exitCode }
+    $passed = $run.exitCode -eq 0
+    return [pscustomobject]@{
+        status = $(if ($passed) { 'passed' } else { 'failed' }); reason = $(if ($passed) { 'scan-passed' } else { 'scan-failed' })
+        summary = $summary; exitCode = [int]$run.exitCode
+    }
+}
+
+function Invoke-FactoryTaskSecurityCheck {
+    param($Context, $Config, $Task)
+
+    # Tie the outcome to HEAD only when the checkout was clean at that commit
+    # both before and after the scan. Anything else is saved as unbound and
+    # cannot certify a result. Explicit options keep the repository's own Git
+    # configuration from hiding changes.
+    $worktree = [string]$Task.worktree
+    $readCleanHead = {
+        $changes = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
+        if ($changes.exitCode -ne 0 -or ([string]$changes.stdout).Trim()) { return }
+        $read = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, 'rev-parse', '--verify', 'HEAD')
+        if ($read.exitCode -eq 0) { ([string]$read.stdout).Trim() }
+    }
+    $head = [string](& $readCleanHead)
+    $security = Invoke-FactorySecurityCheck -Config $Config -Repository ([string]$Context.repositoryRoot) -Worktree $worktree
+    if ($head -and [string](& $readCleanHead) -cne $head) { $head = '' }
+    Set-FactoryProperty $security 'commit' $head
+    Set-FactoryProperty $security 'attempt' ([int](Get-FactoryNestedValue $Task 'attempts' 0))
+    Set-FactoryProperty $security 'checkedAt' (Get-FactoryUtcTimestamp)
+    Save-FactoryGateProperty -Context $Context -Task $Task -Name 'security' -Value $security
+    return $security
 }
 
 function Test-FactoryMergeGate {
@@ -126,7 +154,15 @@ function Save-FactoryGateProperty {
         $state = Read-FactoryJson -Path $Context.statePath
         $current = Get-FactoryTask -State $state -TaskId ([string]$Task.id)
         if ([string]$current.commit -ne [string]$Task.commit -or
+            [int](Get-FactoryNestedValue $current 'attempts' 0) -ne [int](Get-FactoryNestedValue $Task 'attempts' 0) -or
             [string](Get-FactoryNestedValue $current 'runId') -ne [string](Get-FactoryNestedValue $Task 'runId')) { throw 'Task changed while checking its quality gate.' }
+        # Read the earlier record under the lock: another scan may have saved it
+        # since this one started. The commit can still contain a failed finding
+        # that uncommitted changes hid, so an unbound record keeps it open.
+        if ($Name -eq 'security' -and -not (Get-FactoryNestedValue $Value 'commit') -and
+            (Test-FactorySecurityFailureOpen (Get-FactoryNestedValue $current 'security'))) {
+            Set-FactoryProperty $Value 'unresolvedFailure' $true
+        }
         Set-FactoryProperty -Target $current -Name $Name -Value $Value
         Write-FactoryJsonAtomic -Path $Context.statePath -Value $state
     } finally { Exit-FactoryMutex -Mutex $lock }

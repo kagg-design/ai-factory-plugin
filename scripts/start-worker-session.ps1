@@ -487,7 +487,9 @@ $asanaInstruction
 
 $checkInstruction A nonzero
 security check is a failing test: fix it within scope or report failed with its
-summary. Relay only Security:/Summary:/[security-summary] lines. Never add a
+summary. Exit code zero also covers a skip: report skipped, not passed, for
+"not configured for this repo" or "command not present yet".
+Relay only Security:/Summary:/[security-summary] lines. Never add a
 baseline or suppress a finding yourself; ask QUESTION (factory) and wait.
 Complete synchronization before FACTORY_RESULT. Resolve HEAD
 again for its commit. Any later history change requires a new FACTORY_RESULT.

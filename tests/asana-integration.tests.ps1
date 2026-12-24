@@ -355,6 +355,7 @@ try {
             $global:FactoryAsanaAnswerTest.factoryValue = [string]$payload.data.custom_fields.$field
             return [pscustomobject]@{ data = [pscustomobject]@{} }
         }
+        if ($requestPath -eq '/api/1.0/sections/42/addTask' -and $Method -eq 'POST') { return [pscustomobject]@{ data = [pscustomobject]@{} } }
         throw "Unexpected isolated Asana request: $Method $requestPath"
     }
     $firstAnswer = @(& (Join-Path $PluginRoot 'factory.ps1') answer '123' --text 'A' -Repository $answerRepo -NoReconcile)
@@ -372,6 +373,33 @@ try {
     $resumedState = Read-FactoryJson -Path $answerContext.statePath
     Assert-AsanaIntegration ($resumedState.tasks[0].status -eq 'queued' -and $null -eq $resumedState.tasks[0].asanaQuestion -and
         (Test-Path -LiteralPath (Join-Path $answerWorktree 'FACTORY-DECISIONS.md'))) 'Asana sync could not resume a worker with a blocked FACTORY_RESULT.'
+
+    # DONE reports the recorded scan. A worker's claimed pass is not listed.
+    $answerConfig.asana.fields.done = '33'; $answerConfig.asana.fields.resolution = '36'; $answerConfig.asana.fields.resolutionFixed = '37'
+    $answerConfig.asana.sections.done = '42'
+    Write-FactoryJsonAtomic -Path $answerContext.configPath -Value $answerConfig
+    foreach ($case in @(
+        @{ status = 'skipped'; summary = 'not configured for this repo'; commit = 'a' * 40; expected = 'Security: skipped - not configured for this repo (commit aaaaaaaa, attempt 1)' }
+        @{ status = 'passed'; summary = 'Summary: clean'; commit = 'c' * 40; expected = "Security: stale - the 'passed' result for commit cccccccc, attempt 1 does not cover the current commit and attempt" }
+    )) {
+        $global:FactoryAsanaAnswerTest.comments.Clear()
+        $answerMutex = Enter-FactoryMutex -ProjectKey ([string]$answerContext.projectKey)
+        try {
+            $doneState = Read-FactoryJson -Path $answerContext.statePath
+            $doneState.tasks = @([pscustomobject]@{
+                id = '123'; title = 'Asana done'; status = 'done'; asanaMode = $true; asanaSyncedState = ''; attempts = 1; commit = 'a' * 40
+                security = [pscustomobject]@{ status = $case.status; summary = $case.summary; exitCode = 0; commit = $case.commit; attempt = 1 }
+                workerResult = [pscustomobject]@{ commit = 'a' * 40; tests = @(
+                    [pscustomobject]@{ name = 'Unit'; command = 'phpunit'; status = 'passed' }
+                    [pscustomobject]@{ name = 'Claimed scan'; command = 'security-check.ps1'; status = 'passed' }) }
+            })
+            Write-FactoryJsonAtomic -Path $answerContext.statePath -Value $doneState
+        } finally { Exit-FactoryMutex -Mutex $answerMutex }
+        $null = & (Join-Path $PluginRoot 'scripts\asana-sync.ps1') -Repository $answerRepo
+        $done = [string]$global:FactoryAsanaAnswerTest.comments[0].text
+        Assert-AsanaIntegration ($global:FactoryAsanaAnswerTest.comments.Count -eq 1 -and $done.Contains("Tests: Unit: passed`n$($case.expected)`n") -and
+            -not $done.Contains('Claimed scan')) "DONE misreported the security check: $done"
+    }
 } finally {
     $env:CLAUDE_FACTORY_HOME = $previousFactoryHome
     [Environment]::SetEnvironmentVariable('FACTORY_ASANA_TEST_TOKEN', $previousTestToken)

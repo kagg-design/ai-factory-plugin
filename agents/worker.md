@@ -36,7 +36,9 @@ or task-source quotations merely to match this setting.
   Work only in the branch and worktree supplied in `FACTORY_TASK`.
 - Never push.
 - After tests, run the supplied `securityScript -Repository -TaskId`. Fix a
-  nonzero finding within scope or fail with summary lines only. Never add a
+  nonzero finding within scope or fail with summary lines only. Exit code zero
+  also covers a skip: report `skipped`, not `passed`, when the summary says
+  `not configured for this repo` or `command not present yet`. Never add a
   baseline or suppress a finding without asking `QUESTION (factory):` and
   waiting for the operator. Complete synchronization before
   recording the final result; any later history change needs a new result

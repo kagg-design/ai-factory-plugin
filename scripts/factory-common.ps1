@@ -623,6 +623,138 @@ function Test-FactoryTaskHasValidatedResult {
     )
 }
 
+function Test-FactorySecurityCheckCommand {
+    param([AllowEmptyString()][string]$Command)
+
+    # The whole row must be one invocation of the native script. A compound
+    # command, a prose label, a linter or test that takes the script as an
+    # argument, and another project's scanner keep their own result.
+    $text = $Command.Trim()
+    $value = '(?:"[^"]*"|''[^'']*''|[^\s"'';|&]+)'
+    $launcher = '(?:&\s*)?(?:"[^"]*[\\/](?:pwsh|powershell)(?:\.exe)?"|(?:[^\s"'';|&]*[\\/])?(?:pwsh|powershell)(?:\.exe)?)' +
+        "(?:\s+-(?:nop[a-z]*|nol[a-z]*|noni[a-z]*|noe[a-z]*|sta|mta|f|file)|\s+-(?:ex[a-z]*|ep|w[a-z]*)\s+$value)*"
+    # Entering a directory runs no check. A quoted -Command holds the real row.
+    for ($depth = 0; $depth -lt 3; $depth++) {
+        $text = $text -replace "(?i)^(?:cd|Set-Location)\s+$value\s*(?:&&|;)\s*", ''
+        if ($text -notmatch "(?is)^$launcher\s+-c(?:ommand)?\s+(?:`"(?<inner>(?:\\`"|[^`"])*)`"|'(?<inner>[^']*)')$") { break }
+        $text = $Matches['inner'].Replace('\"', '"').Trim()
+    }
+    $root = '(?:[a-z]:[\\/]|[\\/]|~[\\/]|(?:\.\.[\\/])+|\$\{?[\w:]+\}?[\\/]|%\w+%[\\/])'
+    $tail = 'scripts[\\/]security-check\.ps1'
+    # An unquoted path may contain spaces, but not another script or option.
+    $spaced = "[a-z]:[\\/](?:(?!\s-|\s\.{1,2}[\\/]|\.(?:ps1|psm1|cmd|bat|exe|sh|php|phar|js|py)\s)[^`"';|&:<>\r\n])*?(?<=[\\/])$tail"
+    $path = "(?:`"(?<path>(?:$root(?:[^`"]*[\\/])?|\.[\\/])?$tail)`"|'(?<path>(?:$root(?:[^']*[\\/])?|\.[\\/])?$tail)'|" +
+        "(?<path>(?:$root(?:[^\s`"';|&]*[\\/])?|\.[\\/])?$tail|$spaced)|[`"']?(?:\.[\\/])?security-check\.ps1[`"']?|\`$?\{?securityScript\}?)"
+    $arguments = '(?<arguments>(?:\s+(?:"[^"]*"|''[^'']*''|\([^()]*\)|[^\s"'';|&()<>]+))*)(?:\s+2>&1)?'
+    if ($text -notmatch "(?is)^(?:$launcher(?:\s+-c(?:ommand)?)?\s+)?(?:&\s*|\.\s+)?$path$arguments$") { return $false }
+    $script = [string]$Matches['path']
+    $given = [string]$Matches['arguments']
+    if ($script -notmatch "(?i)^$root") { return $true }
+    # A path outside the checkout is Factory's own script, or carries the
+    # parameters that only Factory's script requires.
+    return $script.Replace('\', '/') -eq (Join-Path $PSScriptRoot 'security-check.ps1').Replace('\', '/') -or
+        $given -match '(?i)(?:^|\s)-(?:Repository|TaskId)\b'
+}
+
+function Test-FactorySecurityCheckMention {
+    param($Row)
+
+    # Wider than the claim rule on purpose. A wrapped, piped or quoted run of
+    # the native script proves nothing by its exit code, so any row that names
+    # the script earns no pass. This can only cost a pass, never hide a failure.
+    return @('command', 'name' | Where-Object {
+        [string](Get-FactoryNestedValue $Row $_) -match 'security-check\.ps1|securityScript'
+    }).Count -gt 0
+}
+
+function Test-FactorySecurityFailureOpen {
+    param($Record)
+
+    return [string](Get-FactoryNestedValue $Record 'status') -ceq 'failed' -or
+        [bool](Get-FactoryNestedValue $Record 'unresolvedFailure' $false)
+}
+
+function Get-FactorySecurityOutcome {
+    param($Task, [string]$Commit = '')
+
+    # Only Factory writes task.security. Its status counts as evidence for the
+    # delivered result when both the checked commit and the attempt match.
+    # -Commit names a candidate that is not recorded as the task commit yet.
+    $record = Get-FactoryNestedValue $Task 'security'
+    $status = [string](Get-FactoryNestedValue $record 'status')
+    if ($status -cnotin @('passed','failed','skipped')) { $status = 'not-recorded' }
+    $summary = [string](Get-FactoryNestedValue $record 'summary')
+    $checkedCommit = [string](Get-FactoryNestedValue $record 'commit')
+    $attempt = Get-FactoryNestedValue $record 'attempt'
+    $reason = [string](Get-FactoryNestedValue $record 'reason')
+    if (-not $reason -and $status -eq 'skipped') {
+        $reason = switch ($summary) {
+            'not configured for this repo' { 'not-configured' }
+            'command not present yet' { 'command-not-present' }
+        }
+    }
+    $taskCommit = if ($Commit) { $Commit } else { [string](Get-FactoryNestedValue $Task 'commit') }
+    $scope = if ($status -eq 'not-recorded') { 'missing' }
+        elseif (-not $checkedCommit -or $null -eq $attempt) { 'unbound' }
+        elseif ([int]$attempt -ne [int](Get-FactoryNestedValue $Task 'attempts' 0)) { 'stale' }
+        elseif ($checkedCommit -ceq $taskCommit) { 'current' }
+        elseif (-not $taskCommit -or (-not $Commit -and (Get-FactoryNestedValue $Task 'reworkRequestedAt') -and
+            [string](Get-FactoryNestedValue $Task 'status') -ne 'queued')) { 'pending' }
+        else { 'stale' }
+    return [pscustomobject][ordered]@{
+        status = $status; reason = [string]$reason; summary = $summary; scope = $scope; commit = $checkedCommit; attempt = $attempt
+        unresolvedFailure = Test-FactorySecurityFailureOpen $record
+    }
+}
+
+function Format-FactorySecurityOutcome {
+    param([Parameter(Mandatory = $true)]$Outcome)
+
+    if ($Outcome.scope -eq 'missing') { return 'not recorded (no Factory security check for this task)' }
+    $target = if ($Outcome.commit) { "commit $($Outcome.commit.Substring(0, [Math]::Min(8, $Outcome.commit.Length))), attempt $($Outcome.attempt)" }
+    switch ($Outcome.scope) {
+        'current' { return "$($Outcome.status) - $($Outcome.summary) ($target)" }
+        'pending' { return "$($Outcome.status) - $($Outcome.summary) ($target; worker result not accepted yet)" }
+        'stale' { return "stale - the '$($Outcome.status)' result for $target does not cover the current commit and attempt" }
+        default {
+            $open = if ($Outcome.unresolvedFailure -and $Outcome.status -ne 'failed') { '; an earlier failed scan is not cleared' }
+            return "$($Outcome.status) - $($Outcome.summary) (unbound record: not tied to an exact commit and attempt$open)"
+        }
+    }
+}
+
+function Get-FactoryCheckEvidence {
+    param($Task, [object[]]$Tests = @(), [string]$Commit = '')
+
+    # A worker's row for the native script is a claim. Count the recorded
+    # Factory outcome in its place, so exit zero from a skip is never a pass.
+    # A failed row always stays a failed check, whatever Factory recorded:
+    # recognizing a claim can take away a pass but never hide a failure.
+    # Reconciliation accepts any status text, so an unknown or empty one fails.
+    $rows = @($Tests | Where-Object { $null -ne $_ })
+    $isFailed = { param($Row) [string](Get-FactoryNestedValue $Row 'status') -notin @('passed', 'skipped') }
+    $claims = @($rows | Where-Object { Test-FactorySecurityCheckCommand ([string](Get-FactoryNestedValue $_ 'command')) })
+    $checks = @($rows | Where-Object {
+        (& $isFailed $_) -or
+        -not (Test-FactorySecurityCheckCommand ([string](Get-FactoryNestedValue $_ 'command')))
+    })
+    $security = Get-FactorySecurityOutcome $Task -Commit $Commit
+    $workerPassed = @($checks | Where-Object {
+        [string](Get-FactoryNestedValue $_ 'status') -eq 'passed' -and -not (Test-FactorySecurityCheckMention $_)
+    }).Count
+    return [pscustomobject]@{
+        security = $security
+        checks = $checks
+        securityClaims = $claims
+        # A failure stays in force until a newer scan of a clean commit replaces
+        # the record. A later commit or attempt makes it stale, not fixed.
+        securityFailed = $security.unresolvedFailure
+        failed = @($checks | Where-Object { & $isFailed $_ }).Count
+        workerPassed = $workerPassed
+        passed = $workerPassed + [int]($security.scope -eq 'current' -and $security.status -eq 'passed')
+    }
+}
+
 function Test-FactoryTaskHasCurrentWorkerResult {
     param([Parameter(Mandatory = $true)]$Task)
 
@@ -3201,10 +3333,11 @@ function Get-FactoryDirectApprovalReadiness {
         $blockers.Add("the validated worker result does not match commit '$commit'")
     }
 
-    $workerTests = @(Get-FactoryNestedValue -Target $workerResult -Name "tests" -Default @())
-    if (@($workerTests | Where-Object { [string]$_.status -eq "failed" }).Count -gt 0) {
+    $evidence = Get-FactoryCheckEvidence -Task $Task -Tests @(Get-FactoryNestedValue -Target $workerResult -Name "tests" -Default @())
+    if ($evidence.securityFailed) { $blockers.Add("the last Factory security check failed; commit the fix and run it again in the clean worktree") }
+    if ($evidence.failed -gt 0) {
         $blockers.Add("the worker result contains failed checks")
-    } elseif (@($workerTests | Where-Object { [string]$_.status -eq "passed" }).Count -eq 0) {
+    } elseif ($evidence.passed -eq 0) {
         $blockers.Add("the worker result contains no passed checks")
     }
 

@@ -174,6 +174,42 @@ if /I "%3"=="fetch" (
     Assert-ReviewLock ($reviewProcess.ExitCode -ne 0 -and $staleError -match 'changed during review validation') 'A stale review overwrote a concurrent task change.'
     Assert-ReviewLock (Test-Path -LiteralPath $reviewPath) 'A rejected stale review removed its retry input.'
     Assert-ReviewLock ((Read-FactoryJson $context.statePath).tasks[0].status -eq 'held') 'A rejected stale review changed task status.'
+    # Operator-direct approval applies the same evidence rules as readiness.
+    # The remote is this disposable repository, so fetch stays local.
+    & $realGit -C $repository remote add origin $repository
+    $config.integrationTestCommands = @('git diff --check')
+    Write-FactoryJsonAtomic $context.configPath $config
+    $row = { param($Command, $Status) [pscustomobject]@{ command = $Command; status = $Status; summary = 'fixture' } }
+    $native = & $row 'security-check.ps1' 'passed'
+    $unit = & $row 'phpunit tests/SecurityTest.php' 'passed'
+    $compound = & $row 'composer test && pwsh -File scripts/security-check.ps1 -TaskId x' 'failed'
+    foreach ($case in @(
+        @{ scan = 'failed'; at = $commit; tests = @($native, $unit); error = 'refuses a failed Factory security check' }
+        @{ scan = 'failed'; at = 'c' * 40; tests = @($unit); error = 'refuses a failed Factory security check' }
+        @{ scan = 'passed'; at = $commit; tests = @($unit, $compound); error = 'worker result with failed tests' }
+        @{ scan = 'skipped'; at = $commit; tests = @($native); error = 'requires at least one passed worker check' }
+        @{ scan = 'skipped'; at = $commit; tests = @($native, $unit); error = '' }
+    )) {
+        $mutex = Enter-FactoryMutex $context.projectKey
+        try {
+            $state = Read-FactoryJson $context.statePath
+            $direct = $state.tasks[0]
+            $direct.status = 'awaiting-review'; $direct.review = $null; $direct.approval = $null
+            Set-FactoryProperty $direct 'attempts' 1
+            Set-FactoryProperty $direct.workerResult 'tests' $case.tests
+            Set-FactoryProperty $direct 'security' ([pscustomobject]@{ status = $case.scan; summary = 'fixture'; exitCode = 0; commit = $case.at; attempt = 1 })
+            Write-FactoryJsonAtomic $context.statePath $state
+        } finally { Exit-FactoryMutex $mutex }
+        Write-FactoryJsonAtomic $reviewPath ([pscustomobject]@{ commit = $commit; verdict = 'approved'; summary = 'Direct fixture approval.' })
+        $run = Invoke-FactoryNativeProcess pwsh @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/record-review.ps1'),
+            '-Repository', $repository, '-TaskId', 'review-lock', '-ReviewPath', $reviewPath, '-Mode', 'operator-direct') -Environment @{ NO_COLOR = '1'; COLUMNS = '300' }
+        $saved = (Read-FactoryJson $context.statePath).tasks[0].review
+        if ($case.error) {
+            Assert-ReviewLock ($run.exitCode -ne 0 -and $run.output.Contains($case.error) -and $null -eq $saved) "Direct approval ignored a $($case.scan) scan: $($run.output)"
+        } else {
+            Assert-ReviewLock ($run.exitCode -eq 0 -and $saved.mode -eq 'operator-direct' -and $saved.verdict -eq 'approved') "An optional skip blocked direct approval: $($run.output)"
+        }
+    }
     Write-Host 'record-review releases the state lock during fetch and rejects stale review state.'
 } finally {
     if ($null -ne $reviewProcess) {

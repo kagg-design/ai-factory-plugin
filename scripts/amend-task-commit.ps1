@@ -85,7 +85,9 @@ try {
         if ([string]$current.status -notin @('starting', 'planning', 'running') -or
             -not (Test-FactorySamePath -Left ([string]$current.worktree) -Right $worktree) -or
             [string](Get-FactoryNestedValue $current 'runId') -ne [string](Get-FactoryNestedValue $task 'runId')) { throw 'Task changed while amending; the retained checkout requires inspection.' }
-        foreach ($field in @('commit', 'workerResult', 'review', 'approval', 'mergeGate', 'security')) { Set-FactoryProperty -Target $current -Name $field -Value $null }
+        foreach ($field in @('commit', 'workerResult', 'review', 'approval', 'mergeGate')) { Set-FactoryProperty -Target $current -Name $field -Value $null }
+        # Amending proves no fix. Only a new scan may clear a failed one.
+        if (-not (Test-FactorySecurityFailureOpen (Get-FactoryNestedValue $current 'security'))) { Set-FactoryProperty $current 'security' $null }
         Set-FactoryProperty -Target $current -Name 'resultInvalidatedAt' -Value (Get-FactoryUtcTimestamp)
         Write-FactoryJsonAtomic -Path $context.statePath -Value $state
     } finally { Exit-FactoryMutex -Mutex $stateMutex }

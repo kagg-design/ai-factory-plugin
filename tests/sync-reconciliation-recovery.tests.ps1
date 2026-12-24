@@ -341,7 +341,24 @@ try {
             $null = New-RecoveryCommit $worktree 'Update help'
             Set-Content -LiteralPath (Join-Path $worktree 'accepted.txt') -Value (1..30)
             $replayed = New-RecoveryCommit $worktree 'Accepted before the size gate'
+
+            # A pass recorded before the sync does not certify the new HEAD,
+            # and a failure recorded on the new HEAD stops finalize.
+            $task = $state.tasks[0]
+            $scan = [pscustomobject]@{ status = 'passed'; reason = 'scan-passed'; summary = 'Summary: clean'; exitCode = 0
+                commit = $task.commit; attempt = [int](Get-FactoryNestedValue $task 'attempts' 0) }
+            Set-FactoryProperty $task 'security' $scan
+            Save-RecoveryState
+            $skipped = @([pscustomobject]@{ command = 'fixture check'; status = 'skipped'; summary = 'Deferred.' })
+            Write-FactoryJsonAtomic $reportPath @{ tests = $skipped }
+            Invoke-RecoveryScript 'sync-task.ps1' $finalize -ExpectedError 'requires at least one passed check'
+            $scan.commit = $replayed; $scan.status = 'failed'
+            Save-RecoveryState
             Write-FactoryJsonAtomic $reportPath @{ tests = $tests }
+            Invoke-RecoveryScript 'sync-task.ps1' $finalize -ExpectedError 'the Factory security check failed'
+            $scan.status = 'passed'
+            Save-RecoveryState
+            Write-FactoryJsonAtomic $reportPath @{ tests = $skipped }
             $result = Invoke-RecoveryScript 'sync-task.ps1' $finalize
             if ($result.commit -ne $replayed) { throw 'Finalize did not retain the replay resolved with the previously accepted content.' }
         }

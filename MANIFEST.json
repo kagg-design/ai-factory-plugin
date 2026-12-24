@@ -179,6 +179,7 @@
     "tests/google-worker-rebase.tests.ps1",
     "tests/google-worker-sync.tests.ps1",
     "tests/reviewer-cases.ps1",
+    "tests/security-outcome-cases.ps1",
     "tests/FakeClaude.cs",
     "tests/FakeGh.cs",
     "tests/FakePsql.cs",
