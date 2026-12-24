@@ -689,6 +689,39 @@ function Test-FactoryToolInterruptionWait {
         $wait.sessionId -ceq (Get-FactoryNestedValue $session 'sessionId')
 }
 
+function Get-FactoryAnswerBlocker {
+    # Status previews the same checks that answer-task repeats under the project mutex.
+    param($Task, [switch]$LocalCli, [switch]$SameQueuedAnswer)
+
+    $status = [string](Get-FactoryNestedValue $Task 'status')
+    $question = Get-FactoryNestedValue $Task 'asanaQuestion'
+    $waiting = $status -in @('blocked', 'held', 'awaiting-input')
+    if ($LocalCli) {
+        if ($null -ne $question -or (-not $waiting -and -not $SameQueuedAnswer)) {
+            return "Task '$($Task.id)' is not waiting for a local answer."
+        }
+        if (Test-FactoryToolInterruptionWait $Task) {
+            return "Continue the interrupted session with factory chat $($Task.id)."
+        }
+    }
+
+    $commit = [string](Get-FactoryNestedValue $Task 'commit')
+    $result = Get-FactoryNestedValue $Task 'workerResult'
+    $isActiveRework = (Get-FactoryNestedValue $Task 'reworkRequestedAt') -and
+        $status -in @('queued', 'starting', 'planning', 'running', 'awaiting-input', 'blocked', 'failed', 'held')
+    # A blocked result has no validated deliverable. Allow replay while the answer is queued.
+    $resumableBlockedResult = -not $commit -and (Get-FactoryNestedValue $result 'status') -eq 'blocked' -and
+        ($waiting -or ($status -eq 'queued' -and $null -eq $question))
+    if (($commit -or $null -ne $result) -and -not $isActiveRework -and -not $resumableBlockedResult) {
+        return "Task '$($Task.id)' already has a validated result or commit."
+    }
+    $worktree = [string](Get-FactoryNestedValue $Task 'worktree')
+    if (-not $worktree -or -not (Test-Path -LiteralPath $worktree -PathType Container)) {
+        return "Task '$($Task.id)' has no usable retained worktree."
+    }
+    return ''
+}
+
 function Resume-FactoryTaskFromInSessionReply {
     # Caller owns the project state mutex. Only a detector-created wait can
     # end on runtime evidence alone. A working row is never operator input.

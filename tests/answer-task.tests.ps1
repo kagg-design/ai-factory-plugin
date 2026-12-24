@@ -24,6 +24,15 @@ function Invoke-AnswerFixture {
     ) + $ExtraArguments)
 }
 
+function Invoke-AnswerCli {
+    param([string[]]$Arguments)
+    return Invoke-FactoryNativeProcess -Command 'pwsh' -Arguments (@(
+        '-NoProfile', '-File', (Join-Path $PluginRoot 'factory.ps1')
+    ) + $Arguments + @(
+        '-Repository', $repository, '-NoReconcile', '-ClaudeCommand', 'unused-claude', '-CodexCommand', 'unused-codex'
+    ))
+}
+
 function New-AnswerFixtureTask {
     param([string]$Id, [string]$Status, [string]$ResultStatus)
     $worktree = Join-Path $fixtureRoot $Id
@@ -60,6 +69,17 @@ try {
     $asana.asanaMode = $true
     $asana.asanaQuestion = [pscustomobject]@{ channel = 'asana' }
 
+    $plan = New-AnswerFixtureTask 'plan' 'awaiting-input'
+    $plan.PSObject.Properties.Remove('asanaQuestion')
+    Set-FactoryProperty $plan 'startMode' 'interactive'
+    Set-FactoryProperty $plan 'plan' @{ questions = @('Which option?') }
+    $manual = New-AnswerFixtureTask 'manual' 'held'
+    Set-FactoryProperty $manual 'holdReason' 'held by operator'
+    $missing = New-AnswerFixtureTask 'missing' 'held'
+    $missing.worktree = $null
+    $completed = New-AnswerFixtureTask 'completed' 'awaiting-input' 'completed'
+    $running = New-AnswerFixtureTask 'running' 'running'
+
     $finishedQuestion = New-AnswerFixtureTask 'finished-rock-question' 'blocked' 'blocked'
     $finishedQuestion.backgroundSession = [pscustomobject]@{ id = 'idle-worker'; state = 'blocked'; startedAt = '2026-11-11T13:59:00Z' }
     Set-FactoryProperty $finishedQuestion 'resultRecordedAt' '2026-11-11T13:59:17Z'
@@ -74,9 +94,32 @@ try {
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
     try {
         $state = Read-FactoryJson $context.statePath
-        $state.tasks = @($blocked, $held, $awaiting, $successful, $committed, $asana)
+        $state.tasks = @($blocked, $held, $awaiting, $successful, $committed, $asana, $plan, $manual, $missing, $completed, $running)
         Write-FactoryJsonAtomic $context.statePath $state
     } finally { Exit-FactoryMutex $mutex }
+
+    $status = Invoke-AnswerCli @('status')
+    Assert-AnswerTask ($status.exitCode -eq 0 -and $status.stdout.Contains('factory answer plan --text "..."') -and
+        $status.stdout.Contains('factory answer manual --text "Continue"')) "Missing CLI answer suggestions: $($status.output)"
+    foreach ($id in @('plan', 'manual')) {
+        $text = if ($id -eq 'manual') { 'Continue' } else { 'Use option "A" & keep the plan.' }
+        foreach ($delivery in 1..2) {
+            $result = Invoke-AnswerCli @('answer', $id, '--text', $text)
+            Assert-AnswerTask ($result.exitCode -eq 0) "CLI answer $delivery for $id failed: $($result.output)"
+            $task = Get-FactoryTask (Read-FactoryJson $context.statePath) $id
+            Assert-AnswerTask ($task.status -eq 'queued' -and $task.attempts -eq 2 -and $task.attemptPrepared -and
+                $task.startMode -eq 'auto') "CLI answer $delivery for $id did not leave exactly one prepared attempt."
+            Assert-AnswerTask ([IO.File]::ReadAllText((Join-Path $task.worktree 'FACTORY-DECISIONS.md')) -ceq $text -and
+                [regex]::Matches($task.brief, 'FACTORY_DECISIONS_START').Count -eq 1) "CLI answer for $id lost text or duplicated the pointer."
+        }
+    }
+    foreach ($id in @('missing', 'completed', 'running')) {
+        Assert-AnswerTask (-not $status.stdout.Contains("factory answer $id ")) "Status recommended an unusable answer for $id."
+        $refused = Invoke-AnswerCli @('answer', $id, '--text', 'Continue')
+        Assert-AnswerTask ($refused.exitCode -ne 0 -and $refused.output.Contains("factory inspect $id")) "Expected an actionable refusal for $id, got: $($refused.output)"
+        Assert-AnswerTask ((Get-FactoryTask (Read-FactoryJson $context.statePath) $id).attempts -eq 1 -and
+            -not (Test-Path -LiteralPath (Join-Path $fixtureRoot "$id/FACTORY-DECISIONS.md"))) "Refused answer changed $id."
+    }
 
     $answered = Invoke-AnswerFixture 'blocked-local'
     Assert-AnswerTask ($answered.exitCode -eq 0) "Blocked local task could not be answered: $($answered.output)"

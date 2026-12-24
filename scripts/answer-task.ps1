@@ -8,6 +8,7 @@ param(
     [ValidateSet("auto", "interactive")][string]$Mode = "auto",
     [string]$ClaudeCommand = "",
     [string]$CodexCommand = "",
+    [switch]$FromLocalCli,
     [switch]$FromAsanaSync,
     [switch]$FromRock,
     [switch]$RockOperator,
@@ -74,8 +75,6 @@ try {
         if ([bool](Get-FactoryNestedValue $question 'requiresHuman' $false) -and -not $RockOperator) { throw 'This question requires an operator decision.' }
         if (Test-FactoryTaskHasActiveSession -Task $task) { throw 'Deferred: worker session has not closed yet.' }
     }
-    $isActiveRework = [string](Get-FactoryNestedValue -Target $task -Name "reworkRequestedAt" -Default "") -and
-        [string]$task.status -in @("queued", "starting", "planning", "running", "awaiting-input", "blocked", "failed", "held")
     $pendingAsanaQuestion = ([bool](Get-FactoryNestedValue -Target $task -Name "asanaMode" -Default $false) -or
         [string](Get-FactoryNestedValue (Get-FactoryNestedValue $task 'asanaQuestion') 'channel') -eq 'rock') -and
         $null -ne (Get-FactoryNestedValue -Target $task -Name "asanaQuestion") -and
@@ -83,22 +82,12 @@ try {
     if ($pendingAsanaQuestion -and -not $FromAsanaSync -and -not $FromRock) {
         throw "Task '$TaskId' has an Asana question. Use factory answer to post the operator's answer in Asana first."
     }
-    # A blocked worker result has no validated deliverable. A queued task may
-    # receive the same answer again while its next attempt is still pending.
-    $resumableBlockedResult = -not [string]$task.commit -and
-        [string](Get-FactoryNestedValue -Target $task.workerResult -Name "status" -Default "") -eq "blocked" -and
-        ([string]$task.status -in @("blocked", "held", "awaiting-input") -or
-            ([string]$task.status -eq "queued" -and $null -eq (Get-FactoryNestedValue $task 'asanaQuestion')))
-    if (([string]$task.commit -or $null -ne $task.workerResult) -and -not $isActiveRework -and -not $resumableBlockedResult) {
-        throw "Task '$TaskId' already has a validated result or commit."
-    }
-    $worktree = [string]$task.worktree
-    if (-not $worktree -or -not (Test-Path -LiteralPath $worktree -PathType Container)) {
-        throw "Task '$TaskId' has no usable retained worktree."
-    }
-
-    $backgroundId = if ($null -ne $task.backgroundSession) { [string]$task.backgroundSession.id } else { "" }
     $isSameQueuedAnswer = [string]$task.answerHash -eq $answerHash -and [string]$task.status -eq "queued"
+    $blocker = Get-FactoryAnswerBlocker -Task $task -LocalCli:$FromLocalCli -SameQueuedAnswer:$isSameQueuedAnswer
+    if ($blocker) { throw $blocker }
+
+    $worktree = [string]$task.worktree
+    $backgroundId = if ($null -ne $task.backgroundSession) { [string]$task.backgroundSession.id } else { "" }
     $sessionCleanup = [pscustomobject]@{
         stoppedAgentSessions = @()
         removedAgentSessions = @()

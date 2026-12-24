@@ -539,7 +539,7 @@ function Get-CliNextAction {
     $alternative = ""
     if (Test-FactoryTaskMergeGatePending -Task $Task) { return [pscustomobject]@{ Primary = "factory merge $id --yes"; Alternative = ''; Prompt = $prompt; ReviewBase = $reviewBase } }
     if ($null -ne $asanaQuestion -and $status -in @("blocked", "held", "awaiting-input")) { $alternative = "" }
-    elseif ($status -eq "awaiting-input" -and -not (Test-FactoryToolInterruptionWait $Task)) { $alternative = "$prompt answer $id --text `"...`"" }
+    elseif ($status -eq "awaiting-input" -and -not (Get-FactoryAnswerBlocker -Task $Task -LocalCli)) { $alternative = "$prompt answer $id --text `"...`"" }
     elseif ($status -eq "awaiting-review" -and -not $reviewSessionActive) {
         $review = Get-CliProperty -InputObject $Task -Name "review"
         $reviewVerdict = [string](Get-CliProperty -InputObject $review -Name "verdict")
@@ -548,7 +548,8 @@ function Get-CliNextAction {
             $alternative = "!factory go $id --direct"
         }
     }
-    elseif ($status -eq "held" -and -not $commit -and -not $isMachineHeld) { $alternative = "$prompt answer $id --text `"Continue`"" }
+    elseif ($status -eq "held" -and -not $commit -and -not $isMachineHeld -and
+        -not (Get-FactoryAnswerBlocker -Task $Task -LocalCli)) { $alternative = "$prompt answer $id --text `"Continue`"" }
     elseif ($status -eq "held" -and $commit -and $resultCommit -eq $commit) {
         $review = Get-CliProperty -InputObject $Task -Name "review"
         $reviewVerdict = [string](Get-CliProperty -InputObject $review -Name "verdict")
@@ -2213,7 +2214,7 @@ function Write-CliHelp {
             "  factory init [--dry-run]  (new project setup)",
             "  factory add <GitHub issue URL> [--auto]",
             "  factory add --file <task.json>",
-            "  factory answer <task-id> --text <answer>  (pending Asana question)",
+            "  factory answer <task-id> --text <answer>  (answer a waiting worker)",
             "  factory question [list [--json] [--all]|publish --file <record.json>|answer <record-id> --q1 yes ...|withdraw <record-id> --reason <text>]",
             "  factory go <task-id> [--direct]",
             "  factory hold <task-id>",
@@ -3213,9 +3214,20 @@ switch ($normalizedCommand) {
             . (Join-Path $PSScriptRoot 'rock-common.ps1')
             $null = & (Join-Path $PSScriptRoot 'answer-task.ps1') -Repository ([string]$context.repositoryRoot) -TaskId $Target -Text ([string]$remainingValues[1]) -FromRock -RockOperator -RockId ([string]$question.rockId) -RockQuestionId ([string]$question.storyGid) -RockActionId "operator:$([Guid]::NewGuid().ToString('N'))"
             Write-Output 'Operator answer saved locally; worker queued. GO requires its own approval; automatic GO retains any requested merge gate.'
-        } else {
+        } elseif ($null -ne $question) {
             & (Join-Path $PSScriptRoot 'asana-terminal-answer.ps1') -Repository ([string]$context.repositoryRoot) `
                 -TaskId $Target -Answer ([string]$remainingValues[1])
+        } else {
+            try {
+                $answer = & (Join-Path $PSScriptRoot 'answer-task.ps1') -Repository ([string]$context.repositoryRoot) `
+                    -TaskId $Target -Text ([string]$remainingValues[1]) -Mode auto -FromLocalCli -ExpectedAttempt ([int]$task.attempts) `
+                    -ClaudeCommand $ClaudeCommand -CodexCommand $CodexCommand | ConvertFrom-Json -DateKind String
+            } catch {
+                throw "$($_.Exception.Message) Use factory inspect $Target."
+            }
+            if ($answer.idempotent) { Write-Output "Answer already recorded for $Target. The worker is queued." }
+            else { Write-Output "Answer saved locally for $Target. The worker is queued." }
+            if ($answer.agentSessionWarning) { Write-Warning $answer.agentSessionWarning }
         }
     }
     "go" {
