@@ -181,13 +181,22 @@ try {
         @{ name = 'PATH=a:a:'; hook = 'npm run prepush'; package = & $lines 'a:' 62 'PATH='; unknown = 'it changes PATH' }
         @{ name = 'PATH=vendor/bin:vendor/bin:'; hook = 'npm run prepush'; package = & $lines 'vendor/bin:' 62 'PATH=' }
     )
+    # A busy Windows runner took 1188 ms on 'do A='. Allow scheduling delays
+    # while still catching rescans that take tens of seconds.
+    $repeatedLimitMs = 10000
     foreach ($case in $repeated) {
         Set-HookFile $direct "#!/bin/sh`n$($case.hook)`n"
         if ($case['package']) { [IO.File]::WriteAllText((Join-Path $worker 'package.json'), (@{ scripts = @{ prepush = $case.package } } | ConvertTo-Json)) }
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $needs = Get-FactoryHookRequirements $direct $worker
-        Assert-Hook ($clock.ElapsedMilliseconds -lt 800) "Repeated text took $($clock.ElapsedMilliseconds) ms: $($case.name)"
+        $elapsedMs = $clock.ElapsedMilliseconds
+        Assert-Hook ($elapsedMs -lt $repeatedLimitMs) "Repeated text took $elapsedMs ms (limit $repeatedLimitMs ms): $($case.name)"
         Assert-Hook ((@($needs.unknown | Select-Object -Unique) -join '; ') -eq [string]$case['unknown']) "Wrong result for $($case.name): $($needs.unknown)"
+        # Check the raw count too. Deduplication above can hide a finding per PATH entry.
+        if ($case['unknown'] -eq 'it changes PATH') {
+            $assignments = $case.package.Split("`n").Length
+            Assert-Hook ($needs.unknown.Count -le $assignments) "Repeated PATH produced $($needs.unknown.Count) findings for $assignments assignments."
+        }
     }
     [IO.File]::WriteAllText((Join-Path $worker 'package.json'), $manifest)
     foreach ($size in 20, 21) {

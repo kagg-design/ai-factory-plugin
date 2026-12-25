@@ -80,6 +80,7 @@ try {
     # Deny reads before the first tick can enter. Keep the handle open across
     # multiple attempts so the reader's short retry window cannot mask the race.
     $ledgerHandle = [IO.File]::Open($context.statePath, 'Open', 'Read', 'None')
+    $release = $null
     try {
         $tickMutex.ReleaseMutex()
         $ownsTick = $false
@@ -96,7 +97,23 @@ try {
         if ($fileSkips -lt 2 -or $stdoutLog -match '"event":"tick"') {
             throw 'The scheduler did not defer and retry while the ledger was exclusively open.'
         }
-    } finally { $ledgerHandle.Dispose() }
+
+        # The orchestration fixture polls status in-process with a cached
+        # context. It must survive the same busy ledger as the daemon.
+        $release = Start-ThreadJob -ArgumentList $ledgerHandle -ScriptBlock {
+            param($Handle)
+            try { Start-Sleep -Milliseconds 1000 } finally { $Handle.Dispose() }
+        }
+        $observed = & $schedulerScript -Action status -Repository $repository -RuntimeHome $runtimeHome `
+            -ClaudeCommand 'unused-fixture-command' -ProjectContext $context | ConvertFrom-Json -DateKind String
+        Receive-Job $release -Wait -ErrorAction Stop
+        if (-not $observed.running -or $observed.pid -ne $started.scheduler.pid -or $observed.lastError) {
+            throw 'Status did not observe the original scheduler after the ledger became readable.'
+        }
+    } finally {
+        $ledgerHandle.Dispose()
+        if ($null -ne $release) { Remove-Job $release -Force }
+    }
 
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     do {

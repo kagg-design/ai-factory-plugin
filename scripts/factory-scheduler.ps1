@@ -27,14 +27,16 @@ if ($RuntimeHome) {
 # Ledger events from the scheduler loop and its children are factory actions.
 if ($Action -in @('run', 'tick')) { Set-FactoryEventActor -Actor factory }
 
-$waitForStartupState = $Action -in @('start', 'restart', 'resume', 'run')
+# Status and stop can race the daemon's ledger replacement just like startup.
+# Resident ticks keep their short read window and retry on the next tick.
+$waitForCommandState = $Action -in @('start', 'restart', 'resume', 'run', 'status', 'stop')
 if ($null -ne $ProjectContext) {
     if ($Action -ne "status" -or -not (Test-FactorySamePath -Left ([string]$ProjectContext.repositoryRoot) -Right $Repository)) {
         throw "A supplied project context is supported only for status of the matching repository."
     }
     $context = $ProjectContext
 } else {
-    $context = & (Join-Path $PSScriptRoot "project-context.ps1") -Repository $Repository -Initialize -WaitForBusyState:$waitForStartupState |
+    $context = & (Join-Path $PSScriptRoot "project-context.ps1") -Repository $Repository -Initialize -WaitForBusyState:$waitForCommandState |
         ConvertFrom-FactoryProjectContextOutput
 }
 $config = Read-FactoryJson -Path ([string]$context.configPath)
@@ -151,7 +153,9 @@ function Write-SchedulerLog {
 }
 
 function Get-SchedulerState {
-    $state = Read-FactoryJson -Path ([string]$context.statePath)
+    param([switch]$WaitForBusyState)
+
+    $state = Read-FactoryStateJson -Path ([string]$context.statePath) -WaitIfBusy:$WaitForBusyState
     if ($null -eq $state.PSObject.Properties["scheduler"]) { return $null }
     return Merge-SchedulerHeartbeat -Scheduler $state.scheduler
 }
@@ -391,7 +395,7 @@ function Touch-SchedulerLoopHeartbeatSafe {
 }
 
 function Get-SchedulerStatusResult {
-    $state = Read-FactoryStateJson -Path ([string]$context.statePath) -WaitIfBusy:$waitForStartupState
+    $state = Read-FactoryStateJson -Path ([string]$context.statePath) -WaitIfBusy:$waitForCommandState
     $scheduler = if ($null -ne $state.PSObject.Properties["scheduler"]) { Merge-SchedulerHeartbeat -Scheduler $state.scheduler } else { $null }
     $processRunning = Test-SchedulerProcess -Scheduler $scheduler
     $ownershipHeld = Test-SchedulerOwnershipHeld
@@ -1250,7 +1254,7 @@ function Stop-NativeScheduler {
 
     $current = Get-SchedulerStatusResult
     if (-not [bool]$current.running) {
-        Update-SchedulerState -WaitForBusyState:$waitForStartupState -Values @{
+        Update-SchedulerState -WaitForBusyState:$waitForCommandState -Values @{
             status = "stopped"; pid = $null; processStartTimeUtc = $null
             activity = "idle"; activityTaskId = $null; activityTaskTitle = $null
             activitySince = $null; activityHeartbeatAt = $null
@@ -1297,13 +1301,13 @@ function Restart-NativeScheduler {
 switch ($Action) {
     "status" {
         $statusResult = Get-SchedulerStatusResult
-        $savedScheduler = Get-SchedulerState
+        $savedScheduler = Get-SchedulerState -WaitForBusyState
         $savedStatus = [string](Get-CliSafeProperty -InputObject $savedScheduler -Name "status" -Default "stopped")
         $savedPid = [int](Get-CliSafeProperty -InputObject $savedScheduler -Name "pid" -Default 0)
         if (-not [bool]$statusResult.running -and $savedPid -gt 0 -and $savedStatus -ne "stopped") {
             $failure = "Recorded scheduler process is no longer running; its launcher or an external process may have terminated it."
             $failureAt = Get-FactoryUtcTimestamp
-            Update-SchedulerState -Values @{
+            Update-SchedulerState -WaitForBusyState -Values @{
                 status = "failed"
                 pid = $null
                 processStartTimeUtc = $null

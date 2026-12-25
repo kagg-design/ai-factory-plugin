@@ -1242,7 +1242,8 @@ $testRuntimeOrchestration = {
     Assert-Equal $true ([bool]$pausedRestart.scheduler.actionRequired) "Paused scheduler with queued work was not actionable in the returned object."
     Assert-Equal 1 ([int]$pausedRestart.scheduler.runnableTaskCount) "Paused scheduler status reported the wrong runnable task count."
     Assert-True ([string]$pausedRestart.scheduler.problem -match "factory resume") "Paused scheduler problem did not name the recovery command."
-    $pausedRestartTaskState = Get-FactoryTask -State (Read-FactoryJson -Path $context.statePath) -TaskId "paused-restart-task"
+    # Even a paused scheduler can replace the ledger while we observe it.
+    $pausedRestartTaskState = Get-FactoryTask -State (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy) -TaskId "paused-restart-task"
     Assert-Equal "queued" ([string]$pausedRestartTaskState.status) "Paused scheduler launched queued work."
     $pausedSchedulerCli = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $cliScriptPath scheduler status -Repository $repository -ClaudeCommand $fakeClaude | Out-String)
     Assert-True ($pausedSchedulerCli.Contains("Problem:") -and $pausedSchedulerCli.Contains("factory resume")) "Factory scheduler output rendered paused runnable work as healthy. Output: $pausedSchedulerCli"
@@ -1317,7 +1318,7 @@ $testRuntimeOrchestration = {
         $schedulerTransientDeadline = [DateTime]::UtcNow.AddSeconds(45)
         do {
             Start-Sleep -Milliseconds 100
-            $tick = (Read-FactoryJson -Path $context.statePath).scheduler
+            $tick = (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler
             $failedOnce = $tick.status -eq 'failed' -and $tick.lastError -match 'Synthetic one-shot scheduler loop failure' -and
                 $tick.lastFailureAt -and -not (Test-Path -LiteralPath $schedulerOneShotMarker)
         } while (-not $failedOnce -and [DateTime]::UtcNow -lt $schedulerTransientDeadline)
@@ -1368,7 +1369,7 @@ try {
         $initialTick = Wait-RuntimeFixture -Message 'Initial scheduler tick did not finish.' -Observe {
             $tickLog = Read-RuntimeLog $tickLogPath
             @{
-                at = [string](Get-FactoryNestedValue -Target (Read-FactoryJson -Path $context.statePath).scheduler -Name "lastTickAt" -Default "")
+                at = [string](Get-FactoryNestedValue -Target (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler -Name "lastTickAt" -Default "")
                 complete = $tickLog.Length -gt $previousTickLogLength -and $tickLog.Substring($previousTickLogLength).Contains('"event":"tick"')
             }
         } -Until { param($tick) $tick.at -ne $previousLockTickAt -and $tick.complete }
