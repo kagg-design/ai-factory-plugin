@@ -7,6 +7,18 @@ function Assert-WorktreeFixture {
     if (-not $Condition) { throw $Message }
 }
 
+function Remove-WorktreeFixtureLink {
+    param([Parameter(Mandatory, ValueFromPipeline)][IO.FileSystemInfo]$Link)
+    process {
+        # Delete only the link name, never recurse into a directory target.
+        if ($Link.Attributes -band [IO.FileAttributes]::Directory) {
+            [IO.Directory]::Delete($Link.FullName, $false)
+        } else {
+            [IO.File]::Delete($Link.FullName)
+        }
+    }
+}
+
 function Invoke-WorktreeGit {
     param([string[]]$Arguments)
     $run = Invoke-FactoryNativeProcess git (@('-C', $repository) + $Arguments)

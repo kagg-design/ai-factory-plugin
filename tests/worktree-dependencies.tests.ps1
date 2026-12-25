@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PluginRoot 'scripts/factory-common.ps1')
+. (Join-Path $PSScriptRoot 'worker-worktree-fixture.ps1')
 . (Join-Path $PluginRoot 'scripts/quality-gates.ps1')
 function Assert-Dependencies([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 
@@ -68,6 +68,22 @@ try {
     [IO.File]::WriteAllText($sentry, 'primary checkout')
     $primaryFiles = { @(Get-ChildItem $primary -Recurse -Force | ForEach-Object { "$($_.FullName)|$(if (-not $_.PSIsContainer) { [IO.File]::ReadAllText($_.FullName) })" }) -join "`n" }
     $untouched = & $primaryFiles
+
+    # A hard link exercises file cleanup even without permission to create symlinks.
+    $links = [IO.Directory]::CreateDirectory("$temp/cleanup-links").FullName
+    $null = New-Item -ItemType HardLink -Path "$links/hard" -Target "$primary/package.json"
+    $null = New-Item -ItemType Junction -Path "$links/junction" -Target $primary
+    $symbolic = @()
+    try {
+        $null = New-Item -ItemType SymbolicLink -Path "$links/symbolic" -Target "$primary/package.json" -ErrorAction Stop
+        $symbolic = @('SymbolicLink')
+    } catch [UnauthorizedAccessException] {
+        if ($_.FullyQualifiedErrorId -notlike 'NewItemSymbolicLinkElevationRequired,*') { throw }
+        Write-Output 'SKIPPED: the symbolic link checks. This process cannot create symbolic links.'
+    }
+    if ($symbolic) { $null = New-Item -ItemType SymbolicLink -Path "$links/directory" -Target $primary }
+    Get-ChildItem -LiteralPath $links -Force | Remove-WorktreeFixtureLink
+    Assert-Dependencies (@(Get-ChildItem -LiteralPath $links -Force).Count -eq 0 -and (& $primaryFiles) -ceq $untouched) 'Cleanup kept a link or changed its target.'
 
     # Each worktree gets its own packages. Only a changed lock runs that manager again.
     $one = New-DependencyProject 'one'
@@ -259,8 +275,6 @@ try {
         Assert-Dependencies (-not $failure) "Line endings counted as a change: $failure"
     }
     # Factory never copies an operator file through a link that a worker left at the destination.
-    $symbolic = @(try { $null = New-Item -ItemType SymbolicLink -Path "$temp/symbolic" -Target "$temp/primary/package.json" -ErrorAction Stop; 'SymbolicLink' } catch { })
-    if (-not $symbolic) { Write-Output 'SKIPPED: the symbolic link checks. This process cannot create symbolic links.' }
     $root = New-TaskProject 'readme.md' 'x' '' "/.env`n/private/"
     [IO.File]::WriteAllText("$root/.env", "APP_NAME=x`nEXAMPLE_TOKEN=operator`n")
     $null = [IO.Directory]::CreateDirectory("$root/private/sub")
@@ -491,10 +505,10 @@ try {
     $config.projectProfile.dependencies = 'none'
     $before = $calls.Count
     Assert-Dependencies (-not (Get-DependencyFailure (New-DependencyProject 'default')) -and $calls.Count -eq $before) 'The CI default invoked a package manager.'
-    Write-Output 'Worktree dependency checks passed.'
 } finally {
     foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key]) }
     # Unlink first so that recursive removal cannot follow a junction.
-    Get-ChildItem -LiteralPath $temp -Recurse -Force -Attributes ReparsePoint | ForEach-Object { [IO.Directory]::Delete($_.FullName, $false) }
+    Get-ChildItem -LiteralPath $temp -Recurse -Force -Attributes ReparsePoint | Remove-WorktreeFixtureLink
     Remove-Item -LiteralPath $temp -Recurse -Force
 }
+Write-Output 'Worktree dependency checks passed.'

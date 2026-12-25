@@ -2,8 +2,7 @@
 [CmdletBinding()]
 param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PluginRoot 'scripts/factory-common.ps1')
-. (Join-Path $PSScriptRoot 'test-executable.ps1')
+. (Join-Path $PSScriptRoot 'worker-worktree-fixture.ps1')
 function Assert-Hook([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 function Invoke-HookGit([string]$Directory, [string[]]$Arguments) {
     $run = Invoke-FactoryNativeProcess git (@('-C',$Directory) + $Arguments)
@@ -252,9 +251,9 @@ public static class HookGitHub {
     $null = Invoke-HookScript scripts/reject-task.ps1 @('-TaskId',$two.id,'-Yes','-ClaudeCommand',$fakeClaude)
     Assert-Hook (-not (Test-Path $two.worktree) -and (Test-Path (Join-Path $one.worktree 'node_modules/.bin/run-s'))) 'Cleanup kept the worktree or damaged its sibling.'
     Assert-Hook ((@(Get-ChildItem "$repo/node_modules" -Force).Name -join ',') -ceq 'keep.txt' -and -not (Test-Path "$repo/.vendor")) 'A worker changed the primary checkout.'
-    Write-Output 'Worktree hook dependency checks passed.'
 } finally {
     foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key]) }
-    Get-ChildItem -LiteralPath $temp -Recurse -Force -Attributes ReparsePoint | ForEach-Object { [IO.Directory]::Delete($_.FullName, $false) }
+    Get-ChildItem -LiteralPath $temp -Recurse -Force -Attributes ReparsePoint | Remove-WorktreeFixtureLink
     Remove-Item -LiteralPath $temp -Recurse -Force
 }
+Write-Output 'Worktree hook dependency checks passed.'
