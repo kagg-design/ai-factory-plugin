@@ -9,6 +9,9 @@ $fixtureRepo = Join-Path $fixtureRoot "repository"
 $savedHome = $env:CLAUDE_FACTORY_HOME
 $savedThreshold = $env:CLAUDE_FACTORY_LOCK_SLOW_MILLISECONDS
 $writer = $null
+function Read-LedgerFixture {
+    Read-FactoryStateJson -Path $fixtureContext.statePath -WaitIfBusy
+}
 try {
     New-Item -ItemType Directory -Path (Join-Path $fixturePlugin "scripts"), (Join-Path $fixturePlugin "resources"), $fixtureRepo -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $PluginRoot "config.default.json") -Destination $fixturePlugin
@@ -27,7 +30,7 @@ try {
     $initialBackupValid = if ([IO.File]::Exists("$($fixtureContext.statePath).previous.bak")) {
         @((Read-FactoryJson -Path "$($fixtureContext.statePath).previous.bak").tasks).Count -eq 0
     } else { $false }
-    $ledger = Read-FactoryJson -Path $fixtureContext.statePath
+    $ledger = Read-LedgerFixture
     $ledger.createdAt = "2026-07-18T09:36:00Z"
     $ledger.tasks = @(1..6 | ForEach-Object { [pscustomobject]@{
         id = "ledger-$_"; status = "held"; title = "Ledger fixture $_"
@@ -35,6 +38,25 @@ try {
     } })
     $seedMutex = Enter-FactoryMutex -ProjectKey $fixtureContext.projectKey
     try { Write-FactoryJsonAtomic -Path $fixtureContext.statePath -Value $ledger } finally { Exit-FactoryMutex $seedMutex }
+
+    # Exercise the same observer as the race below, holding the real file
+    # exclusively past the normal six attempts before the writer starts.
+    $handle = [IO.File]::Open($fixtureContext.statePath, 'Open', 'Read', 'None')
+    $release = $null
+    try {
+        $release = Start-ThreadJob -ArgumentList $handle -ScriptBlock {
+            param($Handle)
+            try { Start-Sleep -Milliseconds 650 } finally { $Handle.Dispose() }
+        }
+        $unlocked = Read-LedgerFixture
+        Receive-Job $release -Wait -ErrorAction Stop
+        if (@($unlocked.tasks).Count -ne 6 -or $unlocked.createdAt -cne $ledger.createdAt) {
+            throw 'The observer did not read the seeded ledger after the exclusive hold.'
+        }
+    } finally {
+        $handle.Dispose()
+        if ($null -ne $release) { Remove-Job $release -Force }
+    }
 
     # Force the reported missing-path interleaving only in the disposable copy.
     # Neither the existence check nor its result is mocked. NativeRace runs the
@@ -84,7 +106,7 @@ if ($env:FACTORY_LEDGER_GAP -and [IO.Path]::GetFileName($fullPath) -eq 'state.js
         while (-not [IO.File]::Exists($Stop)) {
             $mutex = Enter-FactoryMutex -ProjectKey $Key
             try {
-                $state = Read-FactoryJson -Path $StatePath
+                $state = Read-FactoryStateJson -Path $StatePath -WaitIfBusy
                 $state.scheduler.heartbeatAt = Get-FactoryUtcTimestamp
                 Write-FactoryJsonAtomic -Path $StatePath -Value $state
                 $writes++
@@ -102,8 +124,8 @@ if ($env:FACTORY_LEDGER_GAP -and [IO.Path]::GetFileName($fullPath) -eq 'state.js
     }
     $iterations = if ($NativeRace) { 250 } else { 12 }
     for ($iteration = 0; $iteration -lt $iterations; $iteration++) {
-        $null = & $initScript -Repository $fixtureRepo -Initialize
-        $observed = Read-FactoryJson -Path $fixtureContext.statePath
+        $null = & $initScript -Repository $fixtureRepo -Initialize -WaitForBusyState
+        $observed = Read-LedgerFixture
         if (@($observed.tasks).Count -ne 6) {
             $created = if ($null -eq $observed.createdAt) { 'null' } else { [string]$observed.createdAt }
             throw "LEDGER RACE: Initialize replaced 6 tasks with $(@($observed.tasks).Count); createdAt=$created; iteration=$iteration."
@@ -113,7 +135,7 @@ if ($env:FACTORY_LEDGER_GAP -and [IO.Path]::GetFileName($fullPath) -eq 'state.js
     $null = Wait-Job $writer -Timeout 15
     $writes = Receive-Job $writer -ErrorAction Stop
     if ($writer.State -ne 'Completed') { throw "Ledger writer failed: $($writer.State)" }
-    $observed = Read-FactoryJson -Path $fixtureContext.statePath
+    $observed = Read-LedgerFixture
     if ($null -eq $observed.tasks[0].PSObject.Properties['syncPreparation']) { throw "Initialize did not back-fill task properties." }
     if ([string]$observed.createdAt -ne '2026-07-18T09:36:00Z') { throw "Initialize changed ledger creation time." }
     Write-Host "Ledger concurrency passed: $iterations initializations, $writes writes; native=$NativeRace."

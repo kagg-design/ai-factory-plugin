@@ -18,6 +18,7 @@ try {
     & git -C $repository init --quiet
     if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the scheduler contention fixture.' }
     $env:CLAUDE_FACTORY_HOME = $runtimeHome
+    . (Join-Path $PluginRoot 'scripts/factory-common.ps1')
     $context = & (Join-Path $PluginRoot 'scripts/project-context.ps1') -Repository $repository -Initialize |
         ConvertFrom-Json -DateKind String
     $config = Get-Content -LiteralPath $context.configPath -Raw | ConvertFrom-Json -AsHashtable
@@ -71,7 +72,7 @@ try {
     } while ($skipCount -lt 2 -and [DateTime]::UtcNow -lt $deadline)
     if ($skipCount -lt 2) { throw 'The scheduler did not retry a skipped tick while the mutex was held.' }
 
-    $contended = (Get-Content -LiteralPath $context.statePath -Raw | ConvertFrom-Json -DateKind String).scheduler
+    $contended = (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler
     if ($contended.status -ne 'running' -or $contended.failureCount -ne 0 -or
         $contended.lastError -or $contended.lastFailureAt -or $contended.lastTickAt) {
         throw 'A skipped tick changed the scheduler failure status or recorded a completed tick.'
@@ -120,7 +121,7 @@ try {
         Start-Sleep -Milliseconds 100
         $stdoutLog = Get-Content -LiteralPath $stdoutPath -Raw
     } while ($stdoutLog -notmatch '"event":"tick"' -and [DateTime]::UtcNow -lt $deadline)
-    $recovered = (Get-Content -LiteralPath $context.statePath -Raw | ConvertFrom-Json -DateKind String).scheduler
+    $recovered = (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler
     if ($stdoutLog -notmatch '"event":"tick"' -or $recovered.pid -ne $started.scheduler.pid -or
         $recovered.status -ne 'running' -or -not $recovered.lastTickAt -or
         $recovered.failureCount -ne 0 -or $recovered.lastError -or $recovered.lastFailureAt) {
@@ -134,7 +135,7 @@ try {
     $stateMutex = [Threading.Mutex]::new($false, "Local\ClaudeFactory-$safeProjectKey")
     $ownsState = $stateMutex.WaitOne(0)
     if (-not $ownsState) { throw 'Could not hold the fixture state mutex.' }
-    $beforeStateContention = (Get-Content -LiteralPath $context.statePath -Raw | ConvertFrom-Json -DateKind String).scheduler
+    $beforeStateContention = (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler
     [IO.File]::WriteAllText($started.scheduler.wakePath, 'wake under state contention')
     $deadline = [DateTime]::UtcNow.AddSeconds(75)
     do {
@@ -148,7 +149,7 @@ try {
     } while ($stateSkipCount -lt 2 -and [DateTime]::UtcNow -lt $deadline)
     if ($stateSkipCount -lt 2) { throw 'The scheduler did not defer and retry its tick while the state mutex was held.' }
 
-    $stateContended = (Get-Content -LiteralPath $context.statePath -Raw | ConvertFrom-Json -DateKind String).scheduler
+    $stateContended = (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler
     if ($stateContended.status -ne 'running' -or $stateContended.failureCount -ne 0 -or
         $stateContended.lastError -or $stateContended.lastFailureAt -or
         $stateContended.lastTickAt -ne $beforeStateContention.lastTickAt) {
@@ -160,7 +161,7 @@ try {
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     do {
         Start-Sleep -Milliseconds 100
-        $recovered = (Get-Content -LiteralPath $context.statePath -Raw | ConvertFrom-Json -DateKind String).scheduler
+        $recovered = (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler
     } while ($recovered.lastTickAt -eq $beforeStateContention.lastTickAt -and [DateTime]::UtcNow -lt $deadline)
     if ($recovered.lastTickAt -eq $beforeStateContention.lastTickAt -or $recovered.pid -ne $started.scheduler.pid -or
         $recovered.status -ne 'running' -or $recovered.failureCount -ne 0 -or $recovered.lastFailureAt -or

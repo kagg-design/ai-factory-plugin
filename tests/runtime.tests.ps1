@@ -1713,7 +1713,7 @@ $testRuntimeMigrationAndIntake = {
     Assert-True (-not (Test-Path -LiteralPath ([string]$preparedIntake.normalizationPath))) "Native enqueue retained the consumed draft."
     Assert-True (-not [string]$enqueuedIntake.schedulerError) "Native enqueue could not wake the scheduler: $($enqueuedIntake.schedulerError)"
     $intakeTask = Wait-RuntimeFixture -Message 'Native enqueue did not launch the task.' -Observe {
-        $intakeState = Read-FactoryJson -Path $context.statePath
+        $intakeState = Read-FactoryStateJson -Path $context.statePath -WaitIfBusy
         @($intakeState.tasks | Where-Object { [string]$_.id -eq $intakeTaskId })[0]
     } -Until { param($task) $task.status -in @("starting", "planning", "running", "awaiting-input") }
     Assert-True ([string]$intakeTask.status -in @("starting", "planning", "running", "awaiting-input")) "Native enqueue did not wake the scheduler and launch the task: status=$($intakeTask.status); error=$($intakeTask.error)."
@@ -1737,7 +1737,7 @@ $testRuntimeMigrationAndIntake = {
         $ErrorActionPreference = $previousIntakeErrorAction
     }
     Assert-True ($tamperedIntakeExit -ne 0) "Native enqueue accepted an AI-modified source identity."
-    Assert-Equal 0 (@((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -in @($tamperedIntakeTaskId, "9000000000000013") }).Count) "Rejected intake identity entered state."
+    Assert-Equal 0 (@((Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).tasks | Where-Object { [string]$_.id -in @($tamperedIntakeTaskId, "9000000000000013") }).Count) "Rejected intake identity entered state."
     Remove-Item -LiteralPath ([string]$tamperedIntake.requestPath), ([string]$tamperedIntake.normalizationPath) -Force
 
     $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action stop -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
@@ -1776,7 +1776,7 @@ $testRuntimeMigrationAndIntake = {
     Assert-True ($emptyLocalOutput.Contains("No JSON file or AI intake was used.")) "factory new obscured its native intake boundary."
     # Allow the same cold-start budget as file intake for the scheduler and worker.
     $emptyLocalTask = Wait-RuntimeFixture -Message 'Empty local task did not launch.' -Observe {
-        @((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq $emptyLocalId })[0]
+        @((Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).tasks | Where-Object { [string]$_.id -eq $emptyLocalId })[0]
     } -Until { param($task) $null -ne $task.backgroundSession -or $task.status -in @("awaiting-input", "held", "failed") }
     Assert-Equal "local" ([string]$emptyLocalTask.source.adapter) "Empty local task lost its native source adapter."
     Assert-Equal "interactive" ([string]$emptyLocalTask.startMode) "Empty local task was not interactive."
@@ -1796,7 +1796,7 @@ $testRuntimeMigrationAndIntake = {
     $automaticLocalId = [regex]::Match($automaticLocalOutput, 'local:[0-9]{8}-[0-9]{6}-[0-9a-f]{8}').Value
     Assert-True ([bool]$automaticLocalId) "factory new --auto did not return a native local task ID."
     $automaticLocalTask = Wait-RuntimeFixture -Message 'Automatic local task did not launch.' -Observe {
-        @((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq $automaticLocalId })[0]
+        @((Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).tasks | Where-Object { [string]$_.id -eq $automaticLocalId })[0]
     } -Until { param($task) $null -ne $task.backgroundSession -or $task.status -in @("awaiting-review", "held", "failed") }
     Assert-Equal "auto" ([string]$automaticLocalTask.startMode) "Automatic local task lost its launch mode."
     Assert-Equal $localText ([string]$automaticLocalTask.title) "Local task title was not derived from operator text."
@@ -1809,7 +1809,7 @@ $testRuntimeMigrationAndIntake = {
     $discardedAutomaticLocal = (& (Join-Path $pluginRoot "scripts\reject-task.ps1") -Repository $repository -TaskId $automaticLocalId -ClaudeCommand $fakeClaude -Yes) | ConvertFrom-Json -DateKind String
     Assert-True ([bool]$discardedAutomaticLocal.removedFromState) "Automatic local task fixture was not removed."
 
-    $taskCountBeforeInvalidLocal = @((Read-FactoryJson -Path $context.statePath).tasks).Count
+    $taskCountBeforeInvalidLocal = @((Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).tasks).Count
     $previousLocalErrorAction = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
@@ -1819,7 +1819,7 @@ $testRuntimeMigrationAndIntake = {
         $ErrorActionPreference = $previousLocalErrorAction
     }
     Assert-True ($invalidEmptyAutoExit -ne 0) "factory new --auto accepted an empty task."
-    Assert-Equal $taskCountBeforeInvalidLocal (@((Read-FactoryJson -Path $context.statePath).tasks).Count) "Rejected empty automatic intake mutated state."
+    Assert-Equal $taskCountBeforeInvalidLocal (@((Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).tasks).Count) "Rejected empty automatic intake mutated state."
 
     $reservedLocalPath = Join-Path $testRoot "reserved-local-intake.json"
     Write-FactoryJsonAtomic -Path $reservedLocalPath -Value ([pscustomobject][ordered]@{
@@ -1840,7 +1840,7 @@ $testRuntimeMigrationAndIntake = {
         $ErrorActionPreference = $previousLocalErrorAction
     }
     Assert-True ($reservedLocalExit -ne 0) "File intake impersonated the reserved local adapter."
-    Assert-Equal 0 (@((Read-FactoryJson -Path $context.statePath).tasks | Where-Object { [string]$_.id -eq "local:20260816-120000-deadbeef" }).Count) "Reserved local file intake entered state."
+    Assert-Equal 0 (@((Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).tasks | Where-Object { [string]$_.id -eq "local:20260816-120000-deadbeef" }).Count) "Reserved local file intake entered state."
     $null = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action stop -Repository $repository -ClaudeCommand $fakeClaude -RuntimeHome $runtime) | ConvertFrom-Json -DateKind String
 }
 

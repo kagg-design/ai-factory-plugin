@@ -53,6 +53,19 @@ $savedBusy = $env:CLAUDE_FACTORY_TEST_SCHEDULER_BUSY_MILLISECONDS
 $env:CLAUDE_FACTORY_LOCK_SLOW_MILLISECONDS = '1'
 $lockPath = Join-Path $context.projectData 'factory-locks.jsonl'
 $ownsMeasurementScheduler = $false
+function Read-LedgerText {
+    # Compare the exact on-disk text, including formatting. As with
+    # Read-FactoryStateJson -WaitIfBusy, retry only sharing/lock violations.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try { return [IO.File]::ReadAllText($context.statePath) }
+        catch [IO.IOException] {
+            if ($_.Exception.GetBaseException().HResult -notin 0x80070020, 0x80070021 -or
+                $clock.ElapsedMilliseconds -ge 3000) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
 try {
     if ($Busy) {
         $mutex = Enter-FactoryMutex $context.projectKey
@@ -72,15 +85,15 @@ try {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
         Start-Sleep -Milliseconds 100
-        $state = Read-FactoryJson $context.statePath
+        $state = Read-FactoryStateJson -Path $context.statePath -WaitIfBusy
         $ready = if ($Busy) { [string]$state.scheduler.activity -eq 'integrating' } else { [string]$state.scheduler.lastTickAt -ne $previousTickAt }
     } while (-not $ready -and [DateTime]::UtcNow -lt $deadline)
     if (-not $ready) { throw 'Measurement scheduler did not reach the target activity.' }
-    $before = [IO.File]::ReadAllText($context.statePath)
+    $before = Read-LedgerText
     $measurementStart = [DateTime]::UtcNow
     Start-Sleep -Seconds $Seconds
     $measurementEnd = [DateTime]::UtcNow
-    $after = [IO.File]::ReadAllText($context.statePath)
+    $after = Read-LedgerText
     $holds = @(Get-Content -LiteralPath $lockPath | ForEach-Object { $_ | ConvertFrom-Json -DateKind String } | Where-Object {
         $_.event -eq 'released' -and ([DateTime]$_.timestamp).ToUniversalTime() -ge $measurementStart -and ([DateTime]$_.timestamp).ToUniversalTime() -le $measurementEnd
     })

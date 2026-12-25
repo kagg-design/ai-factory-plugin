@@ -16,12 +16,12 @@ function Invoke-PushGit([string]$Directory, [string[]]$Arguments) {
 function Update-PushTask([scriptblock]$Change) {
     $mutex = Enter-FactoryMutex $context.projectKey
     try {
-        $state = Read-FactoryJson $context.statePath
+        $state = Read-FactoryStateJson -Path $context.statePath -WaitIfBusy
         & $Change (Get-FactoryTask $state $taskId) $state
         Write-FactoryJsonAtomic $context.statePath $state
     } finally { Exit-FactoryMutex $mutex }
 }
-function Get-PushTask { Get-FactoryTask (Read-FactoryJson $context.statePath) $taskId }
+function Get-PushTask { Get-FactoryTask (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy) $taskId }
 function Get-PushHead([string]$Bare = $pushBare) { Invoke-PushGit $Bare @('for-each-ref', '--format=%(objectname)', "refs/heads/$branch") }
 function Set-PushHead([string]$Sha, [string]$Bare = $pushBare) {
     if ($Sha) { $null = Invoke-PushGit $Bare @('update-ref', "refs/heads/$branch", $Sha) }
@@ -58,11 +58,23 @@ function Reset-PushFixture {
     $env:CLAUDE_FACTORY_TEST_PR_PUSH_TIMEOUT_SECONDS = $null
 }
 function Wait-PushLog {
-    # A busy test host can need a full tick interval and an automatic review first.
-    $deadline = [DateTime]::UtcNow.AddSeconds(120)
-    while (-not (Test-Path $env:FACTORY_TEST_PR_GIT_LOG) -or -not (@(Get-Content $env:FACTORY_TEST_PR_GIT_LOG) -match '^push ')) {
-        Assert-PushRecovery ([DateTime]::UtcNow -lt $deadline) 'The push did not start.'
-        Start-Sleep -Milliseconds 100
+    # Allow a full tick and any review, plus three minutes for dispatch,
+    # child process startup and Git on a loaded Windows runner.
+    param($Scheduler, [int]$ReviewSeconds = 0, [int]$TimeoutSeconds = [int]$Scheduler.intervalSeconds + $ReviewSeconds + 180)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath $env:FACTORY_TEST_PR_GIT_LOG) -or
+        -not (@(Get-Content -LiteralPath $env:FACTORY_TEST_PR_GIT_LOG) -match '^push ')) {
+        $remaining = $TimeoutSeconds * 1000 - $clock.ElapsedMilliseconds
+        if ($remaining -le 0) {
+            $logs = foreach ($path in $Scheduler.stdoutPath, $Scheduler.stderrPath) {
+                try {
+                    $tail = (Get-Content -LiteralPath $path -Tail 10 -ErrorAction Stop) -join "`n"
+                    "$path`n$(Get-FactoryBoundedTextTail -Value $tail -MaximumLength 4096 -OmissionMarker '[... earlier log omitted ...]')"
+                } catch { "$path (unavailable: $($_.Exception.Message))" }
+            }
+            throw "The push did not start within $TimeoutSeconds seconds.`n$($logs -join "`n")"
+        }
+        Start-Sleep -Milliseconds ([Math]::Min(100L, $remaining))
     }
 }
 # Run the opener and record the Git commands and API requests it made.
@@ -320,6 +332,15 @@ try {
 
     if ($Group -in 'all', 'claims') {
         Reset-PushFixture
+        # A non-push Git entry must time out with evidence from both scheduler logs.
+        $probe = @{ stdoutPath = Join-Path $fixture 'probe.out'; stderrPath = Join-Path $fixture 'probe.err' }
+        [IO.File]::WriteAllText($probe.stdoutPath, 'fixture tick')
+        [IO.File]::WriteAllText($probe.stderrPath, 'fixture failure')
+        [IO.File]::WriteAllText($env:FACTORY_TEST_PR_GIT_LOG, 'ls-remote origin refs/heads/test')
+        $timeout = ''
+        try { Wait-PushLog $probe -TimeoutSeconds 0 } catch { $timeout = $_.Exception.Message }
+        Assert-PushRecovery ($timeout.Contains('The push did not start') -and $timeout.Contains('fixture tick') -and
+            $timeout.Contains('fixture failure')) "Push timeout lacked scheduler diagnostics: $timeout"
         [IO.File]::Delete($env:FACTORY_TEST_PR_GIT_LOG)
         [IO.File]::Delete($env:FACTORY_TEST_PR_GH_LOG)
         # The resident scheduler stays observable while its child waits for a push.
@@ -335,7 +356,8 @@ try {
         try {
             $started = Invoke-FactoryNativeProcess pwsh ($scheduler + 'start') -TimeoutSeconds 60
             Assert-PushRecovery ($started.exitCode -eq 0) $started.output
-            Wait-PushLog
+            $schedulerStatus = ($started.stdout | ConvertFrom-Json -DateKind String).scheduler
+            Wait-PushLog $schedulerStatus
             $beats = @(foreach ($sample in 1..2) {
                 $status = Invoke-FactoryNativeProcess pwsh ($scheduler + 'status') -TimeoutSeconds 60
                 $status.stdout | ConvertFrom-Json -DateKind String
@@ -370,7 +392,8 @@ try {
                 Set-FactoryProperty $task 'reviewer' ([pscustomobject]@{ runtime = 'claude'; model = 'fixture-model' })
                 $state.active = $true
             }
-            Wait-PushLog
+            # Include the reviewer process timeout from scripts/reviewer.ps1.
+            Wait-PushLog $schedulerStatus -ReviewSeconds 180
             $status = (Invoke-FactoryNativeProcess pwsh ($scheduler + 'status') -TimeoutSeconds 60).stdout | ConvertFrom-Json -DateKind String
             Assert-PushRecovery ($status.activity -eq 'opening-pr' -and $status.activityTaskId -eq $taskId -and (Get-PushTask).review.automatic) `
                 "A PR opened after an automatic review was not visible: $($status | ConvertTo-Json -Compress)"

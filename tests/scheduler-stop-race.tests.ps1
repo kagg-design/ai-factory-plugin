@@ -33,6 +33,7 @@ try {
     & git -C $repository init --quiet
     Assert-SchedulerStopRace ($LASTEXITCODE -eq 0) 'Could not initialize the disposable Git repository.'
     $env:CLAUDE_FACTORY_HOME = $runtimeHome
+    . (Join-Path $fixturePlugin 'scripts/factory-common.ps1')
     $context = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $fixturePlugin 'scripts/project-context.ps1') -Repository $repository -Initialize | ConvertFrom-Json -DateKind String
     $config = Get-Content -LiteralPath $context.configPath -Raw | ConvertFrom-Json -DateKind String
     $config | Add-Member -NotePropertyName ciMonitoring -NotePropertyValue ([pscustomobject]@{ enabled = $false }) -Force
@@ -69,7 +70,7 @@ try {
     $started = & pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action start @arguments | ConvertFrom-Json -DateKind String
     Assert-SchedulerStopRace ($LASTEXITCODE -eq 0 -and [bool]$started.started) 'Long-reconciliation fixture scheduler did not start.'
     $schedulerPid = [int]$started.scheduler.pid
-    $schedulerStartTime = [DateTime]((Get-Content -LiteralPath $context.statePath -Raw | ConvertFrom-Json -DateKind String).scheduler.processStartTimeUtc)
+    $schedulerStartTime = [DateTime]((Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler.processStartTimeUtc)
     Assert-SchedulerStopRace ($schedulerPid -ne [int]$quickStart.scheduler.pid) 'The second start reused the quick-stop PID.'
     $deadline = [DateTime]::UtcNow.AddSeconds(8)
     do {

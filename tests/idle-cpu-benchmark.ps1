@@ -129,7 +129,7 @@ try {
     $hookCpu = ($hookProcess.TotalProcessorTime - $beforeHookCpu).TotalSeconds
     $afterChildren = @(Get-ChildItem -LiteralPath $childRoot -Filter '*.request.json' -File -ErrorAction SilentlyContinue).Count
     $afterTicks = @([IO.File]::ReadAllLines($tickLogPath) | Where-Object { $_ -match '"event":"tick"' }).Count
-    $finalScheduler = (Read-FactoryJson $context.statePath).scheduler
+    $finalScheduler = (Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler
     if ([string]$finalScheduler.lastError) { throw "Idle scheduler reported an error: $($finalScheduler.lastError)" }
     if ($PendingRock -and ($afterTicks -ne $beforeTicks -or $afterChildren -ne $beforeChildren)) {
         throw 'An operator-owned ROCK item kept the scheduler on a hot tick or started an idle child.'
