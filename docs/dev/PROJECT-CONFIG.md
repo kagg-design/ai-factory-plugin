@@ -237,6 +237,76 @@ Both setups live in the private project config, which the operator edits with
 `factory config edit`. A workflow file, task text, worker result or reviewer
 suggestion cannot add a check, an artifact name or a command.
 
+### PR description
+
+In `pr-only` and `pr` mode Factory writes the description of the worker PR. It
+contains a summary, key behavior, steps to verify with expected results,
+completed checks, cases that nobody verified, known risks, the issue link, the
+task ID and the reviewed commit. A `Source` line names a GitHub issue. For any
+other tracker the text has only the task ID, not the address. Production
+promotion PRs keep their short text.
+
+The text comes from `prDescription` in the worker result and from recorded
+checks. The PR opens automatically when a review approves the change, so the
+text is public from that moment. The independent reviewer therefore gets the
+rendered sections and the closing record, and `factory inspect` shows them as
+`PR text` until the current commit has an approved review.
+A false, unverifiable or private statement is a defect that requires changes.
+Read the text before you approve, not after. Steps for a person and completed
+checks are separate sections. A check that the coding agent reported is marked
+`worker`, and one that Factory ran is marked `Factory`. No CI result exists yet
+when the PR is created, and the text says so. A task without `prDescription`
+gets the title, commit subjects, changed files and commands that passed. Only a
+task from a GitHub issue also gets its acceptance criteria. Any other task gets
+a neutral step instead.
+
+Factory never copies the issue body, comments, worker notes, review text or
+security scanner output. If the review requires an operator decision, the text
+says only that. In the text it does use, Factory removes credentials, cookies,
+email addresses, local paths, internal hosts, and links to Asana, Slack
+workspaces and private hosting. GitHub noreply addresses stay. It disables
+mentions, issue references, closing words and HTML. `@name` becomes `@ name` and
+`#12` becomes `No. 12`. These patterns are a safety net. They cannot recognize a
+customer name or a false claim, so the review decides.
+
+**Template.** Factory reads `pull_request_template.md` or `.txt` in the
+repository root, `.github` or `docs`, from the reviewed base commit. If there is
+none, it accepts a `PULL_REQUEST_TEMPLATE` directory with exactly one file. Each
+section goes under a matching heading, such as `Description`, `How to test` or
+`Risks`. Sections without a match follow the template. Custom sections stay
+as they are, except that mentions and references are disabled and ticked boxes are
+cleared. Factory uses its own layout when the template is:
+
+* missing or empty,
+* ambiguous: several files qualify,
+* malformed: a link, invalid UTF-8, or an unclosed comment or code fence,
+* larger than 16 KB, or too long together with the description,
+* unreadable: Git could not read it. The PR still opens.
+
+`factory inspect` names every case except the first.
+
+**Issue link.** A task from a GitHub issue in the same repository gets
+`Related to #42`. An issue in another repository gets a plain link. To let the
+merge close the issue, set this in the private config:
+
+```json
+{ "publication": { "closeIssueOnMerge": true } }
+```
+
+Factory then writes `Fixes #42`, but only if GitHub confirms that the PR targets
+the default branch. In any other case, including a failed lookup, the link stays
+`Related to #42`. Factory itself never closes an issue.
+
+**Existing PRs.** A retry or rework uses the recorded PR. Factory replaces the
+description only if nobody changed it since Factory wrote it. A hidden hash at
+the end of the text shows that. An edited description stays as it is, and
+`factory inspect` and `factory pr ID` say so. Its results name the commit they belong to,
+so update them by hand after a rework. The short text from earlier Factory
+releases is replaced at the next rework. A PR that a person opened keeps its
+text. If the update fails, the task keeps its claim and the next attempt updates
+the same PR. GitHub has no conditional update, so an edit saved in the moment
+between Factory's read and write can be lost.
+
 Projects without `projectProfile` retain the historical defaults and command
 inference. The compatibility path is also used when setup is skipped.
 No changes to live projects or old plan hashes are needed.
@@ -304,6 +374,7 @@ default values and command arrays is `config.default.json`.
 | `publication.mode` | `direct` | Legacy direct default. New profiles support local, pr-only, pr (pr-merge) and direct. |
 | `publication.developmentChecks`, `publication.productionChecks` | empty arrays | Named CI checks required for PR publication on each target branch. |
 | `publication.testResultArtifacts` | empty array | Names of GitHub artifacts with JUnit XML that `pr-only` observation may read as [test execution evidence](#evidence-that-changed-tests-ran). Never a gate. |
+| `publication.closeIssueOnMerge` | `false` | Allow `Fixes #N` in a worker PR for a same-repository issue when the PR targets the confirmed default branch. See [PR description](#pr-description). |
 | `publication.developmentPostMergeChecks` | empty array | Commit checks required on the exact development merge before Factory opens a production PR. A missing check blocks after 10 minutes; a pending check blocks after 60 minutes; a failed check blocks immediately. For example, set `["deploy/pipeline/Deploy to Stage"]` to require a stage deployment status. |
 | `productionMode`, `allowUnrelatedDevelopCommitsToProduction` | `merge-develop`, `true` | Production merge policy; the two settings must form `merge-develop/true` or `task-only/false`. |
 | `integrationTestCommands`, `releaseTestCommands` | empty arrays | Trusted local checks for integration and production candidates. Configure integration commands before enabling publication. |

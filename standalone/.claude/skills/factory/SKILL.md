@@ -903,7 +903,10 @@ Reconcile, then read:
 - worker plan and result;
 - saved transcript or session logs;
 - exact development-base-to-HEAD diff, each task commit, and changed files;
-- reported and independently visible tests.
+- reported and independently visible tests;
+- in `pr` and `pr-only` mode, the `PR text` lines of `factory inspect <task-id>`.
+  Until the commit has an approved review, they show the text that an approval
+  publishes.
 
 Check scope, behavior, regressions, test adequacy, and acceptance criteria.
 For direct publication, choose concrete integration and release commands from
@@ -951,6 +954,16 @@ Put concrete defects in `summary` with the file and the evidence. Start each
 questions, optional improvements and unchecked risks. Use an empty list when
 there are none. These items alone never justify `changes-required` or `blocked`.
 Do not reject a change over a speculative feature.
+
+In `pr` and `pr-only` mode the PR opens automatically on approval, so its text is
+public at once. Compare every `PR text` statement with the diff and the evidence.
+A false, unverifiable or private statement is a concrete defect: use
+`changes-required` and quote it in `summary`. A `riskNotes` item is not enough.
+Unverifiable means a claimed result, such as a browser check or CI success, that
+no evidence supports. Private means customers, people, accounts, internal
+systems or discussion. Rows marked `worker` and items under `Not verified` or
+`Known risks` are honest labels, not defects by themselves. If the private text
+is in the title, use `blocked`, because the worker cannot change it.
 
 For the Factory plugin's own source, workers and the orchestrator run targeted
 tests locally. Use `pwsh -NoProfile -File tests/run-tests.ps1 -Only name1,name2`

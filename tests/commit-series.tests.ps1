@@ -93,6 +93,7 @@ try {
             worktree = $worktree; commit = $head; baseCommit = $series.baseCommit; commits = @($series.commits)
             changedFiles = $changed
             commitSizes = @($sizes[1])
+            prDescription = [pscustomobject]@{ summary = 'Adds the fixture files.' }
             tests = @([pscustomobject]@{ command = 'git diff --check'; status = 'passed'; summary = 'Clean.' })
         }
         review = $null; approval = $null; syncPreparation = $null; pendingInstructions = $null
@@ -123,6 +124,7 @@ try {
     }
     $task = (Read-FactoryJson -Path $context.statePath).tasks[0]
     Assert-Series (@($task.workerResult.commits).Count -eq 3 -and @($task.workerResult.changedFiles).Count -eq 2 -and @($task.workerResult.commitSizes | Where-Object aboveTarget).Count -eq 1) 'Sync result lost series metadata, changed files, or size guidance.'
+    Assert-Series ($task.workerResult.prDescription.summary -ceq 'Adds the fixture files.') 'Sync lost the PR description of an unchanged series.'
     $replayedSize = $task.workerResult.commitSizes[1]
     Assert-Series ($replayedSize.commit -eq $task.workerResult.commits[1] -and $replayedSize.commit -ne $sizes[1].commit -and
         $replayedSize.measured -eq 260 -and $replayedSize.oversizeReason -ceq $reason) 'Sync remeasured a retained commit or lost its reason when the SHA changed.'

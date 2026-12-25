@@ -2,11 +2,14 @@ using System;
 using System.IO;
 using System.Text;
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 
 public static class FakePrGh
 {
     public static int Main(string[] args)
     {
+        // The real client writes UTF-8 whatever the console code page is.
+        Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
         if (args.Length >= 2 && args[0] == "pr" && args[1] == "checks")
         {
             string checkCountPath = Environment.GetEnvironmentVariable("FACTORY_TEST_PR_CHECK_COUNT") ?? "";
@@ -50,12 +53,28 @@ public static class FakePrGh
         bool correctHead = false;
         bool correctBase = false;
         foreach (string arg in args) if (arg == "POST") create = true;
+        // Requests with --input carry a JSON body. Keep the exact bytes for the test.
+        string payload = "";
+        int input = Array.IndexOf(args, "--input");
+        if (input >= 0)
+        {
+            byte[] bytes = File.ReadAllBytes(args[input + 1]);
+            File.WriteAllBytes(statePath + (create ? ".create" : ".patch"), bytes);
+            payload = Encoding.UTF8.GetString(bytes);
+        }
+        if (Array.IndexOf(args, "repos/example/pr-pilot") >= 0)
+        {
+            string repository = Environment.GetEnvironmentVariable("FACTORY_TEST_PR_REPOSITORY") ?? "";
+            if (repository.Length == 0) { Console.Error.WriteLine("HTTP 404"); return 1; }
+            Console.WriteLine(repository);
+            return 0;
+        }
         foreach (string arg in args)
         {
             if (arg.StartsWith("repos/example/pr-pilot/pulls")) correctRepository = true;
-            if (arg == "head=factory-worker/pr-pilot-1") correctHead = true;
-            if (arg == "base=develop") correctBase = true;
         }
+        if (payload.Contains("\"head\":\"factory-worker/pr-pilot-1\"")) correctHead = true;
+        if (payload.Contains("\"base\":\"develop\"")) correctBase = true;
         bool checkRuns = false, commitStatuses = false, masterStatus = false, workflowRuns = false, pullDetail = false, pullMerge = false, peerMerge = false, promotion = false, peer = false;
         foreach (string arg in args)
         {
@@ -135,11 +154,20 @@ public static class FakePrGh
             }
             if (!correctHead || !correctBase) return 5;
             if (File.Exists(statePath)) return 3;
-            File.WriteAllText(statePath, response, new UTF8Encoding(false));
+            File.WriteAllText(statePath, WithBody(response, payload), new UTF8Encoding(false));
             int count = 0;
             if (File.Exists(countPath)) Int32.TryParse(File.ReadAllText(countPath), out count);
             if (countPath.Length != 0) File.WriteAllText(countPath, (count + 1).ToString());
+            // GitHub can create the PR and still lose the answer.
+            if (Environment.GetEnvironmentVariable("FACTORY_TEST_PR_GH_LOST_ANSWER") == "1") { Console.Error.WriteLine("HTTP 502"); return 1; }
             Console.WriteLine(response);
+            return 0;
+        }
+        if (pullDetail && Array.IndexOf(args, "PATCH") >= 0)
+        {
+            if (Environment.GetEnvironmentVariable("FACTORY_TEST_PR_GH_LOST_ANSWER") == "1") { Console.Error.WriteLine("HTTP 502"); return 1; }
+            File.WriteAllText(statePath, WithBody(File.ReadAllText(statePath), payload), new UTF8Encoding(false));
+            Console.WriteLine("{}");
             return 0;
         }
         if (promotion) {
@@ -176,5 +204,14 @@ public static class FakePrGh
             }
         }
         return 0;
+    }
+
+    static string WithBody(string pull, string payload)
+    {
+        const string pattern = "\"body\":(\"(?:[^\"\\\\]|\\\\.)*\")";
+        Match body = Regex.Match(payload, pattern);
+        if (!body.Success) return pull;
+        pull = Regex.Replace(pull, "," + pattern, "").TrimEnd();
+        return pull.Substring(0, pull.Length - 1) + ",\"body\":" + body.Groups[1].Value + "}";
     }
 }

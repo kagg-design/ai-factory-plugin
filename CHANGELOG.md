@@ -33,6 +33,18 @@
   push cannot open the PR. `factory scheduler status` shows `opening-pr` with
   the task during the push.
 
+- Write a reviewable description for worker PRs in `pr-only` and `pr` mode:
+  summary, key behavior, steps with expected results, completed checks,
+  unverified cases, risks, issue link and reviewed commit. Factory fills the
+  PR template of the reviewed base. Rework updates the text only if nobody
+  edited it. `Fixes #N` needs the new private `publication.closeIssueOnMerge`
+  and a confirmed default branch. Workers can supply the text in
+  `prDescription`. The reviewer gets the rendered text, and a false,
+  unverifiable or private statement in it requires changes, because an approval
+  publishes it. Reports and PR text also hide email addresses, cookies, AWS and
+  Asana keys, and links to Asana, Slack and private hosting.
+  Guide: `docs/dev/PROJECT-CONFIG.md`.
+
 - Add `factory source asana-reports off` to decline pending production
   comments and stop future ones in one project. Asana source completion
   and release history are unchanged. Comments default to on.

@@ -203,6 +203,35 @@ function Remove-FactoryAnsiSequences {
     return [regex]::Replace($withoutCsi, '\x1B[@-_]', "")
 }
 
+function ConvertTo-FactoryReportText {
+    param($Text, [int]$MaximumLength = 400, [switch]$KeepSitePaths)
+    # Text leaves the machine: redact secrets, internal hosts and local paths.
+    $value = ([string]$Text) -replace '\s+', ' '
+    $value = [regex]::Replace($value, '(?i)((?:\b(?:Set-)?Cookie["'']?\s*:\s*|--cookie[ =]+)["'']?)[^\s;"''`]+(?:(?<==)"[^"]*")?(?:;\s*[^\s;="''`]+=(?:"[^"]*"|[^\s;"''`]*))*', '$1[redacted]')
+    $value = [regex]::Replace($value, '(?i)\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|xox[abprs]-[A-Za-z0-9-]{8,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}|[12]/\d+(?:/\d+)?:[0-9a-f]{32})\b', '[redacted]')
+    # An AWS secret key has no prefix. Its mixed case and digits set it apart from a commit SHA.
+    $value = [regex]::Replace($value, '(?<![\w/+.-])(?=[^A-Z\s]{0,39}[A-Z])(?=[^a-z\s]{0,39}[a-z])(?=\D{0,39}\d)[A-Za-z0-9/+]{40}(?![\w/+=-]|\.\w)', '[redacted]')
+    $value = [regex]::Replace($value, '(?i)\b(password|passwd|secret|token|api[_-]?key|private[_-]?key|credential)(s?\s*[:=]\s*)\S+', '$1$2[redacted]')
+    # An SSH remote, a GitHub noreply address and a retina image name no person.
+    $value = [regex]::Replace($value, '(?i)(?<![\w.+%-])(?!git@github\.com\b|noreply@github\.com\b|[\w.+-]+@users\.noreply\.github\.com\b)[\w.+%-]+(?:@|%40)(?!\d+\.\d|\d+x\.(?:png|jpe?g|gif|webp|avif|svg)\b)(?:[\w-]+\.)+\p{L}{2,}', '[email]')
+    # Internal hosts and their URLs: localhost, private IPv4, local-only
+    # suffixes, staging hosts, private hosting, Asana and Slack workspaces.
+    # Public hosts such as github.com and api.slack.com stay.
+    $value = [regex]::Replace($value, '(?i)(?<![\w.-])(?:[a-z][a-z0-9+.-]*://)?(?:[\w-]+@)?(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|(?:[\w-]+\.)+(?:local|localhost|internal|intranet|corp|lan|home\.arpa|test)|(?:[\w-]+\.)*[\w-]*staging[\w-]*(?:\.[\w-]+)+|app\.asana\.com|(?!(?:api|docs|status|www)\.slack\.)(?:[\w-]+\.)+slack\.com|(?:[\w-]+\.)+(?:rapydapps|rapyd)\.cloud)(?::\d+)?(?![\w-]|\.[\w-])(?:[/?#][^\s''"`<>|]*)?', '[internal]')
+    # A path can contain spaces if it is quoted, has a later backslash, or ends in a user's full name.
+    $start = '(?:file:/*)?(?:[a-z]:[\\/]|(?:~|%\w+%)\\)'
+    $value = [regex]::Replace($value, "(?i)([`"'])(?:$start|\\\\)[^`"']*\1", '[path]')
+    $value = [regex]::Replace($value, '(?i)(?<![\w/])(?:file:/*)?[a-z]:[\\/]Users[\\/][^\s\\/"''`<>|]+(?:(?:\s+(?-i:\p{Lu})[\p{L}''-]*){1,3}|\s+[\p{L}''-]+(?=$|[.,;:)]))(?![\p{L}\\/''-])', '[path]')
+    $value = [regex]::Replace($value, "(?i)(?<![\w/])$start[^\s`"'``<>|]*(?:\s+[^\s`"'``<>|\\]+\\[^\s`"'``<>|]*)*", '[path]')
+    $value = [regex]::Replace($value, '\\\\[^\s''"`<>|]+', '[path]')
+    # Steps for a person can name a site path such as /wp-admin/edit.php.
+    $folders = if ($KeepSitePaths) { '(?:~/|/(?:home|Users|Volumes|root|tmp|var|etc|opt|mnt|usr|srv|private|app|github|workspace|builds|__w|[a-z])/)(?:[\w.@-]+/)*' } else { '~?/(?:[\w.@-]+/)+' }
+    $value = [regex]::Replace($value, "(?<![\w.:/~-])$folders[\w.@-]*", '[path]')
+    $value = $value.Trim()
+    if ($value.Length -gt $MaximumLength) { $value = $value.Substring(0, $MaximumLength - 3).TrimEnd() + '...' }
+    return $value
+}
+
 function ConvertFrom-FactoryProjectContextOutput {
     [CmdletBinding()]
     param([Parameter(ValueFromPipeline = $true)][AllowNull()]$InputObject)

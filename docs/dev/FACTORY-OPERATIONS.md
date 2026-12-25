@@ -757,7 +757,8 @@ checks as `pr-checks`, and reports `pr-ready` or `pr-failed`. Use `factory pr ID
 to refresh CI for the exact reviewed head. `pr-ready` can still name changed
 tests whose execution is unconfirmed. If results were pending because a run was
 in progress, `factory pr ID` reads them again. See
-[test evidence](PROJECT-CONFIG.md#evidence-that-changed-tests-ran).
+[test evidence](PROJECT-CONFIG.md#evidence-that-changed-tests-ran). For the PR
+text, templates and issue links see [PR description](PROJECT-CONFIG.md#pr-description).
 Both modes omit GO. Team members decide whether and how to merge. The
 publication steps below describe managed PR merges and direct publication only.
 

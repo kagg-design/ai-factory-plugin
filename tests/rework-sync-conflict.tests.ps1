@@ -414,6 +414,7 @@ try {
     $finalizeTask.commit = $finalizeTask.workerResult.commit = $finalizeTask.syncConflict.retainedCommit = $progress
     $finalizeTask.syncConflict.unrecordedHead = $null
     $finalizeTask.workerResult.changedFiles = @('changed.txt', 'worker-progress.txt')
+    Set-FactoryProperty $finalizeTask.workerResult 'prDescription' ([pscustomobject]@{ summary = 'Text of the replaced series.' })
     Set-FactoryProperty $finalizeTask 'error' 'Worker commit series is invalid: Rework must append commits after the retained task history.'
     Save-ConflictTask $context $finalizeTask
     $checksPath = Join-Path $context.sessionsPath 'base-side-checks.json'
@@ -426,6 +427,7 @@ try {
         $finalized = (Read-FactoryJson $context.statePath).tasks[0]
         Assert-Conflict ($finalized.status -eq 'awaiting-review' -and $finalized.commit -ceq $baseReplay -and
             ($finalized.workerResult.conflictsResolvedToBase -join ',') -ceq 'changed.txt') 'Finalize lost the base-side resolution.'
+        Assert-Conflict ($null -eq (Get-FactoryNestedValue $finalized.workerResult 'prDescription')) 'A rebuilt series kept the PR description of the replaced one.'
     } finally {
         Exit-TestWorkerLease $context $lease
     }

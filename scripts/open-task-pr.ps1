@@ -8,6 +8,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'factory-common.ps1')
+. (Join-Path $PSScriptRoot 'test-evidence.ps1')
+. (Join-Path $PSScriptRoot 'pr-description.ps1')
 
 function Invoke-TaskPrGit {
     param([string]$Directory, [string[]]$Arguments)
@@ -48,6 +50,47 @@ function Get-TaskPrPulls {
     if ($run.exitCode -ne 0) { throw "GitHub PR lookup failed: $($run.output)" }
     $pulls = @($run.stdout | ConvertFrom-Json -DateKind String)
     return @($pulls)
+}
+
+function Send-TaskPrRequest {
+    param([string]$RepositoryRoot, [string]$Method, [string]$Endpoint, $Payload)
+    # A JSON file keeps line breaks and Unicode intact and has no command-line length limit.
+    $path = Join-Path ([string]$context.sessionsPath) ("pr-request-" + [Guid]::NewGuid().ToString('N') + '.json')
+    try {
+        [IO.File]::WriteAllText($path, ($Payload | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+        return Invoke-FactoryNativeProcess -Command gh -Arguments @('api', '--hostname', 'github.com', '--method', $Method, $Endpoint, '--input', $path) `
+            -WorkingDirectory $RepositoryRoot -TimeoutSeconds 30
+    } finally { [IO.File]::Delete($path) }
+}
+
+function Test-TaskPrMayCloseIssue {
+    param($Config, [string]$RepositoryRoot, [string]$Slug, [string]$Base)
+    # GitHub closes an issue only from the default branch. Without the opt-in, or
+    # without a clear answer from GitHub, the PR gets a plain link.
+    $allowed = Get-FactoryNestedValue (Get-FactoryNestedValue $Config 'publication') 'closeIssueOnMerge' $false
+    if ($allowed -isnot [bool] -or -not $allowed) { return $false }
+    try {
+        $run = Invoke-FactoryNativeProcess -Command gh -Arguments @('api', '--hostname', 'github.com', '--method', 'GET', "repos/$Slug") `
+            -WorkingDirectory $RepositoryRoot -TimeoutSeconds 30
+        if ($run.exitCode -ne 0) { return $false }
+        $repository = $run.stdout | ConvertFrom-Json -DateKind String
+        return [string]$repository.full_name -eq $Slug -and [string]$repository.default_branch -ceq $Base
+    } catch { return $false }
+}
+
+function Update-TaskPrDescription {
+    param([string]$RepositoryRoot, [string]$Slug, [int]$Number, [string]$Body)
+    # Read immediately before writing. GitHub has no conditional update.
+    $endpoint = "repos/$Slug/pulls/$Number"
+    $run = Invoke-FactoryNativeProcess -Command gh -Arguments @('api', '--hostname', 'github.com', '--method', 'GET', $endpoint) `
+        -WorkingDirectory $RepositoryRoot -TimeoutSeconds 30
+    if ($run.exitCode -ne 0) { throw "GitHub PR description read failed: $($run.output)" }
+    $published = [string](Get-FactoryNestedValue ($run.stdout | ConvertFrom-Json -DateKind String) 'body')
+    if (-not (Test-FactoryPrDescriptionUnedited $published $TaskId)) { return 'edited' }
+    if ((Get-FactoryPrBodyHash $published) -ceq (Get-FactoryPrBodyHash $Body)) { return 'current' }
+    $run = Send-TaskPrRequest $RepositoryRoot PATCH $endpoint ([ordered]@{ body = $Body })
+    if ($run.exitCode -ne 0) { throw "GitHub PR description update failed: $($run.output)" }
+    return 'current'
 }
 
 function Assert-TaskPrIdentity {
@@ -231,6 +274,9 @@ $pushStarted = $false
 $retryAfter = ''
 $retryDelaySeconds = 0
 try {
+    # Build the text first: a problem here must not leave a pushed branch behind.
+    $description = New-FactoryPrDescription $task $slug $repositoryRoot (Test-TaskPrMayCloseIssue $config $repositoryRoot $slug $base)
+    $descriptionState = ''
     $pushArguments = $null
     $publishedHead = Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $refSource -Branch $branch
     if ($publishedHead -cne $commit) {
@@ -301,13 +347,11 @@ try {
         if ($recordedNumber -gt 0) {
             throw "Recorded PR #$($existing.number) is no longer open; refusing to create a replacement."
         }
-        $title = if ([string]$task.title) { [string]$task.title } else { "Factory task $TaskId" }
-        $body = "Factory task: $TaskId`nWorker commit: $commit`nSource: $([string](Get-FactoryNestedValue $task 'url' ''))"
-        $create = Invoke-FactoryNativeProcess -Command gh -Arguments @(
-            'api', '--hostname', 'github.com', '--method', 'POST', "repos/$slug/pulls",
-            '-f', "title=$title", '-f', "head=$branch", '-f', "base=$base", '-f', "body=$body"
-        ) -WorkingDirectory $repositoryRoot -TimeoutSeconds 30
+        $create = Send-TaskPrRequest $repositoryRoot POST "repos/$slug/pulls" ([ordered]@{
+            title = $description.title; head = $branch; base = $base; body = $description.body
+        })
         if ($create.exitCode -ne 0) { throw "GitHub PR creation failed: $($create.output)" }
+        $descriptionState = 'current'
         $pulls = @(Get-TaskPrPulls -RepositoryRoot $repositoryRoot -Slug $slug -Owner $owner -Branch $branch)
     }
     # The Git ref can be current before the pulls listing reflects the push.
@@ -331,6 +375,7 @@ try {
     if ($retry -gt 0 -and (Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $refSource -Branch $branch) -cne $commit) {
         throw "Remote worker branch '$branch' did not read back at reviewed commit '$commit'."
     }
+    if (-not $descriptionState) { $descriptionState = Update-TaskPrDescription $repositoryRoot $slug ([int]$pull.number) $description.body }
 
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
     try {
@@ -345,6 +390,7 @@ try {
             status = 'open'; repository = $slug; branch = $branch; base = $base; commit = $commit
             number = [int]$pull.number; url = [string]$pull.html_url
             claimedAt = [string]$claim.claimedAt; openedAt = Get-FactoryUtcTimestamp; error = ''
+            description = $descriptionState; template = $description.template
         })
         if ((Get-FactoryPublicationMode $null $task) -eq 'pr-only') { $task.status = 'pr-checks' }
         Set-FactoryProperty -Target $task -Name 'updatedAt' -Value (Get-FactoryUtcTimestamp)
@@ -353,6 +399,7 @@ try {
     [ordered]@{
         taskId = $TaskId; status = 'open'; number = [int]$pull.number; url = [string]$pull.html_url
         repository = $slug; branch = $branch; base = $base; commit = $commit
+        description = $descriptionState; template = $description.template
     } | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 8
 } catch {
     # Hook output can be long. Keep its start and end in state and in the result.

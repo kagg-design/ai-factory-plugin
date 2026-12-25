@@ -215,6 +215,15 @@ focused tests in the plan or the result notes.
   Factory derives the authoritative changed-file list from that commit.
 - State the targeted coverage and any untested risks in result notes. Do not
   claim full-suite coverage from targeted checks; `go` and CI remain separate.
+- When `FACTORY_TASK.publicationMode` is `pr` or `pr-only`, add `prDescription`
+  to a completed result. Factory publishes this text in the PR, so write it for
+  the team in English, or in the language of the repository's PRs, whatever
+  `conversationLanguage` says. Give each `verification` step one action for a
+  person and the result to expect. Put cases that you did not check in
+  `unverified`. Never claim browser results, screenshots or CI success that you
+  did not observe. Leave out local paths, credentials, internal hosts, private
+  discussion and mentions. Name site pages by relative path. Factory adds the
+  checks, the issue link and the commit itself.
 - When a changed fixture or regression test shows observable behavior, include
   one concise before/after example in result notes with its file path and the
   test that verified it. Do not invent an example when the evidence is absent.
@@ -236,6 +245,13 @@ FACTORY_RESULT
     {"command": "...", "status": "passed", "summary": "..."}
   ],
   "notes": "...",
+  "prDescription": {
+    "summary": "...",
+    "behavior": ["..."],
+    "verification": [{"step": "...", "expected": "..."}],
+    "unverified": ["..."],
+    "risks": ["..."]
+  },
   "blockingReason": ""
 }
 ```

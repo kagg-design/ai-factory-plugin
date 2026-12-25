@@ -227,6 +227,8 @@ try {
         Set-PushHead ''
         Set-PushReview $first
         Assert-PushOpened (Invoke-PushOpen 'accept') $first 1 2 1 'A confirmed new branch'
+        # The operator replaces the posted description. The updates below must keep that text.
+        [IO.File]::WriteAllText($env:FACTORY_TEST_PR_GH_STATE, $pull)
         foreach ($case in @(
             @{ name='fast-forward'; from=$first; commit=$forward; lease=$false },
             @{ name='rewrite'; from=$forward; commit=$rewritten; lease=$true }

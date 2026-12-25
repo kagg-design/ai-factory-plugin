@@ -1248,7 +1248,9 @@ each task records its mode when enqueued, so tasks already in flight keep their
 original route. No extra worker branch or per-task PR command is needed.
 
 After an approved review, Factory opens or updates a PR from the worker's
-existing branch to `developmentBranch`. `factory go <id>` authorizes merging;
+existing branch to `developmentBranch`. The PR text covers the change, the
+steps to verify, completed checks and the issue link; see
+[PR description](docs/dev/PROJECT-CONFIG.md#pr-description). `factory go <id>` authorizes merging;
 the scheduler waits for PR checks and GitHub's merge gate, then
 merges the PR and verifies the exact SHA on the remote branch. Failed
 development CI returns the task to rework on the same branch and PR. If a

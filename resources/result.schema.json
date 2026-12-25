@@ -27,6 +27,25 @@
       }
     },
     "notes": {"type": "string"},
+    "prDescription": {
+      "type": "object",
+      "properties": {
+        "summary": {"type": "string"},
+        "behavior": {"type": "array", "items": {"type": "string"}},
+        "verification": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["step", "expected"],
+            "properties": {"step": {"type": "string"}, "expected": {"type": "string"}},
+            "additionalProperties": false
+          }
+        },
+        "unverified": {"type": "array", "items": {"type": "string"}},
+        "risks": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": false
+    },
     "blockingReason": {"type": "string"}
   },
   "allOf": [

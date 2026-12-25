@@ -218,7 +218,8 @@ try {
             'It is not by itself a reason for blocked or changes-required',
             'a passing helper test does not show that the real operation calls the helper', 'neither an entry-point regression test nor a specific explanation of the gap',
             'missing browser evidence is not by itself a defect or a reason for blocked', 'steps to reproduce and expected outcomes, marked unverified',
-            'Question:, Optional: or Unchecked:', 'alone never justify changes-required or blocked', 'Do not reject a change over a speculative feature') {
+            'Question:, Optional: or Unchecked:', 'alone never justify changes-required or blocked', 'Do not reject a change over a speculative feature',
+            'A false, unverifiable or private statement', 'is a concrete defect: ', 'and quote it in summary. A riskNotes item is not enough') {
             Assert-Behavior $text.Contains($rule) "The $($path.name) lost the rule '$rule'."
         }
     }

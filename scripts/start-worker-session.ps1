@@ -366,6 +366,7 @@ try {
         conversationLanguage = [string]$config.conversationLanguage
         requiredChecks = @($config.workerRequiredChecks)
         verificationMode = "targeted"
+        publicationMode = Get-FactoryPublicationMode -Config $null -Task $task
         commitSize = Get-FactoryCommitSizePolicy $config
         testLeaseScript = Join-Path ([string]$context.pluginRoot) "scripts\test-lease.ps1"
         syncScript = Join-Path ([string]$context.pluginRoot) "scripts\sync-task.ps1"

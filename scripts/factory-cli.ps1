@@ -44,6 +44,7 @@ $pluginRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'console-setup.ps1')
 . (Join-Path $PSScriptRoot 'autopilot-intake.ps1')
 . (Join-Path $PSScriptRoot 'test-evidence.ps1')
+. (Join-Path $PSScriptRoot 'pr-description.ps1')
 # The CLI acts for whoever typed it, never for an actor inherited from a worker or the scheduler.
 Set-FactoryEventActor -Actor $(if ($env:CLAUDE_FACTORY_ORCHESTRATOR) { 'orchestrator' } else { 'operator' })
 
@@ -1059,6 +1060,8 @@ function Write-CliInspect {
         if ($prError) { Add-CliInspectLine -Lines $lines -Text "PR error: $prError" }
         $prRetryAfter = ConvertTo-CliLine (Get-CliProperty $pr 'retryAfter')
         if ($prError -and $prRetryAfter) { Add-CliInspectLine -Lines $lines -Text "Next PR push: not before $prRetryAfter. To retry now: factory pr $TaskId" }
+        if ((Get-CliProperty $pr 'description') -eq 'edited') { Add-CliInspectLine -Lines $lines -Text "PR description: $($script:EditedPrDescription)" }
+        if ((Get-CliProperty $pr 'template') -in @('ambiguous','malformed','oversized','unreadable')) { Add-CliInspectLine -Lines $lines -Text "PR template: $($pr.template), so the PR uses the Factory layout." }
     }
     Add-CliTestEvidence -Lines $lines -Evidence $testEvidence -Task $task
     $previewWorktree = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $task -Name "worktree")
@@ -1120,6 +1123,18 @@ function Write-CliInspect {
     foreach ($phase in 'workerResult','review','integration','production') {
         $mirror = Get-CliProperty (Get-CliProperty $task $phase) 'publicMirrorCheck'
         if ($mirror) { Add-CliInspectLine -Lines $lines -Text "Public mirror ($phase): $(ConvertTo-CliLine $mirror.summary)" }
+    }
+    $approved = Get-CliProperty $task 'review'
+    $approved = (Get-CliProperty $approved 'verdict') -eq 'approved' -and (Get-CliProperty $approved 'commit') -ceq $task.commit
+    if ($status -in @('awaiting-review','held') -and $task.commit -and -not $approved -and (Get-FactoryPublicationMode $null $task) -in @('pr','pr-only')) {
+        # The reviewer must see this text: an approval publishes it at once.
+        try {
+            $base = Read-FactoryPrGit $previewWorktree @('merge-base', "$($Config.remote)/$($Config.developmentBranch)", [string]$task.commit)
+            $prText = Get-FactoryPrReviewText $task $previewWorktree $base
+            foreach ($name in $prText.Keys) {
+                foreach ($line in @($prText[$name] -split "`n" | Where-Object { $_.Trim() })) { Add-CliInspectLine -Lines $lines -Text "PR text / ${name}: $line" }
+            }
+        } catch { Add-CliInspectLine -Lines $lines -Text 'PR text: unavailable. Check the worktree and its base before you approve.' }
     }
     $workerEventWarning = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $task -Name "workerEventWarning")
     if ($workerEventWarning) { Add-CliInspectLine -Lines $lines -Text "Warning: $workerEventWarning" }
@@ -1408,6 +1423,8 @@ function Write-CliGo {
     Write-Output "$($script:Tree.Bottom)$($script:Tree.Horizontal) $(if ($publicationMode -eq 'pr') { 'GitHub PR checks and merges determine completion.' } else { 'Candidate checks run in parallel; verified branch pushes remain sequential.' })"
 }
 
+$script:EditedPrDescription = 'edited on GitHub, so Factory left it unchanged. Its results can describe an earlier commit.'
+
 function Write-CliPr {
     param($Context, [string]$TaskId)
 
@@ -1418,6 +1435,7 @@ function Write-CliPr {
             '-Repository', [string]$Context.repositoryRoot, '-TaskId', $TaskId, '-PrAction', 'observe'
         )
         Write-Output "$($result.status) · $($result.url) · $($result.reason)"
+        if ((Get-CliProperty (Get-CliProperty $task 'pr') 'description') -eq 'edited') { Write-Output "PR description: $($script:EditedPrDescription)" }
         return
     }
     $result = Invoke-CliJsonScript -ScriptName 'open-task-pr.ps1' -Arguments @(
@@ -1428,6 +1446,7 @@ function Write-CliPr {
         return
     }
     Write-Output "PR #$([int]$result.number): $([string]$result.url)"
+    if ((Get-CliProperty $result 'description') -eq 'edited') { Write-Output "PR description: $($script:EditedPrDescription)" }
     Write-Output "Worker branch: $([string]$result.branch) @ $([string]$result.commit) -> $([string]$result.base)"
     Write-Output "Pilot PR is open. Inspect its checks in GitHub; Factory has not published the target branch."
 }

@@ -11,6 +11,14 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "factory-common.ps1")
 
+function Get-SyncPrDescription {
+    param($Task)
+    # Prepare clears the worker result, so the text waits in the preparation record.
+    $result = Get-FactoryNestedValue $Task 'workerResult'
+    $source = if ($null -ne $result) { $result } else { Get-FactoryNestedValue $Task 'syncPreparation' }
+    return Get-FactoryNestedValue $source 'prDescription'
+}
+
 function Get-ReworkSyncRecoveryMode {
     param($Task)
 
@@ -402,6 +410,9 @@ try {
         }
         if ($resolvedToBase.Count) { Set-FactoryProperty $result 'conflictsResolvedToBase' $resolvedToBase }
         if ($mirrorCheck) { Set-FactoryProperty $result 'publicMirrorCheck' $mirrorCheck }
+        # A plain rebase keeps the described behavior. A rebuilt or extended series needs its own text.
+        $prDescription = Get-FactoryNestedValue $testReport 'prDescription' $(if (-not $reworkRecoveryMode) { Get-SyncPrDescription $task })
+        if ($prDescription) { Set-FactoryProperty $result 'prDescription' $prDescription }
         $now = Get-FactoryUtcTimestamp
         $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
         try {
@@ -713,7 +724,6 @@ try {
             throw "Task '$TaskId' changed while sync was running; refusing to overwrite newer factory state."
         }
         Set-FactoryProperty -Target $currentTask -Name "commit" -Value $newCommit
-        Set-FactoryProperty -Target $currentTask -Name "workerResult" -Value $null
         Set-FactoryProperty -Target $currentTask -Name 'retainedCommitSizes' -Value $replayedSizes.sizes
         Set-FactoryProperty -Target $currentTask -Name "review" -Value $null
         Set-FactoryProperty -Target $currentTask -Name "approval" -Value $null
@@ -722,8 +732,10 @@ try {
             baseRef = $baseRef
             baseCommit = $baseCommit
             previousTests = @($previousTests)
+            prDescription = Get-SyncPrDescription $currentTask
             preparedAt = $now
         })
+        Set-FactoryProperty -Target $currentTask -Name "workerResult" -Value $null
         Set-FactoryProperty -Target $currentTask -Name 'syncConflict' -Value $null
         Set-FactoryProperty -Target $currentTask -Name "status" -Value "syncing"
         Set-FactoryProperty -Target $currentTask -Name "pendingInstructions" -Value "Re-run appropriate checks after synchronization with $baseRef, then finalize sync validation."

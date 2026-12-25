@@ -25,6 +25,9 @@ by itself a reason for `blocked` or `changes-required`.
   they never justify `changes-required` or `blocked`. If a review requests changes for
   another reason, the rework prompt tells the worker that these items are
   context.
+- In PR delivery, a false, unverifiable or private statement in the text that
+  Factory publishes is a concrete defect, not a `riskNotes` item. See
+  [PR description](PROJECT-CONFIG.md#pr-description).
 - A change in who can see or use something falls under the `access` category
   of `MY CALL`. See [Review and approval](FACTORY-OPERATIONS.md#10-review-and-approval).
 

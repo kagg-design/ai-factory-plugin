@@ -1,5 +1,7 @@
 #requires -Version 7.6
 Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'test-evidence.ps1')
+. (Join-Path $PSScriptRoot 'pr-description.ps1')
 
 function Get-FactoryReviewTaskSnapshot {
     param($Task)
@@ -97,6 +99,7 @@ function Get-FactoryReviewEvidence {
         acceptanceCriteria = Get-FactoryNestedValue $Task 'acceptanceCriteria' @()
         plan = Get-FactoryNestedValue $Task 'plan'
         workerNotes = Get-FactoryNestedValue $Task.workerResult 'notes'
+        workerPrDescription = Get-FactoryNestedValue $Task.workerResult 'prDescription'
         workerTests = @($evidence.checks)
         factorySecurity = $evidence.security
         workerSecurityClaims = @($evidence.securityClaims | ForEach-Object {
@@ -113,6 +116,9 @@ function Get-FactoryReviewEvidence {
         diff = $diff
         diffCheckPassed = $check.exitCode -eq 0
         factoryPluginRepository = Test-FactoryPluginRepository -RepositoryRoot $Context.repositoryRoot -BaseCommit $tip
+    }
+    if ((Get-FactoryPublicationMode -Config $Config -Task $Task) -in @('pr', 'pr-only')) {
+        $data.publishedPrText = Get-FactoryPrReviewText $Task $worktree $tip
     }
     $profile = Get-FactoryProjectProfile $Config
     if ($profile) { $data.verificationMode = $profile.verification }
@@ -167,6 +173,15 @@ current failed scan. unresolvedFailure true with another status means an earlier
 cleared by a scan of a clean commit. workerSecurityClaims are the worker's own unverified rows for that scan, with the
 command as reported. They never replace factorySecurity. A failed row in workerTests is a failed check.
 Factory scans again before publication, so a missing, stale or unbound record is only a residual risk.
+publishedPrText, present in a PR delivery, becomes public automatically when you approve.
+workerPrDescription is the worker's raw input for it. Compare every statement with the diff and the
+evidence. A false, unverifiable or private statement in publishedPrText is a concrete defect: require
+changes and quote it in summary. A riskNotes item is not enough. Unverifiable means a claimed result,
+such as a browser check or CI success, that no evidence field supports. Private means customers,
+people, accounts, internal systems or discussion. Rows marked worker and items under Not verified or
+Known risks are honest labels, not defects by themselves. If the private text is in Title, use
+blocked, because the worker cannot change it. Record is Factory's own footer. Factory later adds its
+own check results, a link to the Source issue in Record and the repository template.
 Never claim to have run a test. Give actionable file-specific findings and list any residual risks.
 Reply with exactly one JSON object, no markdown. Copy the full final commit hash exactly.
 {"commit":"40 lowercase hex digits","verdict":"approved","summary":"concise review","riskNotes":[],"humanCall":{"required":false,"reason":"","categories":[],"plan":"","risks":[],"rollback":""}}

@@ -3,22 +3,7 @@ Set-StrictMode -Version 2.0
 
 # By default a low-risk auto-GO task gets one ticket report after production. The
 # structured record is built only from native state so a later inbox or event
-# log can display it. Text leaves the machine: redact secrets and local paths.
-function ConvertTo-FactoryReportText {
-    param($Text, [int]$MaximumLength = 400)
-    $value = ([string]$Text) -replace '\s+', ' '
-    $value = [regex]::Replace($value, '(?i)\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|xox[abprs]-[A-Za-z0-9-]{8,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})', '[redacted]')
-    $value = [regex]::Replace($value, '(?i)\b(password|passwd|secret|token|api[_-]?key|private[_-]?key|credential)(s?\s*[:=]\s*)\S+', '$1$2[redacted]')
-    # Internal hosts and their URLs: localhost, private IPv4, local-only
-    # suffixes and staging hosts. Public hosts such as github.com stay.
-    $value = [regex]::Replace($value, '(?i)(?<![\w.-])(?:[a-z][a-z0-9+.-]*://)?(?:[\w-]+@)?(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|(?:[\w-]+\.)+(?:local|localhost|internal|intranet|corp|lan|home\.arpa|test)|(?:[\w-]+\.)*[\w-]*staging[\w-]*(?:\.[\w-]+)+)(?::\d+)?(?![\w-]|\.[\w-])(?:/[^\s''"`<>|]*)?', '[internal]')
-    $value = [regex]::Replace($value, '(?i)(?<![\w/])[a-z]:[\\/][^\s''"`<>|]*', '[path]')
-    $value = [regex]::Replace($value, '\\\\[^\s''"`<>|]+', '[path]')
-    $value = [regex]::Replace($value, '(?<![\w.:/~-])~?/(?:[\w.@-]+/)+[\w.@-]*', '[path]')
-    $value = $value.Trim()
-    if ($value.Length -gt $MaximumLength) { $value = $value.Substring(0, $MaximumLength - 3).TrimEnd() + '...' }
-    return $value
-}
+# log can display it. ConvertTo-FactoryReportText redacts text that leaves the machine.
 
 function Test-FactoryAsanaProductionReportsEnabled {
     param($Config)

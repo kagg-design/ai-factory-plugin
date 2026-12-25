@@ -81,6 +81,7 @@ public static class ProfileGitHub {
             Console.WriteLine(File.Exists(file) ? "["+File.ReadAllText(file)+"]" : "[]");
         } else if (cmd.Contains("POST repos/example/demo/pulls")) {
             File.Copy(Path.Combine(root,"pull"),Path.Combine(root,"opened"));
+            File.Copy(args[Array.IndexOf(args,"--input")+1],Path.Combine(root,"posted"));
             Console.WriteLine("{}");
         } else if (cmd.EndsWith("GET repos/example/demo/pulls/7")) Console.WriteLine(File.ReadAllText(Path.Combine(root,"opened")));
         else return 2;
@@ -133,7 +134,7 @@ $wpConfig = Join-Path $wp 'wp-config.php'
     $item.worktree = $worker.worktree
     $prompt = Get-Content -LiteralPath (Join-Path $context.sessionsPath "$(ConvertTo-FactoryTaskArtifactName $item.id)-a1-prompt.txt") -Raw
     Assert-Profile ($prompt -match '"verificationMode":\s*"ci"' -and $prompt -match 'Regression details' -and $prompt -match 'projectCheckScript' -and
-        $prompt -match 'deferred until the PR exists' -and $prompt -match 'not test\s+execution') 'Worker lost CI instructions or discussion.'
+        $prompt -match 'deferred until the PR exists' -and $prompt -match '"publicationMode":\s*"pr-only"' -and $prompt -match 'not test\s+execution') 'Worker lost CI instructions or discussion.'
     Assert-Profile (-not (Test-Path (Join-Path $item.worktree '.env'))) 'Copied the development environment into the CI worker.'
     Assert-Profile ((Invoke-ProfileGit $item.worktree @('rev-parse','HEAD')) -ceq (Invoke-ProfileGit $repo @('rev-parse','origin/main'))) 'Worker accepted a GitHub-supplied base.'
     [IO.File]::WriteAllText((Join-Path $item.worktree 'change.txt'),'change')
@@ -143,7 +144,8 @@ $wpConfig = Join-Path $wp 'wp-config.php'
     $null = Invoke-ProfileGit $item.worktree @('add','.')
     $null = Invoke-ProfileGit $item.worktree @('commit','-m','Worker')
     $item.commit = Invoke-ProfileGit $item.worktree @('rev-parse','HEAD')
-    $item.workerResult = [pscustomobject]@{commit=$item.commit; status='completed';tests=@()}
+    $item.workerResult = [pscustomobject]@{commit=$item.commit; status='completed';tests=@()
+        prDescription=[pscustomobject]@{summary='Submit now saves the form.';verification=@([pscustomobject]@{step='Submit the form.';expected='The entry is saved.'})}}
     $reviewPath = Join-Path $context.sessionsPath 'review.json'
     $review = [pscustomobject]@{commit=$item.commit;verdict='approved';summary='Reviewed.';riskNotes=@();humanCall=@{required=$false;reason=''}}
     $item.status = 'awaiting-review'
@@ -219,6 +221,9 @@ $wpConfig = Join-Path $wp 'wp-config.php'
         $null = Invoke-ProfileScript scripts/confirm-merge-gate.ps1 ($actionArgs + @('-Yes')) -Refuse
         if ($delivery -eq 'pr-only') {
             Assert-Profile ($saved.review.projectChecks.tests[-1].status -eq 'skipped') 'Deferred CI reported as passed.'
+            $posted = (Read-FactoryJson (Join-Path $temp 'posted')).body
+            Assert-Profile ($posted.Contains('Submit now saves the form.') -and $posted.Contains('The entry is saved.') -and
+                $posted.Contains('Related to #42') -and $posted -notmatch 'Fixes|Regression details|Test submit') $posted
         }
         $null = Invoke-ProfileScript scripts/integrate-pr-task.ps1 $actionArgs -Refuse
         if ($delivery -eq 'local') {
@@ -248,7 +253,7 @@ $wpConfig = Join-Path $wp 'wp-config.php'
     [IO.File]::WriteAllText((Join-Path $temp 'opened'),($pull | ConvertTo-Json -Depth 6 -Compress))
     $mismatch = Invoke-ProfileScript factory.ps1 @('pr',$item.id,'-NoReconcile')
     Assert-Profile ($mismatch -match 'pr-failed') 'Replaced PR head received a stale pass.'
-    Assert-Profile ([IO.File]::ReadAllText((Join-Path $temp 'requests')) -notmatch 'PUT |DELETE |PATCH |/merge') 'Unexpected remote mutation.'
+    Assert-Profile ([IO.File]::ReadAllText((Join-Path $temp 'requests')) -cnotmatch 'PUT |DELETE |PATCH |/merge') 'Unexpected remote mutation.'
     Write-Output 'Project profile, GitHub intake and handoff checks passed.'
 } finally {
     foreach ($key in $previous.Keys) {

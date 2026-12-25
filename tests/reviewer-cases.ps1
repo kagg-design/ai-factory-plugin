@@ -41,6 +41,7 @@ try {
     $checked = $task | ConvertTo-Json -Depth 40 | ConvertFrom-Json -DateKind String
     $unit = [pscustomobject]@{ command = 'phpunit tests/SecurityTest.php'; status = 'passed'; summary = 'ok' }
     $checked.workerResult.tests = @($unit, [pscustomobject]@{ command = 'security-check.ps1'; status = 'passed'; summary = 'claimed-pass-text' })
+    Set-FactoryProperty $checked.workerResult 'prDescription' ([pscustomobject]@{ summary = 'Public change text.' })
     $sentinel = 'raw-scanner-sentinel-do-not-relay'
     $scanConfig = $config | ConvertTo-Json -Depth 40 | ConvertFrom-Json -DateKind String
     Set-FactoryProperty $scanConfig 'repo' 'reviewer-fixture'
@@ -63,6 +64,14 @@ try {
     Write-GoogleFixtureState $Context $state
     $payload = (Get-FactoryReviewEvidence $Context $config $checked).payload
     $seen = $payload | ConvertFrom-Json -DateKind String
+    Assert-GooglePilot ($seen.workerPrDescription.summary -ceq 'Public change text.') 'The reviewer lost the worker text.'
+    Assert-GooglePilot ($null -eq $seen.PSObject.Properties['publishedPrText']) 'Direct delivery offered PR text for review.'
+    $delivery = $checked | ConvertTo-Json -Depth 40 | ConvertFrom-Json -DateKind String
+    Set-FactoryProperty $delivery 'publicationMode' 'pr-only'
+    $delivery.workerResult.prDescription.summary = 'Asked @octocat, fixes #9. Verified in Chrome.'
+    $public = ((Get-FactoryReviewEvidence $Context $config $delivery).payload | ConvertFrom-Json -DateKind String).publishedPrText
+    Assert-GooglePilot ($public.Summary.StartsWith('Asked @ octocat, fixes No. 9. Verified in Chrome.') -and $public.Title -and
+        $public.'Completed checks'.Contains('phpunit tests/SecurityTest.php') -and $public.'Not verified' -and $public.Record.Contains("Reviewed commit: $commit")) 'The reviewer did not see the text that Factory publishes.'
     Assert-GooglePilot ($seen.factorySecurity.status -eq 'skipped' -and $seen.factorySecurity.scope -eq 'current' -and
         @($seen.workerTests).Count -eq 1 -and $seen.workerTests[0].command -ceq $unit.command -and
         @($seen.workerSecurityClaims).Count -eq 1 -and $seen.workerSecurityClaims[0].status -ceq 'passed' -and
