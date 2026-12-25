@@ -531,7 +531,7 @@ try {
     if ($LASTEXITCODE -eq 0) {
         $series = Get-FactoryTaskCommitSeries -Worktree $worktree -Commit $commit -BaseRef $baseRef
         if ($series.baseCommit -cne $baseCommit) { throw "Task series is not based on current '$baseRef'." }
-        $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $worktree -Task $task -AllowTaskOwnedSession -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
+        $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $worktree -Task $task -AllowTaskOwnedSession -BaseRef $baseCommit -RepositoryRoot $repositoryRoot -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
         $preparation = Get-FactoryNestedValue -Target $task -Name "syncPreparation"
         $alreadyPrepared = (
             [string]$task.status -eq "syncing" -and
@@ -656,7 +656,7 @@ try {
             throw 'Automatic sync requires all retained commits to survive replay.'
         }
         $replayedSizes = Get-ReplayedCommitSizes -Worktree $worktree -OldSeries $series -NewSeries $newSeries -Sizes $sizes -ResetTo $sizeResult.resetTo
-        $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $worktree -Task $task -AllowTaskOwnedSession -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
+        $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $worktree -Task $task -AllowTaskOwnedSession -BaseRef $baseCommit -RepositoryRoot $repositoryRoot -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
     } catch {
         & $controlGit -c core.longpaths=true -C $worktree reset --hard $oldCommit 1> $null 2> $null
         throw

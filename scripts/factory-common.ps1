@@ -2171,10 +2171,433 @@ function Get-FactoryProjectProfile {
     if ($profile.version -ne 1 -or $profile.stack -notin @('generic','laravel','wordpress') -or
         $profile.verification -notin @('ci','targeted') -or $profile.dependencies -notin @('auto','none') -or
         $profile.checks -isnot [array]) { throw 'Invalid projectProfile settings. See factory help init.' }
-    if ($profile.verification -eq 'ci' -and ($profile.dependencies -ne 'none' -or $profile.checks.Count -or
+    if ((Get-FactoryNestedValue $profile 'installScripts' $false) -isnot [bool]) { throw 'projectProfile.installScripts must be true or false.' }
+    if ($profile.verification -eq 'ci' -and ($profile.checks.Count -or
         (Get-FactoryPublicationMode $Config) -notin @('pr','pr-only'))) { throw 'CI-only verification requires PR delivery without local commands.' }
     foreach ($check in $profile.checks) { Assert-FactoryProjectCheck $check }
     return $profile
+}
+
+function Read-FactoryDependencyManifest {
+    param([string]$Path)
+    try { $document = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -AsHashtable -NoEnumerate -DateKind String }
+    catch { throw "Cannot prepare dependencies: '$Path' is not valid JSON." }
+    if ($document -isnot [Collections.IDictionary]) { throw "Cannot prepare dependencies: '$Path' is not a JSON object." }
+    return $document
+}
+
+function Resolve-FactoryDependencyPath {
+    param([string]$Worktree, [string]$Value, [string]$Setting, [string]$Hint = "Use a directory inside the project such as '.vendor'.")
+
+    # Composer expands ~, $VAR, %VAR% and {$key}. Accept only literal subdirectories.
+    $relative = $Value.Replace('\', '/') -replace '^(?:\./)+', '' -replace '/$', ''
+    $segments = $relative.Split('/')
+    $device = @($segments -match '^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3]) *(?:\.|$)')
+    if ($device.Count) { $Hint = "'$($device[0])' is a reserved Windows device name. $Hint" }
+    $unsafe = $device.Count -or @($segments -match '^$|^\.git$|[. ]$').Count -or $relative -match '[:~$%{}*?"<>|\x00-\x1f]'
+    $path = if (-not $unsafe) { [IO.Path]::GetFullPath((Join-Path $Worktree $relative)) }
+    if ($unsafe -or -not (Test-FactoryPathInsideRoot $path $Worktree)) {
+        throw "Unsafe $Setting '$Value' in '$Worktree'. $Hint Nothing was installed."
+    }
+    return $path
+}
+
+function Get-FactoryComposerInstallerDirectories {
+    param([string]$Worktree, $Extra)
+
+    # composer/installers and the WordPress core installers place packages
+    # outside vendor-dir. Return the fixed part of each configured path.
+    # Call get_Keys(): .Keys returns the entry when JSON contains that name.
+    if ($Extra -isnot [Collections.IDictionary]) { return }
+    $hint = "Use a directory inside the project such as 'wp-content/plugins/{`$name}/'."
+    $paths = $Extra['installer-paths']
+    if ($paths -is [Collections.IDictionary]) {
+        foreach ($value in $paths.get_Keys()) {
+            $sample = $value
+            foreach ($name in '{$name}', '{$vendor}', '{$type}') { $sample = $sample.Replace($name, 'package') }
+            $null = Resolve-FactoryDependencyPath $Worktree $sample "Composer installer-paths entry '$value', resolved as" $hint
+            $fixed = ($value.Replace('\', '/') -split '\{\$', 2)[0]
+            if ($fixed -ne $value.Replace('\', '/')) { $fixed = $fixed.Substring(0, $fixed.LastIndexOf('/') + 1) }
+            if ($fixed -in '', './') { $Worktree } else { Resolve-FactoryDependencyPath $Worktree $fixed 'Composer installer-paths entry' $hint }
+        }
+    }
+    $core = $Extra['wordpress-install-dir']
+    foreach ($value in @($(if ($core -is [Collections.IDictionary]) { $core.get_Values() } else { $core }) | Where-Object { $_ })) {
+        Resolve-FactoryDependencyPath $Worktree $value 'Composer wordpress-install-dir' "Use a directory inside the project such as 'wordpress'."
+    }
+}
+
+function Assert-FactoryComposerPackageNames {
+    param([string]$Worktree, [string]$LockPath)
+
+    # Composer appends the name from the lock file to vendor-dir without a check.
+    $lock = Read-FactoryDependencyManifest $LockPath
+    foreach ($package in @($lock['packages']) + @($lock['packages-dev'])) {
+        if ($package -isnot [Collections.IDictionary]) { continue }
+        $null = Resolve-FactoryDependencyPath $Worktree ([string]$package['name']) 'composer.lock package name' 'Recreate the lock file with Composer.'
+    }
+}
+
+function Get-FactoryDependencyLink {
+    param([string]$Worktree, [string[]]$Paths)
+
+    # Return the first link on the way from the worktree to a destination.
+    foreach ($path in $Paths) {
+        $current = $Worktree
+        foreach ($part in [IO.Path]::GetRelativePath($Worktree, $path).Split([IO.Path]::DirectorySeparatorChar)) {
+            $current = Join-Path $current $part
+            try { $attributes = [IO.File]::GetAttributes($current) }
+            catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { break }
+            if ($attributes -band [IO.FileAttributes]::ReparsePoint) { return $current }
+        }
+    }
+    return ''
+}
+
+function Get-FactoryLinkType {
+    param([string]$Path)
+
+    # HardLink, SymbolicLink or Junction. A file counts as a hard link when it
+    # has another name anywhere on the volume.
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($item) { return [string]$item.LinkType }
+    return ''
+}
+
+function Assert-FactoryDependencyLink {
+    param([string]$Worktree, [string]$Link, [switch]$Installed)
+    if ($Link -and $Installed) {
+        throw "The package manager created the link '$Link' to a location outside '$Worktree', for example for a Composer path repository. Use a package from a registry or a directory inside the project, then retry."
+    }
+    if ($Link) {
+        throw "Refusing to prepare dependencies in '$Worktree' through the link '$Link'. Stop a running preview or remove the link itself, then retry. Factory installs a separate copy in each worktree."
+    }
+}
+
+function Assert-FactoryDependencyTree {
+    param([string]$Worktree, [string[]]$Directories, [switch]$Installed)
+
+    # Links between packages of one worktree are normal. A link to another
+    # checkout would let the package manager write there.
+    $pending = [Collections.Generic.Stack[string]]::new()
+    foreach ($directory in $Directories) { $pending.Push($directory) }
+    while ($pending.Count) {
+        $directory = $pending.Pop()
+        if (-not [IO.Directory]::Exists($directory)) { continue }
+        foreach ($entry in [IO.DirectoryInfo]::new($directory).EnumerateFileSystemInfos()) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $target = try { $entry.ResolveLinkTarget($true) } catch { $null }
+                if (-not $target -or -not (Test-FactoryPathInsideRoot $target.FullName $Worktree) -or
+                    (Get-FactoryDependencyLink $Worktree $target.FullName)) {
+                    Assert-FactoryDependencyLink $Worktree $entry.FullName -Installed:$Installed
+                }
+            } elseif ($entry -is [IO.DirectoryInfo]) { $pending.Push($entry.FullName) }
+        }
+    }
+}
+
+function Get-FactoryNpmDirectories {
+    param([string]$Worktree, [string]$LockPath)
+
+    # npm also replaces node_modules in each workspace and linked package.
+    $directories = [Collections.Generic.List[string]]::new()
+    $directories.Add((Join-Path $Worktree 'node_modules'))
+    $packages = (Read-FactoryDependencyManifest $LockPath)['packages']
+    if ($packages -is [Collections.IDictionary]) {
+        $hint = 'Each package must stay inside the project. Fix package.json and recreate the lock file.'
+        $setting = "$(Split-Path $LockPath -Leaf) package path"
+        # npm also installs in the target of a link, which needs no key of its own.
+        $paths = @(foreach ($key in $packages.get_Keys()) {
+            $key
+            $package = $packages[$key]
+            if ($package -is [Collections.IDictionary] -and $package.Contains('link') -and ($package['link'] -isnot [bool] -or $package['link'])) { [string]$package['resolved'] }
+        }) | Where-Object { $_ } | ForEach-Object { $_.Replace('\', '/') }
+        # Check the complete path. The location below ends at its first node_modules.
+        foreach ($path in $paths) {
+            if (@($path.Split('/') -match '^$|[. ]$|:').Count) { throw "Unsafe $setting '$path' in '$Worktree'. $hint Nothing was installed." }
+        }
+        $locations = @($paths -replace '(?:^|/)node_modules(?:/.*)?$', '' | Where-Object { $_ } | Sort-Object -Unique)
+        foreach ($location in $locations) {
+            $directories.Add((Join-Path (Resolve-FactoryDependencyPath $Worktree $location $setting $hint) 'node_modules'))
+        }
+    }
+    return $directories.ToArray()
+}
+
+function Test-FactoryNpmInstallation {
+    param([string]$Worktree, [string]$LockPath)
+
+    # npm records what it installed in the format of package-lock.json.
+    $recordPath = Join-Path $Worktree 'node_modules/.package-lock.json'
+    if (-not [IO.File]::Exists($recordPath)) { return $false }
+    try {
+        $locked = (Read-FactoryDependencyManifest $LockPath)['packages']
+        $installed = (Read-FactoryDependencyManifest $recordPath)['packages']
+    } catch { return $false }
+    if ($locked -isnot [Collections.IDictionary] -or $installed -isnot [Collections.IDictionary]) { return $false }
+    foreach ($key in $installed.get_Keys()) { if (-not $locked.Contains($key)) { return $false } }
+    foreach ($key in $locked.get_Keys()) {
+        if (-not $key) { continue }
+        if ($locked[$key] -isnot [Collections.IDictionary]) { return $false }
+        # npm leaves out optional packages for other platforms.
+        $optional = [bool]$locked[$key]['optional']
+        if (-not $installed.Contains($key)) { if ($optional) { continue } else { return $false } }
+        if ($installed[$key] -isnot [Collections.IDictionary]) { return $false }
+        foreach ($name in 'version', 'resolved', 'integrity', 'link') {
+            if ([string]$locked[$key][$name] -cne [string]$installed[$key][$name]) { return $false }
+        }
+        if (-not $optional -and -not [IO.Directory]::Exists((Join-Path $Worktree $key))) { return $false }
+    }
+    return $true
+}
+
+function Read-FactoryDependencyStamp {
+    param([string]$Path, [bool]$Scripts)
+
+    # ' no-scripts' marks packages whose scripts and plugins never ran. They are
+    # not reusable after the operator turns scripts on.
+    $text = if ([IO.File]::Exists($Path)) { [IO.File]::ReadAllText($Path).Trim() } else { '' }
+    $marked = $text -clike '* no-scripts'
+    return [pscustomobject]@{
+        hash = $text -creplace ' no-scripts$', ''
+        suffix = if ($marked) { ' no-scripts' } else { '' }
+        reusable = $text -cne 'incomplete' -and -not ($Scripts -and $marked)
+    }
+}
+
+function Set-FactoryDependencyIncomplete {
+    param([string]$Worktree, [string]$StampPath)
+
+    # Package metadata can match a lock although an installation stopped halfway
+    # or a lifecycle script failed. This stamp disables the metadata comparison.
+    if ([IO.Directory]::Exists((Split-Path $StampPath -Parent)) -and -not (Get-FactoryDependencyLink $Worktree $StampPath)) {
+        [IO.File]::WriteAllText($StampPath, 'incomplete', $script:FactoryUtf8NoBom)
+    }
+}
+
+function Test-FactoryNpmGitSource {
+    param([string]$Value)
+
+    # Accept only what npm cannot read as a Git source: versions, ranges, tags,
+    # local paths and plain web addresses. 'user/name' means GitHub.
+    if ($Value -notmatch '[/:]' -or $Value -match '^(?:file:|npm:|workspace:|~?/|\.|\\)') { return $false }
+    if ($Value -notmatch '^https?://(?:[^/?#\s\\]*@)?([a-z0-9.-]+)(?::[0-9]*)?(/[^?#\s\\]*)?(?:[?#]\S*)?\z') { return $true }
+    $location = ($Matches[1] -replace '^www\.', '') + $Matches[2]
+    if ($location -notmatch '^(?:github\.com|gitlab\.com|bitbucket\.org|gist\.github\.com|git\.sr\.ht)(?:/|\z)') { return $false }
+    # npm clones a repository address of these hosts, but downloads an archive.
+    return $location -match '/\.|%2e' -or $location -notmatch ('^(?:github\.com/[^/]+/[^/]+/(?:archive|releases)/|gitlab\.com/.+/(?:-/|archive\.tar\.gz)|' +
+        'bitbucket\.org/[^/]+/[^/]+/get/|gist\.github\.com/[^/]+/[^/]+/raw/|git\.sr\.ht/[^/]+/[^/]+/archive/)')
+}
+
+function Get-FactoryNpmGitPackages {
+    param([string]$Name, $Package)
+
+    # Name every package that a package.json, a lock file or an entry takes from
+    # Git. Omit the address: it can contain a password. The path of a link is
+    # checked with the destinations.
+    foreach ($field in @('version') + @(if ($Package['link'] -isnot [bool] -or -not $Package['link']) { 'resolved' })) {
+        if (Test-FactoryNpmGitSource ([string]$Package[$field])) { $Name }
+    }
+    foreach ($section in 'packages', 'dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'overrides') {
+        $entries = $Package[$section]
+        if ($entries -isnot [Collections.IDictionary]) { continue }
+        foreach ($key in $entries.get_Keys()) {
+            $entry = $entries[$key]
+            if ($entry -isnot [Collections.IDictionary]) {
+                if (Test-FactoryNpmGitSource ([string]$entry)) { $key }
+            } elseif ($section -eq 'overrides') { Get-FactoryNpmGitPackages $key @{overrides=$entry} } else { Get-FactoryNpmGitPackages $key $entry }
+        }
+    }
+}
+
+function Get-FactoryNpmManifests {
+    param([string]$Worktree, [string[]]$Directories)
+    foreach ($directory in $Directories) { [IO.Path]::GetRelativePath($Worktree, (Join-Path (Split-Path $directory -Parent) 'package.json')).Replace('\', '/') }
+}
+
+function Assert-FactoryNpmSources {
+    param([string]$Worktree, [string[]]$Files)
+
+    # For a Git package npm can start a second installation that runs scripts
+    # despite --ignore-scripts. npm even fetches one that only package.json
+    # names, before it reports that the lock file is out of date.
+    foreach ($file in $Files) {
+        $path = Join-Path $Worktree $file
+        if (-not [IO.File]::Exists($path)) { continue }
+        $found = @(Get-FactoryNpmGitPackages $file (Read-FactoryDependencyManifest $path))
+        if ($found.Count) {
+            throw "Refusing to install npm packages in '$Worktree': $file takes '$($found[0])' from Git. CI-only projects do not install packages from Git. Nothing was installed. Use a registry version or an archive address, or let an operator install by hand. Steps: docs/dev/PROJECT-CONFIG.md, 'Install scripts changed by a task'."
+        }
+    }
+}
+
+function Get-FactoryInstallDeclarations {
+    param([string]$File, [string]$Json)
+
+    # Map each declaration that makes an installation run code to its value.
+    $found = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+    $document = if ($Json.Trim()) { $Json.TrimStart([char]0xfeff) | ConvertFrom-Json -AsHashtable -NoEnumerate -DateKind String }
+    if ($document -isnot [Collections.IDictionary]) { return $found }
+    $name = ($File -split '/')[-1]
+    if ($name -in 'package.json', 'composer.json' -and $document['scripts'] -is [Collections.IDictionary]) {
+        foreach ($script in $document['scripts'].get_Keys()) { $found["$File script '$script'"] = ConvertTo-Json $document['scripts'][$script] -Depth 20 -Compress }
+    }
+    if ($name -eq 'composer.json') {
+        # Without the setting, Composer allows every plugin for an older lock file.
+        $settings = $document['config']
+        $found["$File config.allow-plugins"] = if ($settings -is [Collections.IDictionary] -and $settings.Contains('allow-plugins')) { ConvertTo-Json $settings['allow-plugins'] -Depth 20 -Compress } else { '' }
+    }
+    if ($name -eq 'composer.lock') {
+        # Composer reads a missing version as 1.1.0. Newer versions are all equal here.
+        $api = [string]($document['plugin-api-version'] ?? '1.1.0')
+        $version = if ($api -match '^[0-9]+\.[0-9]+\.[0-9]+\z') { $api -as [version] }
+        $found["$File plugin-api-version below 2.2.0"] = if (-not $version -or $version -lt [version]'2.2.0') { $api } else { '' }
+        foreach ($package in @($document['packages']) + @($document['packages-dev'])) {
+            if ($package -and $package['type'] -in 'composer-plugin', 'composer-installer') { $found["$File plugin '$($package['name'])'"] = ConvertTo-Json $package -Depth 100 -Compress }
+        }
+    }
+    if ($name -in 'package-lock.json', 'npm-shrinkwrap.json' -and $document['packages'] -is [Collections.IDictionary]) {
+        foreach ($key in $document['packages'].get_Keys()) {
+            $package = $document['packages'][$key]
+            if ($key -and $package -is [Collections.IDictionary] -and $package['hasInstallScript']) { $found["$File install script of '$key'"] = "$($package['version'])|$($package['resolved'])|$($package['integrity'])" }
+        }
+    }
+    return $found
+}
+
+function Get-FactoryInstallSettings {
+    param([string]$Manager)
+
+    # These settings matter without scripts too: a proxy receives the tokens of the operator.
+    # auth.json can hold any Composer setting, not only credentials.
+    if ($Manager -eq 'npm') { '.npmrc', '.yarnrc', '.yarnrc.yml' } else { 'auth.json' }
+}
+
+function Assert-FactoryCopiedSettings {
+    param([string]$Worktree, $Config, [string]$RepositoryRoot, $Operations)
+
+    # The operator can have Factory copy a settings file into each worktree. The
+    # worker can edit that copy, and sync does not copy it again. Only the private
+    # configuration decides which files are copies: a worker can change what Git
+    # ignores and what the base contains. Return the files that match their source.
+    $copies = @(Get-FactoryNestedValue $Config 'copyIgnoredFiles' @() | Where-Object { $_ })
+    foreach ($operation in $Operations) {
+        foreach ($file in @(Get-FactoryInstallSettings $operation.manager)) {
+            $source = Join-Path $RepositoryRoot $file
+            if (-not @($copies | Where-Object { Test-FactorySamePath (Join-Path $RepositoryRoot $_) $source }).Count) { continue }
+            $path = Join-Path $Worktree $file
+            $refusal = "Refusing to run '$($operation.displayCommand)' in '$Worktree'"
+            # Through a link an edit of the copy also changes the source, so that both stay the same.
+            foreach ($item in $path, $source) {
+                $type = Get-FactoryLinkType $item
+                if ($type) { throw "${refusal}: '$item' is a link ($type), not a separate file. An edit through a link also changes its target. Nothing was installed. Review '$source', replace the link with a regular file, then retry." }
+            }
+            $copy, $original = foreach ($item in $path, $source) { if ([IO.File]::Exists($item)) { Get-FactoryFileSha256 $item } else { '' } }
+            if ($copy -cne $original) {
+                throw "${refusal}: $file is not the same as '$source', from which Factory copies it. One of the two was changed or removed. Nothing was installed. Review both files, make them the same, then retry. If Git tracks $file, remove it from copyIgnoredFiles instead."
+            }
+            if ($copy) { $file }
+        }
+    }
+}
+
+function Assert-FactoryTaskInstallChanges {
+    param([string]$Worktree, [string]$BaseRef, $Operations, [bool]$Scripts, [string[]]$CopiedFiles)
+
+    # Factory installs outside the permission mode of the worker. Do not run
+    # there what the task itself added or changed. Changes from the base are fine.
+    $git = @('-C', $Worktree, '--no-replace-objects')
+    $base = Invoke-FactoryNativeProcess git ($git + @('merge-base', 'HEAD', $BaseRef)) -TimeoutSeconds 30
+    if ($base.exitCode) { throw "Cannot compare install scripts in '$Worktree' with '$BaseRef': $($base.output)" }
+    foreach ($operation in $Operations) {
+        $files = if ($operation.manager -eq 'composer') { 'composer.json', 'composer.lock' } else {
+            $operation.lockFile
+            Get-FactoryNpmManifests $Worktree $operation.directories
+        }
+        $changed = @(foreach ($file in @(Get-FactoryInstallSettings $operation.manager | Where-Object { $_ -notin $CopiedFiles })) {
+            $path = Join-Path $Worktree $file
+            $current = if ([IO.File]::Exists($path)) { [IO.File]::ReadAllText($path) }
+            $read = Invoke-FactoryNativeProcess git ($git + @('show', "$($base.stdout.Trim()):$file")) -TimeoutSeconds 30
+            $before = if (-not $read.exitCode) { $read.stdout.TrimStart([char]0xfeff) }
+            if (($null -eq $current) -ne ($null -eq $before) -or
+                "$current".Replace("`r`n", "`n").TrimEnd("`n") -cne "$before".Replace("`r`n", "`n").TrimEnd("`n")) { $file }
+        }) + @(foreach ($file in @(if ($Scripts) { $files })) {
+            $path = Join-Path $Worktree $file
+            if (-not [IO.File]::Exists($path)) { continue }
+            $current = Get-FactoryInstallDeclarations $file ([IO.File]::ReadAllText($path))
+            # A file that is absent from the base has only new declarations.
+            $read = Invoke-FactoryNativeProcess git ($git + @('show', "$($base.stdout.Trim()):$file")) -TimeoutSeconds 30
+            $before = Get-FactoryInstallDeclarations $file $(if (-not $read.exitCode) { $read.stdout })
+            foreach ($name in $current.get_Keys()) { if ($current[$name] -cne [string]$before[$name]) { $name } }
+        })
+        if ($changed.Count) {
+            $list = ($changed | Select-Object -First 5) -join ', '
+            if ($changed.Count -gt 5) { $list += " and $($changed.Count - 5) more" }
+            throw "Refusing to run '$($operation.displayCommand)' in '$Worktree': this task changes code or settings that the installation can use: $list. Nothing was installed. An operator can review the change and install it by hand. Steps: docs/dev/PROJECT-CONFIG.md, 'Install scripts changed by a task'."
+        }
+    }
+}
+
+function Get-FactoryInstallVariables {
+    param($Config)
+
+    # The operator names further variables for the installers in the private configuration.
+    if ($null -eq $Config -or $null -eq $Config.PSObject.Properties['installEnvironment']) { return }
+    $invalid = "Invalid installEnvironment in the project configuration. Fix it with 'factory config edit'."
+    if ($Config.installEnvironment -isnot [array]) { throw "$invalid It must be a list of variable names." }
+    $protected = 'PATH', 'NODE_OPTIONS', 'NoDefaultCurrentDirectoryInExePath', 'COREPACK_ENV_FILE', 'COMPOSER', 'COMPOSER_VENDOR_DIR', 'COMPOSER_BIN_DIR',
+        'npm_config_prefix', 'npm_config_node_options', 'npm_config_ignore_scripts', 'npm_config_allow_git', 'npm_config_script_shell', 'npm_config_git'
+    foreach ($name in $Config.installEnvironment) {
+        # Do not repeat the entry: it can be a complete assignment with a secret.
+        if ($name -isnot [string] -or $name -notmatch '\A[^=\s*?\x00-\x1f]+\z') { throw "$invalid Each entry must be the name of one variable, without a value or wildcard." }
+        # npm reads '-' and '_' in the name of a setting alike.
+        if ($name.Replace('-', '_') -in $protected) { throw "$invalid Factory controls '$name' during an installation." }
+        $name
+    }
+}
+
+function Get-FactoryInstallEnvironment {
+    param([string[]]$Names)
+
+    # npm replaces ${NAME} in .npmrc, and a task can write that file. Pass only
+    # what the installers need, so that no token of Factory can reach a server.
+    $keep = 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'OS', 'TEMP', 'TMP', 'NUMBER_OF_PROCESSORS',
+        'PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432', 'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ALLUSERSPROFILE', 'USERPROFILE', 'HOME',
+        'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'CommonProgramFiles',
+        'CommonProgramFiles(x86)', 'CommonProgramW6432', 'COMPOSER_HOME', 'COMPOSER_CACHE_DIR', 'PHPRC', 'PHP_INI_SCAN_DIR',
+        'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR'
+    $environment = @{}
+    foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+        # A proxy address can contain a password.
+        $proxy = $entry.Key -in 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY' -and $entry.Value -notmatch '@'
+        if ($entry.Key -notin $keep -and $entry.Key -notin $Names -and -not $proxy) { $environment[$entry.Key] = $null }
+    }
+    # cmd.exe would run an npm.cmd or composer.bat from the worktree first.
+    # Relative PATH entries resolve there too.
+    $environment.NoDefaultCurrentDirectoryInExePath = '1'
+    $environment.PATH = @($env:PATH.Split([IO.Path]::PathSeparator) | Where-Object { [IO.Path]::IsPathFullyQualified($_.Trim('"')) }) -join [IO.Path]::PathSeparator
+    # npm turns node-options of .npmrc into NODE_OPTIONS for its child processes.
+    # The environment overrides .npmrc, but npm ignores an empty value there.
+    $environment.npm_config_node_options = '--no-deprecation'
+    # Corepack would read its settings from .corepack.env in the worktree.
+    $environment.COREPACK_ENV_FILE = '0'
+    return $environment
+}
+
+function Get-FactoryNpmPrefix {
+    param([hashtable]$Environment)
+
+    # npm.cmd runs the npm that it finds below the configured prefix. Read the
+    # prefix of the operator where no .npmrc of a project applies.
+    $query = $Environment.Clone()
+    $query.Remove('npm_config_prefix')
+    $run = Invoke-FactoryNativeProcess (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') @('/d', '/s', '/c', 'npm prefix --global') `
+        -WorkingDirectory ([Environment]::SystemDirectory) -Environment $query -TimeoutSeconds 60 -KillProcessTreeOnTimeout
+    $prefix = ([string]$run.stdout).Trim()
+    if ($run.exitCode -or $prefix -match '[\r\n]' -or -not [IO.Path]::IsPathFullyQualified($prefix)) {
+        throw "Cannot read the global npm prefix. Nothing was installed. Run 'npm prefix --global' outside a project and fix npm. Output: $(Get-FactoryBoundedTextTail $run.output 1024)"
+    }
+    return $prefix
 }
 
 function Sync-FactoryWorktreeDependencies {
@@ -2184,16 +2607,28 @@ function Sync-FactoryWorktreeDependencies {
         [switch]$AllowTaskOwnedSession,
         [scriptblock]$Invoker = $null,
         [string]$LogDirectory = '',
-        $Config = $null
+        $Config = $null,
+        [string]$BaseRef = '',
+        # The checkout from which Factory copied the ignored files.
+        [string]$RepositoryRoot = ''
     )
 
     $profile = Get-FactoryProjectProfile $Config
     if ($profile -and $profile.dependencies -eq 'none') { return @() }
+    $installVariables = @(Get-FactoryInstallVariables $Config)
     $resolvedWorktree = [IO.Path]::GetFullPath($Worktree)
     if (-not (Test-Path -LiteralPath $resolvedWorktree -PathType Container)) {
         throw "Cannot install dependencies because worktree does not exist: $resolvedWorktree"
     }
     $operations = New-Object Collections.Generic.List[object]
+    # With CI-only verification these packages serve Git hooks. No local check
+    # would report an incomplete installation, so refuse instead of skipping.
+    $strict = $profile -and $profile.verification -eq 'ci'
+    # Unchanged install code can run a file or read a setting that the task
+    # changed. Only the operator can turn that code on for a CI-only project.
+    $scripts = -not $strict -or (Get-FactoryNestedValue $profile 'installScripts' $false)
+    $newSuffix = if ($scripts) { '' } else { ' no-scripts' }
+    $missingLock = "{0} declares dependencies but {1} is missing. Commit the lock file ('{2}' creates it), or set projectProfile.dependencies to none with 'factory config edit'. Worktree: "
 
     $composerManifest = Join-Path $resolvedWorktree "composer.json"
     $composerLock = Join-Path $resolvedWorktree "composer.lock"
@@ -2201,20 +2636,29 @@ function Sync-FactoryWorktreeDependencies {
         (Test-Path -LiteralPath $composerManifest -PathType Leaf) -and
         (Test-Path -LiteralPath $composerLock -PathType Leaf)
     ) {
-        $installedJson = Join-Path $resolvedWorktree "vendor\composer\installed.json"
-        $stampPath = Join-Path $resolvedWorktree "vendor\composer\.factory-composer-lock.sha256"
+        $manifest = Read-FactoryDependencyManifest $composerManifest
+        $settings = $manifest['config']
+        if ($settings -isnot [Collections.IDictionary]) { $settings = @{} }
+        $vendor = [string]($settings['vendor-dir'] ?? 'vendor')
+        $vendorPath = Resolve-FactoryDependencyPath $resolvedWorktree $vendor 'Composer vendor-dir'
+        $bin = ([string]($settings['bin-dir'] ?? '{$vendor-dir}/bin')).Replace('{$vendor-dir}', $vendor.TrimEnd('/', '\'))
+        $binPath = Resolve-FactoryDependencyPath $resolvedWorktree $bin 'Composer bin-dir'
+        $installedJson = Join-Path $vendorPath 'composer/installed.json'
+        $stampPath = Join-Path $vendorPath 'composer/.factory-composer-lock.sha256'
+        $directories = @($vendorPath, $binPath) + @(if ($strict -and $scripts) { Get-FactoryComposerInstallerDirectories $resolvedWorktree $manifest['extra'] })
+        $link = Get-FactoryDependencyLink $resolvedWorktree (@($stampPath, $installedJson) + $directories)
+        if ($strict) { Assert-FactoryDependencyLink $resolvedWorktree $link }
+        if ($strict) { Assert-FactoryComposerPackageNames $resolvedWorktree $composerLock }
         $lockHash = Get-FactoryFileSha256 -Path $composerLock
-        $stamp = if (Test-Path -LiteralPath $stampPath -PathType Leaf) {
-            ([IO.File]::ReadAllText($stampPath, (New-Object Text.UTF8Encoding($false)))).Trim()
-        } else { "" }
-        $current = $stamp -eq $lockHash -and (Test-Path -LiteralPath $installedJson -PathType Leaf)
-        if (-not $current -and (Test-Path -LiteralPath $installedJson -PathType Leaf)) {
+        $stamp = Read-FactoryDependencyStamp $stampPath $scripts
+        $current = $stamp.reusable -and $stamp.hash -eq $lockHash -and (Test-Path -LiteralPath $installedJson -PathType Leaf)
+        if (-not $current -and $stamp.reusable -and (Test-Path -LiteralPath $installedJson -PathType Leaf)) {
             try {
                 $lockedPackages = Get-FactoryComposerPackageFingerprint -Path $composerLock
                 $installedPackages = Get-FactoryComposerPackageFingerprint -Path $installedJson -Installed
                 $current = $lockedPackages -and $lockedPackages -eq $installedPackages
-                if ($current) {
-                    [IO.File]::WriteAllText($stampPath, $lockHash + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+                if ($current -and -not $link) {
+                    [IO.File]::WriteAllText($stampPath, $lockHash + $stamp.suffix + [Environment]::NewLine, $script:FactoryUtf8NoBom)
                 }
             } catch {
                 # Missing or malformed metadata must never skip installation.
@@ -2222,35 +2666,69 @@ function Sync-FactoryWorktreeDependencies {
             }
         }
         if (-not $current) {
+            Assert-FactoryDependencyLink $resolvedWorktree $link
+            $arguments = @('install', '--no-interaction', '--no-progress') + @(if (-not $scripts) { '--no-scripts', '--no-plugins' })
             $operations.Add([pscustomobject]@{
                 manager = "composer"
                 command = "composer"
-                arguments = @("install", "--no-interaction", "--no-progress")
-                displayCommand = "composer install --no-interaction --no-progress"
+                arguments = $arguments
+                displayCommand = "composer $arguments"
                 stampPath = $stampPath
-                sourceHash = $lockHash
+                sourceHash = $lockHash + $newSuffix
                 installedPath = $installedJson
+                directories = $directories
             })
         }
+    } elseif ($strict -and (Test-Path -LiteralPath $composerManifest -PathType Leaf)) {
+        # Platform requirements such as php and ext-json need no installation.
+        $manifest = Read-FactoryDependencyManifest $composerManifest
+        $required = @(foreach ($name in 'require', 'require-dev') { if ($manifest[$name] -is [Collections.IDictionary]) { $manifest[$name].get_Keys() } })
+        if (@($required | Where-Object { $_ -like '*/*' }).Count) { throw (($missingLock -f 'composer.json', 'composer.lock', 'composer update --no-install') + $resolvedWorktree) }
     }
 
-    $npmLock = Join-Path $resolvedWorktree "package-lock.json"
-    if (Test-Path -LiteralPath $npmLock -PathType Leaf) {
+    # npm ci reads npm-shrinkwrap.json instead of package-lock.json when both exist.
+    $npmLockName = if ($strict -and (Test-Path -LiteralPath (Join-Path $resolvedWorktree 'npm-shrinkwrap.json'))) { 'npm-shrinkwrap.json' } else { 'package-lock.json' }
+    $npmLock = Join-Path $resolvedWorktree $npmLockName
+    $npmNeeded = Test-Path -LiteralPath $npmLock -PathType Leaf
+    if ($strict) {
+        $npmManifest = Join-Path $resolvedWorktree 'package.json'
+        if (Test-Path -LiteralPath $npmManifest -PathType Leaf) {
+            $manifest = Read-FactoryDependencyManifest $npmManifest
+            $declared = @('dependencies', 'devDependencies', 'optionalDependencies', 'workspaces' | Where-Object { $manifest[$_] -and $manifest[$_].Count }).Count
+            if ($declared -and -not $npmNeeded) { throw (($missingLock -f 'package.json', 'package-lock.json', 'npm install --package-lock-only') + $resolvedWorktree) }
+            $npmNeeded = [bool]$declared
+        } elseif ($npmNeeded) {
+            # npm would search parent directories for a project to install.
+            throw "'$npmLock' has no package.json next to it. Restore package.json or remove the lock file."
+        }
+    }
+    if ($npmNeeded) {
         $nodeModules = Join-Path $resolvedWorktree "node_modules"
         $stampPath = Join-Path $nodeModules ".factory-package-lock.sha256"
+        $directories = if ($strict) { @(Get-FactoryNpmDirectories $resolvedWorktree $npmLock) } else { @($nodeModules) }
+        $link = Get-FactoryDependencyLink $resolvedWorktree (@($stampPath) + $directories)
+        if ($strict) { Assert-FactoryDependencyLink $resolvedWorktree $link }
         $lockHash = Get-FactoryFileSha256 -Path $npmLock
-        $stamp = if (Test-Path -LiteralPath $stampPath -PathType Leaf) {
-            ([IO.File]::ReadAllText($stampPath, (New-Object Text.UTF8Encoding($false)))).Trim()
-        } else { "" }
-        if ($stamp -ne $lockHash -or -not (Test-Path -LiteralPath $nodeModules -PathType Container)) {
+        $stamp = Read-FactoryDependencyStamp $stampPath $scripts
+        $current = $stamp.reusable -and $stamp.hash -eq $lockHash -and (Test-Path -LiteralPath $nodeModules -PathType Container)
+        if (-not $current -and $stamp.reusable -and (Test-FactoryNpmInstallation $resolvedWorktree $npmLock)) {
+            $current = $true
+            if (-not $link) { [IO.File]::WriteAllText($stampPath, $lockHash + $stamp.suffix + [Environment]::NewLine, $script:FactoryUtf8NoBom) }
+        }
+        if (-not $current) {
+            Assert-FactoryDependencyLink $resolvedWorktree $link
+            if ($strict) { Assert-FactoryNpmSources $resolvedWorktree (@($npmLockName) + (Get-FactoryNpmManifests $resolvedWorktree $directories)) }
+            $arguments = @('ci') + @(if (-not $scripts) { '--ignore-scripts' })
             $operations.Add([pscustomobject]@{
                 manager = "npm"
                 command = "npm"
-                arguments = @("ci")
-                displayCommand = "npm ci"
+                lockFile = $npmLockName
+                arguments = $arguments
+                displayCommand = "npm $arguments"
                 stampPath = $stampPath
-                sourceHash = $lockHash
+                sourceHash = $lockHash + $newSuffix
                 installedPath = $nodeModules
+                directories = $directories
             })
         }
     }
@@ -2260,8 +2738,28 @@ function Sync-FactoryWorktreeDependencies {
         throw "Refusing dependency installation in '$resolvedWorktree' because task '$taskId' has a live worker session. Install only as part of that task's sanctioned create or sync operation."
     }
 
+    if ($strict) {
+        $copied = @(if ($RepositoryRoot) { Assert-FactoryCopiedSettings $resolvedWorktree $Config $RepositoryRoot $operations })
+        if ($BaseRef -and $operations.Count) { Assert-FactoryTaskInstallChanges $resolvedWorktree $BaseRef $operations $scripts $copied }
+        foreach ($operation in $operations) { Assert-FactoryDependencyTree $resolvedWorktree $operation.directories }
+    }
+
+    $installEnvironment = Get-FactoryInstallEnvironment $installVariables
+    if ($null -eq $Invoker -and @($operations | Where-Object manager -eq 'npm').Count) {
+        $installEnvironment.npm_config_prefix = Get-FactoryNpmPrefix $installEnvironment
+    }
+    if ($strict) { $installEnvironment.npm_config_allow_git = 'none' }
+    if (-not $scripts) {
+        # Some npm versions run 'prepare' of a Git dependency despite --ignore-scripts,
+        # and .npmrc can name the Git command.
+        # A shell that does not exist stops such an installation with this name.
+        $installEnvironment.npm_config_script_shell = Join-Path ([Environment]::SystemDirectory) 'factory-install-scripts-disabled'
+        $installEnvironment.npm_config_git = 'git'
+    }
     $results = New-Object Collections.Generic.List[object]
     foreach ($operation in $operations) {
+        # Repeat this afterwards: npm ci replaces node_modules with the stamp.
+        Set-FactoryDependencyIncomplete $resolvedWorktree $operation.stampPath
         $run = if ($null -ne $Invoker) {
             & $Invoker `
                 -Command ([string]$operation.command) `
@@ -2269,10 +2767,12 @@ function Sync-FactoryWorktreeDependencies {
                 -WorkingDirectory $resolvedWorktree
         } else {
             Invoke-FactoryNativeProcess `
-                -Command "cmd.exe" `
+                -Command (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') `
                 -Arguments @("/d", "/s", "/c", [string]$operation.displayCommand) `
-                -WorkingDirectory $resolvedWorktree
+                -WorkingDirectory $resolvedWorktree `
+                -Environment $installEnvironment
         }
+        Set-FactoryDependencyIncomplete $resolvedWorktree $operation.stampPath
         if ([int]$run.exitCode -ne 0) {
             $output = [string]$run.output
             $logRoot = if ($LogDirectory) { [IO.Path]::GetFullPath($LogDirectory) } else { Join-Path $resolvedWorktree '.factory-dependency-logs' }
@@ -2293,10 +2793,14 @@ function Sync-FactoryWorktreeDependencies {
             $detail = (@($diagnostics) + @($tail) -join [Environment]::NewLine).Trim()
             if ($detail.Length -gt 8192) { $detail = $detail.Substring(0, 8192) }
             $logReference = if ($logPath) { " Full output: $logPath." } else { $logFailure }
-            throw "Dependency command failed in '$resolvedWorktree' (exit code $([int]$run.exitCode)): $($operation.displayCommand).$logReference $detail"
+            throw "Dependency command failed in '$resolvedWorktree' (exit code $([int]$run.exitCode)): $($operation.displayCommand).$logReference If it needs another environment variable, such as a registry token, add the name to installEnvironment with 'factory config edit'. $detail"
         }
         if (-not (Test-Path -LiteralPath ([string]$operation.installedPath))) {
             throw "Dependency command succeeded but did not create '$($operation.installedPath)': $($operation.displayCommand)"
+        }
+        if ($strict) {
+            Assert-FactoryDependencyLink $resolvedWorktree (Get-FactoryDependencyLink $resolvedWorktree (@($operation.stampPath) + $operation.directories)) -Installed
+            Assert-FactoryDependencyTree $resolvedWorktree $operation.directories -Installed
         }
         $stampParent = Split-Path -Parent ([string]$operation.stampPath)
         if ($stampParent) { New-Item -ItemType Directory -Path $stampParent -Force | Out-Null }

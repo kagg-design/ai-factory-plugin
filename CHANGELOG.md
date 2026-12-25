@@ -49,6 +49,32 @@
   comments and stop future ones in one project. Asana source completion
   and release history are unchanged. Comments default to on.
 
+- Allow `factory init --ci-only --install` for projects whose Git hooks need
+  Composer or npm packages. Project tests still run only on GitHub CI, and
+  `--ci-only` alone installs nothing. Worktree preparation now honors a Composer
+  `vendor-dir` such as `.vendor`. It refuses a `vendor-dir` or `bin-dir` outside
+  the worktree and an install through a linked `vendor` or `node_modules`. Before,
+  an install could write through a preview link into the main checkout. CI-only
+  projects install without package scripts and Composer plugins. They also check
+  the package paths in both lock files. `--install-scripts` or
+  `projectProfile.installScripts: true` turns that code on. Factory then checks
+  Composer installer paths and refuses an install when the task itself changes
+  declared install scripts or plugins. CI-only projects refuse npm packages from
+  Git, and an install when the task changes `.npmrc`, `.yarnrc`, `.yarnrc.yml` or
+  `auth.json`, including a copy made through `copyIgnoredFiles`. The copy and its
+  source must be separate regular files, not links. In every mode Factory also
+  refuses to copy such files through a link in the worktree, which could overwrite
+  a file in the main checkout.
+  In every mode Composer and npm now receive a fixed list of environment variables
+  without tokens, your global npm prefix and fixed node options. A project `.npmrc`
+  can no longer replace npm or read a Factory variable. Migration for existing
+  projects: if an install needs `COMPOSER_AUTH`, `NPM_TOKEN`, an `npm_config_*`
+  setting, a proxy with a password or another variable, add its name to the new
+  private setting `installEnvironment`, or move the credential to the user
+  configuration of Composer or npm.
+  Factory no longer runs an `npm.cmd` or `composer.bat` from the worktree and
+  does not reuse a failed installation. Guide: `docs/dev/PROJECT-CONFIG.md`.
+
 - Show the recorded Factory security result in `factory inspect`, review
   evidence, direct approval and Asana DONE comments. A skipped check displays
   `skipped` with its reason even when a worker reports it as passed, and a

@@ -137,9 +137,16 @@ factory status
 
 The worker proposes a plan first. Add `--auto` to begin immediately. CI-only
 workers can write regression tests and check the Git diff without installing
-Composer, npm, a WordPress site or a test database. A successful independent
-review opens a PR. Factory observes checks for its reviewed commit. It never
-merges a `pr-only` PR, closes the issue or deletes the worktree automatically.
+Composer, npm, a WordPress site or a test database. If your Git hooks need
+packages, add `--install` to the setup. Package scripts and Composer plugins stay
+off, so packages that need a `postinstall` step remain incomplete, and Husky or a
+Composer plugin sets up nothing. npm packages from Git are refused. Add
+`--install-scripts` to
+[run that code](docs/dev/PROJECT-CONFIG.md#packages-for-git-hooks-in-worker-worktrees)
+with your permissions.
+A successful independent review opens a PR. Factory observes checks for its
+reviewed commit. It never merges a `pr-only` PR, closes the issue or deletes the
+worktree automatically.
 
 | Setup option | Where Factory stops |
 | --- | --- |
@@ -1027,7 +1034,18 @@ fetch/rebase sequence.
 Worktree creation, task synchronization, and both publication candidate
 preparations align dependencies with the lock files in that exact worktree.
 Composer uses `composer install --no-interaction --no-progress` including dev
-dependencies. npm uses `npm ci`. A matching lock stamp skips installation.
+dependencies. npm uses `npm ci`. CI-only projects add `--no-scripts --no-plugins`
+and `--ignore-scripts` unless `projectProfile.installScripts` is `true`. A
+matching lock stamp skips installation.
+Composer packages go to the project's `vendor-dir`. Factory refuses a
+`vendor-dir` or `bin-dir` outside the worktree and never installs through a
+linked vendor or `node_modules` directory. Both package managers receive a
+[fixed list of environment variables](docs/dev/PROJECT-CONFIG.md#environment-of-an-installation)
+without tokens. Add names to `installEnvironment` if an install needs more. A
+project `.npmrc` cannot replace npm or its node options.
+Factory does not confine lifecycle scripts or plugins. See the [exact checks](docs/dev/PROJECT-CONFIG.md#packages-for-git-hooks-in-worker-worktrees).
+When the npm stamp is absent or stale, Factory compares the lock file with
+`node_modules/.package-lock.json`.
 When the Composer stamp is absent or stale, Factory compares the installed
 package names, versions, source references and dist references against the
 lock file, including development packages. This comparison supports both

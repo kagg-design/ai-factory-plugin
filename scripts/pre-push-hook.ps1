@@ -336,7 +336,7 @@ function Resolve-FactoryPrePushHook {
     }
     if ($status -ne 'found') {
         $text += " Before review, $(if ($Scope -eq 'worker') { 'prepare this worktree' } else { 'prepare each worker worktree' }) or confirm by hand that the hook can run there."
-        if (-not $installs) { $text += ' For lockfile-based installs set projectProfile.verification to targeted and projectProfile.dependencies to auto with factory config edit.' }
+        if (-not $installs) { $text += ' For lockfile-based installs set projectProfile.dependencies to auto with factory config edit, or use --install in a new setup. A CI-only project can do this too (--ci-only --install); it installs without scripts by default.' }
     }
     $count = if ($status -eq 'missing') { $missing.Count + $absent.Count } else { [Math]::Max(1, $missing.Count + $absent.Count + $reasons.Count + $later.Count) }
     return [pscustomobject]@{ status = $status; count = $(if ($status -eq 'found') { 0 } else { $count }); detail = $text }

@@ -90,7 +90,8 @@ try {
     [IO.File]::WriteAllText($stampPath, 'stale')
     $failedInstall = $false
     try { $null = @(Sync-FactoryWorktreeDependencies -Worktree $composer -Invoker { [pscustomobject]@{ exitCode = 1; output = 'installation failed' } }) } catch { $failedInstall = $true }
-    Assert-ParallelSafety ($failedInstall -and [IO.File]::ReadAllText($stampPath) -ceq 'stale') 'Failed install blessed an unverified lock.'
+    Assert-ParallelSafety ($failedInstall -and [IO.File]::ReadAllText($stampPath) -ceq 'incomplete') 'Failed install blessed an unverified lock.'
+    [IO.File]::Delete($stampPath)
 
     # Already installed packages can be compared even when Laravel aliases
     # differ only by case. A match must not invoke Composer or its scripts.

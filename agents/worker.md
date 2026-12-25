@@ -133,7 +133,10 @@ focused tests in the plan or the result notes.
 ## Verify and commit
 
 - If FACTORY_TASK.verificationMode is `ci`, defer project suites and analyzers
-  until the PR exists. Do not install dependencies or start local services. After the
+  until the PR exists. Do not install dependencies or start local services. With
+  projectProfile.dependencies `auto`, Factory has installed the locked packages
+  for Git hooks and updates them during sync. They are not permission to run a
+  suite. Never bypass a failing hook, for example with `--no-verify`. After the
   usual safe sync, run the base-to-HEAD diff check and the supplied security
   check. Mark deferred suites as skipped and describe coverage in the notes.
   List added or changed test files as not executed. A clean diff is not test

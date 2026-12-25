@@ -34,23 +34,6 @@ function Test-PipelineAncestor {
     return [int]$result.exitCode -eq 0
 }
 
-function Copy-PipelineIgnoredFiles {
-    param($Config, [string]$RepositoryRoot, [string]$Destination)
-
-    foreach ($relative in @($Config.copyIgnoredFiles)) {
-        if (-not [string]$relative) { continue }
-        $source = Join-Path $RepositoryRoot ([string]$relative)
-        if (-not (Test-Path -LiteralPath $source)) { continue }
-        $ignored = Invoke-FactoryNativeProcess -Command "git" -Arguments @("-C", $RepositoryRoot, "check-ignore", "-q", "--", [string]$relative)
-        if ([int]$ignored.exitCode -ne 0) { continue }
-        $target = Join-Path $Destination ([string]$relative)
-        $parent = Split-Path -Parent $target
-        if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-        Copy-Item -LiteralPath $source -Destination $target -Recurse -Force
-        if ((Split-Path -Leaf $target) -like '.env*') { Protect-FactoryEnvironmentFile -Config $Config -Path $target }
-    }
-}
-
 function Reset-PipelineWorktree {
     param(
         [string]$RepositoryRoot,
@@ -84,8 +67,8 @@ function Reset-PipelineWorktree {
         }
         $null = Invoke-PipelineGit -WorkingDirectory $RepositoryRoot -Arguments @("worktree", "add", "--detach", $path, $BaseCommit) -Failure "Could not create $Scope worktree"
     }
-    Copy-PipelineIgnoredFiles -Config $Config -RepositoryRoot $RepositoryRoot -Destination $path
-    $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $path -LogDirectory $LogDirectory)
+    Copy-FactoryIgnoredFiles -Config $Config -RepositoryRoot $RepositoryRoot -Destination $path
+    $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $path -RepositoryRoot $RepositoryRoot -LogDirectory $LogDirectory)
     return $path
 }
 
@@ -552,7 +535,7 @@ try {
             $integrationMerge = Invoke-PipelineMerge $integrator $taskCommit Development $integrationMessage
             $integrationMirror = Assert-FactoryPublicSnapshot $repositoryRoot $remoteDevelopment $integrationMerge
             if ($devAdvance) { $devAdvance.approvalCarriedForward = $true }
-            $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $integrator -LogDirectory $dependencyLogDirectory)
+            $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $integrator -RepositoryRoot $repositoryRoot -LogDirectory $dependencyLogDirectory)
         } else {
             # A late production race cannot authorize a second development push.
             $integrator = Reset-PipelineWorktree $repositoryRoot $context.worktreeRoot integrator $integrationMerge $config $dependencyLogDirectory
@@ -568,7 +551,7 @@ try {
             $releaseMerge = Invoke-PipelineMerge $release $productionSource Production $productionMessage
             $releaseMirror = Assert-FactoryPublicSnapshot $repositoryRoot $remoteProduction $releaseMerge
             if ($prodAdvance) { $prodAdvance.approvalCarriedForward = $true }
-            $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $release -LogDirectory $dependencyLogDirectory)
+            $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $release -RepositoryRoot $repositoryRoot -LogDirectory $dependencyLogDirectory)
             $releaseAttempts++
         }
 

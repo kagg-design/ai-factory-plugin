@@ -1252,7 +1252,10 @@ remain responsive during a long synchronization.
 Every operation that creates, resets, merges into, or rebases a factory
 worktree aligns dependencies in that worktree before checks or worker launch.
 Composer runs `composer install --no-interaction --no-progress`, including dev
-dependencies; npm runs `npm ci`. Matching locks skip installation. Never run a
+dependencies; npm runs `npm ci`. CI-only projects run neither package scripts nor
+Composer plugins by default. Matching locks skip installation. See
+[packages for Git hooks](PROJECT-CONFIG.md#packages-for-git-hooks-in-worker-worktrees)
+for custom vendor directories, links and CI-only projects. Never run a
 manual batch install across worker worktrees: the native dependency helper
 refuses a task with a live session, while the task-owned sync operation is the
 only sanctioned live-session path.

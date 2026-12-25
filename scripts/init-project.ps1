@@ -23,7 +23,7 @@ $mode = 'local'
 $stack = 'auto'
 $base = ''
 $checks = [Collections.Generic.List[string]]::new()
-$dryRun = $ciOnly = $install = $history = $false
+$dryRun = $ciOnly = $install = $installScripts = $history = $false
 for ($i = 0; $i -lt $Options.Count; $i++) {
     $option = $Options[$i]
     switch ($option) {
@@ -31,6 +31,7 @@ for ($i = 0; $i -lt $Options.Count; $i++) {
         '--yes' { $Yes = $true }
         '--ci-only' { $ciOnly = $true }
         '--install' { $install = $true }
+        '--install-scripts' { $installScripts = $true }
         '--github' { $history = $true }
         { $_ -in @('--mode','--profile','--base','--check') } {
             $i++
@@ -172,7 +173,8 @@ if ($interactive) {
 }
 if ($mode -notin @('local','pr-only','pr-merge','pr','direct')) { throw 'Invalid delivery mode.' }
 if ($mode -eq 'pr-merge') { $mode = 'pr' }
-if ($ciOnly -and ($mode -notin @('pr-only','pr') -or $checks.Count -or $install)) { throw '--ci-only needs PR delivery without local checks or --install.' }
+if ($ciOnly -and ($mode -notin @('pr-only','pr') -or $checks.Count)) { throw '--ci-only needs PR delivery without local checks.' }
+if ($installScripts -and -not ($ciOnly -and $install)) { throw '--install-scripts needs --ci-only --install. Other installations already run package scripts.' }
 if ($mode -in @('pr-only','pr') -and -not $slug) { throw 'PR delivery requires a github.com origin.' }
 if ($mode -eq 'direct' -and -not $checks.Count) { throw 'Direct publication requires --check with a real project check.' }
 foreach ($check in $checks) { Assert-FactoryProjectCheck $check }
@@ -187,6 +189,7 @@ $profile = [pscustomobject]@{
     version = 1; stack = $stack; verification = $verification; dependencies = $dependencies
     checks = @($checks)
 }
+if ($ciOnly -and $install) { Set-FactoryProperty $profile 'installScripts' $installScripts }
 $settings = Get-FactoryProjectConfigDefaults
 $settings.repo = if ($slug) { ($slug -split '/')[-1] } else { Split-Path $root -Leaf }
 $settings.developmentBranch = $base
@@ -202,6 +205,18 @@ if ($mode -eq 'direct') { $settings.integrationTestCommands = @($checks) }
 Set-FactoryProperty $settings 'projectProfile' $profile
 Write-Output "Plan: $stack | origin/$base | $mode | verification: $verification | dependencies: $dependencies | preview: $preview"
 Write-Output "Local project checks: $($checks -join ', ')"
+if ($install) {
+    if ($ciOnly -and -not $installScripts) {
+        Write-Output 'Dependencies: Composer and npm install from committed lock files in each worktree. Install scripts and Composer plugins: off.'
+        Write-Output 'Packages that need a postinstall step or a plugin stay incomplete. Add --install-scripts to run that code with your permissions.'
+    } else {
+        Write-Output 'Dependencies: Composer and npm install from committed lock files in each worktree. This can run package lifecycle scripts.'
+        Write-Output 'Each sync installs from the worker branch, so scripts changed by a worker can run with your permissions, outside the worker permission mode.'
+        if ($ciOnly) { Write-Output 'Install scripts and Composer plugins: on. Factory refuses an install when the task itself changes their declarations. This is not a sandbox.' }
+    }
+    Write-Output "Composer and npm receive a fixed list of environment variables. If an install needs another one, such as NPM_TOKEN, add its name to installEnvironment with 'factory config edit'."
+    if ($ciOnly) { Write-Output 'Installed packages serve Git hooks. Project tests still run only on GitHub CI.' }
+}
 Write-Output $(switch ($mode) {
     'local' { 'Retain the reviewed local branch. No remote writes.' }
     'pr-only' { 'Push a worker branch and open a PR on approved review. Observe CI. Only the team merges.' }

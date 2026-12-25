@@ -2470,8 +2470,11 @@ function Write-CliHelp {
             @(
                 "factory init [--profile generic|wordpress|laravel] [--base BRANCH]",
                 "             [--mode local|pr-only|pr-merge|direct] [--github]",
-                "             [--ci-only | --check COMMAND ...] [--install] [--dry-run|--yes]",
+                "             [--ci-only | --check COMMAND ...] [--install [--install-scripts]] [--dry-run|--yes]",
                 "Inspect tracked files. Confirm settings once for a fresh project. Existing config stays unchanged.",
+                "--install permits Composer and npm to install from lock files in each worktree, including package lifecycle scripts.",
+                "Combine it with --ci-only when Git hooks need packages. Project tests still run only on GitHub.",
+                "With --ci-only, package scripts and Composer plugins stay off. --install-scripts turns them on.",
                 "Default: local review. Use --mode pr-only --ci-only to leave tests and merge to GitHub and your team."
             ) | Write-Output
         }

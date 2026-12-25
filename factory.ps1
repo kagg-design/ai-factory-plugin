@@ -40,7 +40,7 @@ param(
                     "--json", "--all"
                 )
             }
-            "init" { "--mode", "--profile", "--base", "--ci-only", "--check", "--install", "--dry-run", "--github", "--yes" }
+            "init" { "--mode", "--profile", "--base", "--ci-only", "--check", "--install", "--install-scripts", "--dry-run", "--github", "--yes" }
             "stats" { "--days" }
             "completion" { "status", "enable" }
             "config" { "path", "edit" }

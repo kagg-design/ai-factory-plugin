@@ -278,23 +278,11 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Failed to create worker worktree '$worktree'." }
     }
 
-    foreach ($relative in @($config.copyIgnoredFiles)) {
-        if ($reworkCause -eq 'google-sync') { break }
-        if (-not [string]$relative) { continue }
-        $source = Join-Path $context.repositoryRoot ([string]$relative)
-        if (-not (Test-Path -LiteralPath $source)) { continue }
-        & git -C $context.repositoryRoot check-ignore -q -- ([string]$relative)
-        if ($LASTEXITCODE -ne 0) { continue }
-        $destination = Join-Path $worktree ([string]$relative)
-        $destinationParent = Split-Path -Parent $destination
-        if ($destinationParent) {
-            New-Item -ItemType Directory -Path $destinationParent -Force | Out-Null
-        }
-        Copy-Item -LiteralPath $source -Destination $destination -Recurse -Force
-        if ((Split-Path -Leaf $destination) -like '.env*') { Protect-FactoryEnvironmentFile -Config $config -Path $destination }
-    }
+    if ($reworkCause -ne 'google-sync') { Copy-FactoryIgnoredFiles $config $context.repositoryRoot $worktree }
 
-    $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $worktree -Task $task -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
+    # A retained branch may already contain development commits newer than a starting commit in the brief.
+    $dependencyBase = if ($branchExists) { "$remote/$development" } else { $baseRef }
+    $null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $worktree -Task $task -BaseRef $dependencyBase -RepositoryRoot $context.repositoryRoot -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
 
     # The worktree is prepared now, so this result replaces any setup estimate.
     $prePushHook = $null
@@ -382,6 +370,9 @@ try {
         $taskPayload.projectCheckScript = Join-Path $context.pluginRoot 'scripts/project-checks.ps1'
         $checkInstruction = @"
 Follow projectProfile. When dependencies is none, do not install dependencies.
+When dependencies is auto, Factory installs locked packages in this worktree on
+creation and during sync. Do not link or copy them from another checkout. If a
+Git hook lacks a package, report it. Never bypass a hook with --no-verify.
 When verificationMode is ci, this overrides general local test instructions.
 Add appropriate regression coverage. Do not start local services or run project
 suites in this mode. Report project tests as deferred until the PR exists and

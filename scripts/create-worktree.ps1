@@ -33,20 +33,9 @@ if ($LASTEXITCODE -ne 0) { throw "Base branch not found: $baseRef" }
 & git -C $context.repositoryRoot worktree add -b $branch $target $baseRef 1> $null
 if ($LASTEXITCODE -ne 0) { throw "git worktree add failed." }
 
-foreach ($relative in @($config.copyIgnoredFiles)) {
-    if (-not $relative) { continue }
-    $source = Join-Path $context.repositoryRoot $relative
-    if (-not (Test-Path $source)) { continue }
-    & git -C $context.repositoryRoot check-ignore -q -- $relative
-    if ($LASTEXITCODE -ne 0) { continue }
-    $destination = Join-Path $target $relative
-    $parent = Split-Path $destination -Parent
-    if ($parent) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-    Copy-Item $source $destination -Recurse -Force
-    if ((Split-Path -Leaf $destination) -like '.env*') { Protect-FactoryEnvironmentFile -Config $config -Path $destination }
-}
+Copy-FactoryIgnoredFiles $config $context.repositoryRoot $target
 
-$null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $target -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
+$null = @(Sync-FactoryWorktreeDependencies -Config $config -Worktree $target -RepositoryRoot $context.repositoryRoot -LogDirectory (Join-Path $context.sessionsPath 'dependency-logs'))
 
 # The last non-empty stdout line is the path Claude Code uses.
 Write-Output ([IO.Path]::GetFullPath($target))

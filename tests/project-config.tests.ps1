@@ -43,6 +43,37 @@ try {
     $loaded = Read-FactoryJson -Path $path
     Assert-Config ($loaded.codingConcurrency -eq 3 -and $loaded.preview.enabled) 'Compact config did not expand correctly.'
 
+    # Installation is a separate choice from CI-only verification and survives compaction.
+    $loaded.publication.mode = 'pr-only'
+    Set-FactoryProperty $loaded 'projectProfile' ([pscustomobject]@{version=1;stack='wordpress';verification='ci';dependencies='auto';installScripts=$true;checks=@()})
+    Write-FactoryJsonAtomic $path $loaded
+    $loaded = Read-FactoryJson $path
+    $profile = Get-FactoryProjectProfile $loaded
+    Assert-Config ($profile.verification -eq 'ci' -and $profile.dependencies -eq 'auto' -and $profile.installScripts -eq $true -and $profile.checks -is [array]) 'Compaction changed the CI installation policy.'
+    foreach ($change in @{checks=@('composer test')}, @{dependencies='install'}, @{installScripts='false'}) {
+        $broken = $loaded | ConvertTo-Json -Depth 100 | ConvertFrom-Json
+        foreach ($name in $change.Keys) { $broken.projectProfile.$name = $change[$name] }
+        $refused = $false
+        try { $null = Get-FactoryProjectProfile $broken } catch { $refused = $true }
+        Assert-Config $refused "Accepted an invalid CI profile: $($change.Keys)"
+    }
+
+    # Further variables for an installation are named one by one. Factory keeps its own.
+    Assert-Config ($loaded.installEnvironment -is [array] -and -not $loaded.installEnvironment.Count) 'An installation receives further variables by default.'
+    $loaded.installEnvironment = @('NPM_TOKEN')
+    Write-FactoryJsonAtomic $path $loaded
+    $loaded = Read-FactoryJson $path
+    Assert-Config ((@(Get-FactoryInstallVariables $loaded) -join ',') -ceq 'NPM_TOKEN') 'Compaction changed the installation variables.'
+    foreach ($name in 'npm_config_//example.test/:_authToken', 'COMPOSER_AUTH', 'SSH_AUTH_SOCK', 'PUPPETEER_SKIP_DOWNLOAD') {
+        Assert-Config (@(Get-FactoryInstallVariables ([pscustomobject]@{installEnvironment=@($name)}))[0] -ceq $name) "Refused the variable '$name'."
+    }
+    foreach ($value in @('npm_config_prefix'), @('NPM_CONFIG_NODE-OPTIONS'), @('node_options'), @('npm_config_ignore_scripts'), @('npm_config_ignore-scripts'), @('npm_config_allow_git'),
+        @('npm_config_script_shell'), @('npm_config_git'), @('NoDefaultCurrentDirectoryInExePath'), @('Path'), @('COMPOSER'), @('COMPOSER_VENDOR_DIR'), @('COMPOSER_BIN_DIR'),
+        @('COREPACK_ENV_FILE'), @('NPM_TOKEN', 'PATH'), @('A=sentinel-secret'), @('npm_config_*'), @(' PATH'), @(''), @(1), 'NPM_TOKEN', $null) {
+        $failure = try { $null = @(Get-FactoryInstallVariables ([pscustomobject]@{installEnvironment=$value})); '' } catch { $_.Exception.Message }
+        Assert-Config ($failure -match 'Invalid installEnvironment' -and $failure -notmatch 'sentinel-secret') "Accepted the installation variables '$value'. $failure"
+    }
+
     . (Join-Path $PluginRoot 'scripts/factory-incidents.ps1')
     $report = [pscustomobject]@{projects=@('example')}
     Assert-Config (Test-FactoryIncidentCodexAllowed $root $report) 'Legacy incident provider selection changed.'

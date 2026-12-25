@@ -20,6 +20,7 @@ Existing configurations are left alone, including settings created by
 
 ```powershell
 factory init --profile wordpress --mode pr-only --ci-only --base main --yes
+factory init --profile wordpress --mode pr-only --ci-only --install --yes
 factory init --profile generic --mode local --check "npm test"
 factory init --profile laravel --mode direct --install --check "php artisan test"
 ```
@@ -113,10 +114,12 @@ Git resolves the hook path, including an absolute or relative `core.hooksPath`.
 | Unverified | Factory cannot tell what the hook needs. Check it by hand. |
 | Found | Every recognized tool is present. Other commands were not checked. |
 
-To fix a missing tool, set `projectProfile.verification` to `targeted` and
-`projectProfile.dependencies` to `auto` for lockfile-based installs. CI-only
-setup cannot install dependencies. You can also list `node_modules` or `vendor`
-in `copyIgnoredFiles`, or prepare the worker worktree yourself before review.
+To fix a missing tool, set `projectProfile.dependencies` to `auto` for
+lockfile-based installs. A CI-only project can do this too, or use
+`--ci-only --install` in a new setup. It then installs without scripts by
+default, see [Packages for Git hooks](#packages-for-git-hooks-in-worker-worktrees).
+You can also list `node_modules` or `vendor` in `copyIgnoredFiles`, or prepare
+the worker worktree yourself before review.
 
 The check only reads files. It never runs a hook, installs packages, changes Git
 settings or pushes. Its limits:
@@ -136,6 +139,238 @@ settings or pushes. Its limits:
   tools is unverified. So is a hook that is not a shell script.
 * `PATH` can differ between this check and the later push.
 * Hooks defined only through Git's `hook.<name>.*` settings are not detected.
+
+### Packages for Git hooks in worker worktrees
+
+`verification` decides where project tests run. `dependencies` decides whether
+Factory may install packages. They are independent. `--ci-only` alone keeps
+`dependencies` at `none` and starts neither Composer nor npm. Add `--install`
+when a Git hook needs packages, for example `node_modules/.bin/run-s`.
+
+```powershell
+factory init --mode pr-only --ci-only --install --dry-run
+```
+
+For an existing project, set `projectProfile.dependencies` to `auto` with
+`factory config edit`. Project tests still run only on GitHub, and `checks`
+must stay empty. A failing hook still stops the commit or push.
+
+**CI-only projects install without scripts and plugins.** Factory runs
+`npm ci --ignore-scripts` and `composer install --no-interaction --no-progress
+--no-scripts --no-plugins`. Creation, rework and sync install from the worker's
+own branch, in Factory's process with your user permissions and outside the
+permission mode of the worker. A task could otherwise run code there. For these
+installs Factory also:
+
+* overrides the `git` and `script-shell` settings of `.npmrc`
+* refuses npm packages from Git. For some of them npm starts a second
+  installation that runs scripts despite `--ignore-scripts`. Factory checks the
+  lock file and the `package.json` of the project and of each workspace, and sets
+  `allow-git` to `none` for npm versions that know it. Archive addresses such as
+  `https://github.com/example/demo/archive/v1.tar.gz` are allowed. An older npm can
+  still find a Git package in the `npm-shrinkwrap.json` inside a dependency. Without
+  `installScripts`, its scripts then fail with an error that names
+  `factory-install-scripts-disabled`.
+* refuses an npm installation when the task adds, changes or removes `.npmrc`,
+  `.yarnrc` or `.yarnrc.yml` in the project root, and a Composer installation when
+  it does so with `auth.json`. Such a file can, for example, send your registry
+  token through another proxy.
+
+The last two rules also apply with `installScripts`. The
+[operator steps](#install-scripts-changed-by-a-task) are the same for both.
+
+These rules cover how npm and Composer start code. They are not a sandbox: the
+package managers still download what the lock files name and write it with your
+user permissions.
+
+Some packages stay incomplete without that code:
+
+* npm packages that download or compile files in `postinstall`, for example
+  browsers and native modules.
+* Hook managers that create their files in `prepare`, such as Husky 9. They are
+  not set up. Git then finds no hook in the worktree and runs none, without an error.
+* Tools that a Composer plugin registers, such as a PHP_CodeSniffer standard.
+  They are not set up either. `composer/installers` does not move WordPress
+  plugins to `installer-paths`.
+
+**Turning scripts on.** Set `projectProfile.installScripts` to `true` with
+`factory config edit`, or add `--install-scripts` to a new setup:
+
+```powershell
+factory init --mode pr-only --ci-only --install --install-scripts --dry-run
+```
+
+`npm ci` and `composer install` then execute package lifecycle scripts and
+Composer plugins with your user permissions. A script such as `prepare` can also
+change Git settings shared by all worktrees. Do this only if you trust the
+repository, its lock files and the tasks you give to workers. Factory refuses
+[install scripts changed by a task](#install-scripts-changed-by-a-task), but that
+check is not a sandbox. Existing worktrees install again at the next launch or
+sync. Projects with targeted checks or without a profile always run scripts and
+ignore this setting.
+
+Both checks of task changes, of install scripts and of settings files such as
+`.npmrc`, need the development base of a task. Two scripts install without it and
+skip them:
+
+* `create-worktree.ps1`, the worktree hook of Claude Code, creates a new branch
+  from the development branch. It contains no task changes yet.
+* `integrate-task.ps1` prepares the integration and release candidates after GO.
+  They contain approved commits only.
+
+Factory installs when it creates a worker worktree and after each sync. An
+unchanged lock file reuses the installed packages. So does a changed one when
+Composer's `installed.json` or npm's `node_modules/.package-lock.json` already
+matches it. After a failed installation Factory always installs again.
+
+Factory starts Composer and npm from your `PATH`. It ignores relative `PATH`
+entries and files such as `npm.cmd` in the worktree. In every mode, not only for
+CI-only projects, the [installation environment](#environment-of-an-installation)
+is fixed. The rules for destinations:
+
+* Composer uses `config.vendor-dir` and `config.bin-dir` from `composer.json`.
+  Both must be literal directories inside the project, such as `.vendor`.
+  Absolute paths, `..`, `~` and variables are refused. The environment variables
+  `COMPOSER_VENDOR_DIR` and `COMPOSER_BIN_DIR` are ignored.
+* npm uses `node_modules` in the worktree and in each workspace.
+* Factory never installs through a link. If `node_modules` or the vendor
+  directory is a junction, for example from a running preview, it stops before
+  writing. Remove the link itself, not its target, and retry. Packages behind
+  the link that match the lock file need no installation and stay usable with
+  targeted checks or without a profile.
+* The path checks do not cover what a script or plugin writes.
+
+CI-only installation is also strict about the following. Projects with targeted
+checks or without a profile keep their previous behavior in these cases.
+
+* Declared packages need a committed `composer.lock` or `package-lock.json`.
+  PHP and extension requirements alone do not. Yarn and pnpm are not supported.
+  When `npm-shrinkwrap.json` exists, it replaces `package-lock.json` in all
+  checks, as in npm.
+* Links inside the installed packages must stay in the same worktree. This
+  refuses local packages from a folder outside the project.
+* Every package path and link target in the npm lock file, and every package name
+  in `composer.lock`, must stay inside the project.
+* With `installScripts`, `extra.installer-paths` and `extra.wordpress-install-dir`
+  in `composer.json` must be directories inside the project. The placeholders
+  `{$name}`, `{$vendor}` and `{$type}` are allowed. The link rules apply to these
+  directories too. Without plugins Composer does not use them.
+
+Factory checks no other destination. One example is the npm `cache` directory
+from `.npmrc`. With `installScripts` there are more: the default directories of
+Composer installers without `installer-paths`, `installer-name` and `target-dir`
+of a package in a `composer.lock` that the task edits, and files that a plugin or
+a lifecycle script writes.
+
+#### Environment of an installation
+
+npm replaces `${NAME}` in `.npmrc` with an environment variable, and a task can
+change that file. Composer and npm therefore receive only these variables, in
+every mode:
+
+* System: `SystemRoot`, `SystemDrive`, `windir`, `ComSpec`, `PATHEXT`, `OS`,
+  `TEMP`, `TMP`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`,
+  `PROCESSOR_ARCHITEW6432`, `ProgramData`, `ALLUSERSPROFILE`, `ProgramFiles`,
+  `ProgramFiles(x86)`, `ProgramW6432`, `CommonProgramFiles`,
+  `CommonProgramFiles(x86)`, `CommonProgramW6432`, and `PATH` without relative entries
+* User: `USERPROFILE`, `HOME`, `HOMEDRIVE`, `HOMEPATH`, `USERNAME`, `APPDATA`, `LOCALAPPDATA`
+* Tools: `COMPOSER_HOME`, `COMPOSER_CACHE_DIR`, `PHPRC`, `PHP_INI_SCAN_DIR`,
+  `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`
+* Network: `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, unless the value contains `@`,
+  as in an address with a password
+
+Everything else is removed, including `GH_TOKEN`, `NPM_TOKEN`, `COMPOSER_AUTH`,
+`NODE_OPTIONS`, `SSH_AUTH_SOCK` and all `npm_config_*` variables. Keep the
+credentials of a private registry in your user `.npmrc` or in `auth.json` in the
+Composer home directory. Install scripts and Composer plugins receive the same variables.
+
+**Passing further variables on.** Earlier versions passed the complete environment
+of Factory to Composer and npm. If an installation now fails or behaves differently
+because it needs another variable, name it in `installEnvironment` with
+`factory config edit`. The setting is private and works in every mode, also without
+a `projectProfile`:
+
+```json
+{
+  "installEnvironment": ["NPM_TOKEN", "PUPPETEER_SKIP_DOWNLOAD"]
+}
+```
+
+Typical names are `NPM_TOKEN`, `COMPOSER_AUTH`, one `npm_config_*` setting,
+`HTTPS_PROXY` for a proxy address with a password, `SSH_AUTH_SOCK` or `GIT_SSH` for
+private repositories, and switches of a package such as `PUPPETEER_SKIP_DOWNLOAD`.
+
+* List names only. Values and wildcards are refused. Factory reads the value from
+  its own environment, so set the variable before you start Factory.
+  `factory doctor` shows the listed names and those that are not set.
+* Install scripts, Composer plugins and every `.npmrc` that applies can read a
+  listed variable. Projects with targeted checks or without a profile do not check
+  what a task changes in `.npmrc` or in install scripts. List a token there only if you
+  trust the tasks with it, and prefer a token that can only read packages.
+* Factory refuses names that it controls: `PATH`, `NODE_OPTIONS`,
+  `NoDefaultCurrentDirectoryInExePath`, `COREPACK_ENV_FILE`, `COMPOSER`,
+  `COMPOSER_VENDOR_DIR`, `COMPOSER_BIN_DIR`, and `npm_config_` with `prefix`,
+  `node_options`, `ignore_scripts`, `allow_git`, `script_shell` or `git`. An invalid list
+  stops every installation. Your own `npm_config_prefix` is honored without an entry.
+
+Factory then sets these values, which override every `.npmrc`:
+
+* `npm_config_prefix`: your global npm prefix. Factory reads it with `npm prefix
+  --global` in the Windows system directory and honors your own
+  `npm_config_prefix`. On Windows, npm starts the copy of npm below this prefix, so
+  a project could otherwise replace npm itself.
+* `npm_config_node_options`: `--no-deprecation`. A `node-options` setting of the
+  project has no effect during an installation.
+* `COREPACK_ENV_FILE`: `0`. Corepack ignores `.corepack.env`.
+* `NoDefaultCurrentDirectoryInExePath`: `1`.
+
+#### Install scripts changed by a task
+
+With CI-only verification, Factory compares the task with its development base
+before an installation. It refuses to run npm when the task adds, changes or
+removes `.npmrc`, `.yarnrc` or `.yarnrc.yml` in the project root, and to run
+Composer when it does so with `auth.json`.
+
+If `copyIgnoredFiles` lists one of these files, Factory compares the worktree file
+with the file in the main checkout instead. This depends only on your private
+configuration, not on the ignore rules or the base. The two must be identical
+and separate files. Factory refuses the installation in these cases:
+
+* The copy or the source was changed or removed. Review both files and copy the
+  right one over the other, then retry.
+* The copy or the source is a hard link, symbolic link or junction. An edit through
+  a link changes both files. Review the file in the main checkout, because it may
+  have changed. Replace the link with a regular file, then retry. A settings file
+  that your dotfiles manager links into the main checkout needs a regular file too.
+* Git tracks the file and the main checkout has another version. Remove it from
+  `copyIgnoredFiles`.
+
+With `installScripts`, it also refuses to install when the task adds or changes:
+
+* `scripts` in `composer.json`, `package.json` or the `package.json` of a workspace
+* `config.allow-plugins` in `composer.json`, including its removal
+* a Composer plugin in `composer.lock`, or a `plugin-api-version` below 2.2.0
+  or not of the form `2.6.0`.
+  Without plugin rules, Composer allows every plugin for such a lock file.
+* an npm package marked with `hasInstallScript` in the npm lock file
+
+Changes that came from the development branch are accepted. The check reads these
+declarations only. It is not a sandbox. An unchanged script can call a file that
+the task changed, and a lock file can omit the npm mark.
+
+To accept such a change, or to install an npm package from Git, review it first. Then:
+
+1. Set `projectProfile.dependencies` to `none` with `factory config edit`.
+2. Repeat the sync or launch that was refused.
+3. In its worktree, delete the vendor directory if Composer was refused. Run the
+   command named in the error yourself. For a package from Git, run `npm ci`, with
+   `--ignore-scripts` unless `installScripts` is `true`. Your own shell does not
+   have the fixed environment above: `.npmrc` can run code and read your variables.
+4. Set `projectProfile.dependencies` back to `auto`. Factory reuses the matching
+   installation.
+
+A failed installation stops the worker launch or the sync. The error names the
+command and the complete log. A failed sync restores the previous commit.
 
 ### Evidence that changed tests ran
 
@@ -379,7 +614,8 @@ default values and command arrays is `config.default.json`.
 | `productionMode`, `allowUnrelatedDevelopCommitsToProduction` | `merge-develop`, `true` | Production merge policy; the two settings must form `merge-develop/true` or `task-only/false`. |
 | `integrationTestCommands`, `releaseTestCommands` | empty arrays | Trusted local checks for integration and production candidates. Configure integration commands before enabling publication. |
 | `workerRequiredChecks` | targeted tests, lint, regression tests | Instructions passed to each worker. The whole array replaces the default array. Keep project-specific additions concise. |
-| `copyIgnoredFiles` | `.env`, `.env.local`, `.env.testing` | Ignored files copied into worktrees. The whole array replaces the default. |
+| `copyIgnoredFiles` | `.env`, `.env.local`, `.env.testing` | Ignored files copied into worktrees. The whole array replaces the default. Factory refuses to copy through a hard link, symbolic link or junction in the worktree. |
+| `installEnvironment` | empty array | Names of further environment variables that Composer and npm receive in every mode. See [environment of an installation](#environment-of-an-installation). |
 
 ### Runtime and tests
 

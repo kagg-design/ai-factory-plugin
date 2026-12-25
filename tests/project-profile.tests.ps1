@@ -54,11 +54,20 @@ try {
     Assert-Profile (-not (Test-Path $env:CLAUDE_FACTORY_HOME)) 'Preview wrote private files.'
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','direct','--yes') -Refuse
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','direct','--check','composer install','--yes') -Refuse
+    $installPlan = Invoke-ProfileScript factory.ps1 @('init','--mode','pr-only','--ci-only','--install','--dry-run')
+    Assert-Profile ($installPlan -match 'verification: ci \| dependencies: auto' -and $installPlan -match 'plugins: off' -and $installPlan -match 'postinstall' -and $installPlan -match 'NPM_TOKEN, add its name to installEnvironment' -and
+        $installPlan -match 'Nothing written' -and -not (Test-Path $env:CLAUDE_FACTORY_HOME)) $installPlan
+    $scriptPlan = Invoke-ProfileScript factory.ps1 @('init','--mode','pr-only','--ci-only','--install','--install-scripts','--dry-run')
+    Assert-Profile ($scriptPlan -match 'plugins: on' -and $scriptPlan -match 'lifecycle scripts' -and $scriptPlan -match 'outside the worker permission mode') $scriptPlan
+    $null = Invoke-ProfileScript factory.ps1 @('init','--mode','pr-only','--ci-only','--install-scripts','--yes') -Refuse
+    $null = Invoke-ProfileScript factory.ps1 @('init','--mode','local','--install','--install-scripts','--yes') -Refuse
+    $null = Invoke-ProfileScript factory.ps1 @('init','--mode','pr-only','--ci-only','--install','--check','composer test','--yes') -Refuse
+    $null = Invoke-ProfileScript factory.ps1 @('init','--mode','local','--ci-only','--install','--yes') -Refuse
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','pr-only','--ci-only','--yes')
     $context = Invoke-ProfileScript scripts/project-context.ps1 @('-Initialize') | ConvertFrom-Json -DateKind String
     $text = [IO.File]::ReadAllText($context.configPath)
     $config = Read-FactoryJson $context.configPath
-    Assert-Profile ($config.projectProfile.verification -eq 'ci' -and $config.publication.mode -eq 'pr-only' -and $config.developmentBranch -ceq 'main') $text
+    Assert-Profile ($config.projectProfile.verification -eq 'ci' -and $config.projectProfile.dependencies -eq 'none' -and $config.publication.mode -eq 'pr-only' -and $config.developmentBranch -ceq 'main') $text
     Assert-Profile (-not $config.preview.enabled -and -not $config.ide.phpstormWorktreeProject -and -not $config.copyIgnoredFiles.Count) 'Legacy setup leaked into CI.'
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','direct','--yes')
     Assert-Profile ([IO.File]::ReadAllText($context.configPath) -ceq $text) 'Repeat init overwrote existing config.'

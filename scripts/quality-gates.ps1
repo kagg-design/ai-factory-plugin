@@ -31,6 +31,53 @@ function Protect-FactoryEnvironmentFile {
     if ($keys.Count) { [Console]::Error.WriteLine('Blanked environment keys: ' + ($keys.ToArray() -join ', ')) }
 }
 
+function Assert-FactoryCopyDestination {
+    param([string]$Worktree, [string]$Source, [string]$Destination)
+
+    # A worker can leave a link where Factory copies a file. The copy would then
+    # overwrite the target of the link, for example a file of the main checkout.
+    $refuse = {
+        param([string]$Path)
+        $type = Get-FactoryLinkType $Path
+        if ($type) { throw "Refusing to copy '$Source' to '$Destination': '$Path' is a link ($type), and the copy would overwrite its target. Nothing was written there. Stop a running preview or remove the link itself, check that '$Source' is unchanged, then retry." }
+    }
+    $current = $Worktree
+    foreach ($part in [IO.Path]::GetRelativePath($Worktree, $Destination).Split([IO.Path]::DirectorySeparatorChar)) {
+        $current = Join-Path $current $part
+        & $refuse $current
+    }
+    if (-not [IO.Directory]::Exists($Destination)) { return }
+    # Copy-Item puts a file or directory into a directory that exists there.
+    $pending = [Collections.Generic.Stack[string[]]]::new()
+    $pending.Push([string[]]($Source, (Join-Path $Destination (Split-Path $Source -Leaf))))
+    while ($pending.Count) {
+        $from, $to = $pending.Pop()
+        & $refuse $to
+        if (-not [IO.Directory]::Exists($from) -or -not [IO.Directory]::Exists($to)) { continue }
+        foreach ($entry in [IO.DirectoryInfo]::new($from).EnumerateFileSystemInfos()) {
+            $target = Join-Path $to $entry.Name
+            if ($entry -is [IO.DirectoryInfo]) { $pending.Push([string[]]($entry.FullName, $target)) } else { & $refuse $target }
+        }
+    }
+}
+
+function Copy-FactoryIgnoredFiles {
+    param($Config, [string]$RepositoryRoot, [string]$Destination)
+
+    foreach ($relative in @($Config.copyIgnoredFiles)) {
+        if (-not [string]$relative) { continue }
+        $source = Join-Path $RepositoryRoot ([string]$relative)
+        if (-not (Test-Path -LiteralPath $source)) { continue }
+        $ignored = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $RepositoryRoot, 'check-ignore', '-q', '--', [string]$relative)
+        if ($ignored.exitCode) { continue }
+        $target = Join-Path $Destination ([string]$relative)
+        Assert-FactoryCopyDestination $Destination $source $target
+        $null = [IO.Directory]::CreateDirectory((Split-Path $target -Parent))
+        Copy-Item -LiteralPath $source -Destination $target -Recurse -Force
+        if ((Split-Path $target -Leaf) -like '.env*') { Protect-FactoryEnvironmentFile -Config $Config -Path $target }
+    }
+}
+
 function Invoke-FactorySecurityCheck {
     param($Config, [string]$Repository, [string]$Worktree)
     $repo = Get-FactoryOwnRepo -Config $Config -Repository $Repository

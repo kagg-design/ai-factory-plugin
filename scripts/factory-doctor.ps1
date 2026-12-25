@@ -265,7 +265,7 @@ Add-DoctorCheck `
 
 $profile = Get-FactoryProjectProfile $config
 if ($profile) {
-    Add-DoctorCheck -Name 'projectProfile' -Passed $true -Severity 'info' -Detail "$($profile.stack), verification $($profile.verification), dependencies $($profile.dependencies), $($profile.checks.Count) project check(s)"
+    Add-DoctorCheck -Name 'projectProfile' -Passed $true -Severity 'info' -Detail "$($profile.stack), verification $($profile.verification), dependencies $($profile.dependencies)$(if ($profile.verification -eq 'ci' -and $profile.dependencies -eq 'auto') { " (installed for Git hooks, install scripts $(if (Get-FactoryNestedValue $profile 'installScripts' $false) { 'on' } else { 'off' }), no local project tests)" }), $($profile.checks.Count) project check(s)"
     if ((Get-FactoryPublicationMode $config) -in @('pr','pr-only')) {
         Add-DoctorCheck -Name 'githubCli' -Passed ($null -ne (Get-Command gh -ErrorAction SilentlyContinue)) -Detail 'GitHub PR delivery requires an authenticated gh client.'
     }
@@ -284,6 +284,15 @@ foreach ($hookName in $hookTargets.Keys) {
     $hookCheck = Get-FactoryPrePushHook -Checkout $hookTargets[$hookName] -RepositoryRoot ([string]$context.repositoryRoot) -Config $config `
         -Scope $(if ($hookName -ceq 'prePushHook') { 'repository' } else { 'worker' })
     Add-DoctorCheck -Name $hookName -Passed ($hookCheck.status -in @('none','found')) -Severity 'warning' -Detail $hookCheck.detail
+}
+if (-not $profile -or $profile.dependencies -ne 'none') {
+    $installVariables = @()
+    $installFailure = ''
+    try { $installVariables = @(Get-FactoryInstallVariables $config) } catch { $installFailure = $_.Exception.Message }
+    $installDetail = if ($installFailure) { $installFailure } elseif ($installVariables.Count) {
+        "Composer and npm also receive: $(@($installVariables | ForEach-Object { if ([Environment]::GetEnvironmentVariable($_)) { $_ } else { "$_ (not set here)" } }) -join ', ')"
+    } else { "Composer and npm receive a fixed list of variables. If an install needs another one, such as NPM_TOKEN, add its name to installEnvironment with 'factory config edit'." }
+    Add-DoctorCheck -Name 'installEnvironment' -Passed (-not $installFailure) -Severity $(if ($installFailure) { 'required' } else { 'info' }) -Detail $installDetail
 }
 $databaseIsolationSettings = $null
 try {

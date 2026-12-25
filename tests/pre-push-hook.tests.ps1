@@ -63,7 +63,9 @@ try {
     $gitConfig = [IO.File]::ReadAllText((Join-Path $main '.git/config'))
     $plan = Get-HookSetupPlan --mode,pr-only,--ci-only
     Assert-Hook ($plan -match 'Git runs \.agent/hooks/pre-push, which refers to \.githooks/pre-push' -and $plan -match 'run-s \(only in this checkout' -and
-        $plan -match 'projectProfile\.dependencies to auto') "Setup hides the hook risk: $plan"
+        $plan -match 'projectProfile\.dependencies to auto.*--ci-only --install.*without scripts by default' -and $plan -notmatch 'verification to targeted') "Setup hides the hook risk: $plan"
+    $plan = Get-HookSetupPlan --mode,pr-only,--ci-only,--install
+    Assert-Hook ($plan -match 'dependencies: auto' -and $plan -match 'Pre-push hook: Git runs' -and $plan -notmatch 'does not install dependencies|dependencies to auto') "CI-only setup with --install still asks for installation: $plan"
     Assert-Hook ((Get-HookSetupPlan --mode,local) -notmatch 'Pre-push') 'Local delivery asked for push tooling.'
     Assert-Hook ([IO.File]::ReadAllText((Join-Path $main '.git/config')) -ceq $gitConfig) 'Setup changed the Git configuration.'
     $null = Assert-HookCase '' missing "Missing: run-s \(not in this checkout's node_modules/\.bin or on PATH\)"

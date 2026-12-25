@@ -149,6 +149,7 @@
     ".env.local",
     ".env.testing"
   ],
+  "installEnvironment": [],
   "workerRequiredChecks": [
     "Run tests directly relevant to the changed behavior",
     "Run the nearest available lint or static-analysis command",
