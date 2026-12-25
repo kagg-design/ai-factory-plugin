@@ -10,8 +10,8 @@ function Invoke-ProfileGit([string]$Directory, [string[]]$Arguments) {
     if ($result.exitCode) { throw $result.output }
     return $result.stdout.Trim()
 }
-function Invoke-ProfileScript([string]$Script, [string[]]$Arguments, [switch]$Refuse) {
-    $result = Invoke-FactoryNativeProcess pwsh (@('-NoProfile','-File',(Join-Path $PluginRoot $Script)) + $Arguments + @('-Repository',$repo)) -TimeoutSeconds 60
+function Invoke-ProfileScript([string]$Script, [string[]]$Arguments, [switch]$Refuse, [hashtable]$Environment = @{}) {
+    $result = Invoke-FactoryNativeProcess pwsh (@('-NoProfile','-File',(Join-Path $PluginRoot $Script)) + $Arguments + @('-Repository',$repo)) -TimeoutSeconds 60 -Environment $Environment
     if ([bool]$result.exitCode -ne [bool]$Refuse) { throw "$Script $Arguments returned $($result.exitCode): $($result.output)" }
     return $result.stdout
 }
@@ -154,8 +154,20 @@ $wpConfig = Join-Path $wp 'wp-config.php'
         else { Write-FactoryJsonAtomic $context.configPath $ciSettings }
         $mutex = Enter-FactoryMutex $context.projectKey
         try { Write-FactoryJsonAtomic $context.statePath $state } finally { Exit-FactoryMutex $mutex }
+        $reviewEnvironment = @{}
         if ($delivery -eq 'pr-only') {
             $null = Invoke-ProfileGit $item.worktree @('push',$remote,"$($item.commit):refs/heads/$($item.branch)")
+            # Only the PR review needs to read the GitHub push URL from the local bare repository.
+            $gitShim = [IO.Directory]::CreateDirectory((Join-Path $temp 'git-shim')).FullName
+            Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakePrGit.cs') -OutputAssembly (Join-Path $gitShim 'git.exe')
+            $reviewEnvironment = @{
+                PATH = "$gitShim;$env:PATH"
+                FACTORY_TEST_PR_REAL_GIT = (Get-Command git).Source
+                FACTORY_TEST_PR_BARE_REMOTE = $remote
+                FACTORY_TEST_PR_PUSH_REMOTE = $remote
+                FACTORY_TEST_PR_PUSH_SCENARIO = $null
+                FACTORY_TEST_PR_GIT_LOG = Join-Path $temp 'pr-git.log'
+            }
             $pull = @{number=7;html_url='https://github.com/example/demo/pull/7';state='open';merge_commit_sha=$null
                 head=@{sha=$item.commit;ref=$item.branch;repo=@{full_name='example/demo'}}
                 base=@{ref='main';repo=@{full_name='example/demo'}}}
@@ -185,9 +197,15 @@ $wpConfig = Join-Path $wp 'wp-config.php'
             Write-FactoryJsonAtomic $context.configPath $config
         }
         Write-FactoryJsonAtomic $reviewPath $review
-        $decision = Invoke-ProfileScript scripts/record-review.ps1 ($actionArgs + @('-ReviewPath',$reviewPath)) | ConvertFrom-Json
+        $decision = Invoke-ProfileScript scripts/record-review.ps1 ($actionArgs + @('-ReviewPath',$reviewPath)) -Environment $reviewEnvironment | ConvertFrom-Json
         $expected = if ($delivery -eq 'local') { 'local-ready' } else { 'pr-checks' }
         Assert-Profile ($decision.status -eq $expected) ($decision | ConvertTo-Json)
+        if ($delivery -eq 'pr-only') {
+            Assert-Profile ($decision.verdict -eq 'approved' -and -not (Get-FactoryNestedValue $decision 'prError') -and
+                $decision.pr.status -eq 'open' -and $decision.pr.number -eq $pull.number -and $decision.pr.commit -ceq $item.commit) ($decision | ConvertTo-Json)
+            $gitLog = @(Get-Content -LiteralPath $reviewEnvironment.FACTORY_TEST_PR_GIT_LOG)
+            Assert-Profile ($gitLog -ccontains "ls-remote push-url refs/heads/$($item.branch)" -and -not ($gitLog -match '^push ')) 'PR review must read the existing worker branch at the push URL without pushing again.'
+        }
         $saved = (Read-FactoryJson $context.statePath).tasks[0]
         Assert-Profile ($saved.status -eq $expected -and -not $saved.review.integrationPlan.autoPushDevelopment -and $saved.review.integrationPlan.version -eq 3) 'Invalid handoff.'
         $null = Assert-FactoryIntegrationPlan $saved.review.integrationPlan $saved.id $saved.commit
