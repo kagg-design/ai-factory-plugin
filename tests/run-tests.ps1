@@ -72,7 +72,7 @@ if ($splitRuntime -and 'runtime' -in $names) {
 
 # Honor explicit subset order. For full runs, start the longest files first.
 $priority = @($runtimeCases) + @('publication-base-advance','publication-ci-pipeline','claude-orchestrator-lifecycle',
-    'rework-sync-conflict','open-task-pr','rock-publication','local-file-intake','worker-chat-attention-amend','factory-event-replay',
+    'rework-sync-conflict','open-task-pr','pr-push-recovery','rock-publication','local-file-intake','worker-chat-attention-amend','factory-event-replay',
     'commit-series','project-profile','worker-environment-guard','sync-reconciliation-recovery','scheduler-ledger')
 if ($Only) { $priority = $names }
 $files = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.tests.ps1' | Sort-Object Name)

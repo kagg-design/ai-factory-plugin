@@ -7,7 +7,9 @@ param(
     [ValidateSet("ai", "operator-direct")][string]$Mode = "ai",
     [string]$ReviewerSnapshot = '',
     [string]$ReviewerBase = '',
-    [ValidateRange(0,1)][int]$Automatic = 0
+    [ValidateRange(0,1)][int]$Automatic = 0,
+    # The resident scheduler opens the PR itself so that its activity shows it.
+    [ValidateRange(0,1)][int]$DeferPr = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -358,12 +360,12 @@ try {
 } finally {
     Exit-FactoryMutex -Mutex $mutex
 }
-if ($verdict -eq 'approved' -and $publicationMode -in @('pr','pr-only')) {
+if ($verdict -eq 'approved' -and $publicationMode -in @('pr','pr-only') -and -not $DeferPr) {
     try {
         $opened = (& (Join-Path $PSScriptRoot 'open-task-pr.ps1') -Repository $context.repositoryRoot -TaskId $TaskId | Out-String).Trim()
         if (-not $opened) { throw 'PR opening returned no result.' }
         $reviewOutput.pr = $opened | ConvertFrom-Json -DateKind String
-        if ($publicationMode -eq 'pr-only') { $reviewOutput.status = 'pr-checks' }
+        if ($publicationMode -eq 'pr-only' -and [string]$reviewOutput.pr.status -eq 'open') { $reviewOutput.status = 'pr-checks' }
     } catch {
         # The review is durable. The scheduler retries opening the same PR.
         $reviewOutput.prError = $_.Exception.Message

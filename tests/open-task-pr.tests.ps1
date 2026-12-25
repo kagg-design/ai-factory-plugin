@@ -35,6 +35,8 @@ $previousMergeRepository = $env:FACTORY_TEST_PR_MERGE_REPOSITORY
 $previousMergeRemote = $env:FACTORY_TEST_PR_MERGE_REMOTE
 $previousMergeCommit = $env:FACTORY_TEST_PR_MERGE_COMMIT
 $previousHead = $env:FACTORY_TEST_PR_HEAD
+$previousRealGit = $env:FACTORY_TEST_PR_REAL_GIT
+$previousBareRemote = $env:FACTORY_TEST_PR_BARE_REMOTE
 $previousClaudeCommand = $env:CLAUDE_FACTORY_CLAUDE_COMMAND
 $previousSessionRegistry = $env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE
 function Assert-PrPilot { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
@@ -111,7 +113,14 @@ try {
     } finally { Exit-FactoryMutex $mutex }
 
     Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakePrGh.cs') -OutputAssembly (Join-Path $fixture 'gh.exe')
-    $env:PATH = "$fixture;$previousPath"
+    # PR opening reads the worker branch at the GitHub-shaped push URL. This Git
+    # answers from the local bare remote, so the test never contacts GitHub.
+    $gitShim = Join-Path $fixture 'git-shim'
+    $null = New-Item -ItemType Directory -Path $gitShim
+    $env:FACTORY_TEST_PR_REAL_GIT = (Get-Command git).Source
+    $env:FACTORY_TEST_PR_BARE_REMOTE = $remote
+    Build-FactoryTestExecutable -Path (Join-Path $PSScriptRoot 'FakePrGit.cs') -OutputAssembly (Join-Path $gitShim 'git.exe')
+    $env:PATH = "$gitShim;$fixture;$previousPath"
     $env:FACTORY_TEST_PR_GH_STATE = Join-Path $fixture 'github-pr.json'
     $env:FACTORY_TEST_PR_GH_COUNT = Join-Path $fixture 'create-count.txt'
     $env:FACTORY_TEST_PR_GH_FIRST_LIST_RESPONSE = $null
@@ -300,6 +309,7 @@ try {
     # PR opening has finished; keep subsequent fixture pushes on the local bare
     # remote so terminal cleanup cannot contact the GitHub-shaped test URL.
     $null = Invoke-PrPilotGit $repository @('remote', 'set-url', '--push', 'origin', $remote)
+    $env:PATH = "$fixture;$previousPath"
 
     # A ready second PR may merge while the older PR still waits for CI.
     $peerId = 'pr-pilot-peer'
@@ -800,6 +810,8 @@ try {
     $env:FACTORY_TEST_PR_MERGE_REMOTE = $previousMergeRemote
     $env:FACTORY_TEST_PR_MERGE_COMMIT = $previousMergeCommit
     $env:FACTORY_TEST_PR_HEAD = $previousHead
+    $env:FACTORY_TEST_PR_REAL_GIT = $previousRealGit
+    $env:FACTORY_TEST_PR_BARE_REMOTE = $previousBareRemote
     $resolvedFixture = [IO.Path]::GetFullPath($fixture)
     $resolvedTemp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
     if (-not $resolvedFixture.StartsWith($resolvedTemp + 'factory-pr-pilot-', [StringComparison]::OrdinalIgnoreCase)) {

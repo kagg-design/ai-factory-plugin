@@ -199,6 +199,7 @@
     "tests/test-evidence.tests.ps1",
     "tests/pr-evidence.helpers.ps1",
     "tests/pr-test-evidence.tests.ps1",
+    "tests/pr-push-recovery.tests.ps1",
     "tests/required-ci-evidence.tests.ps1",
     "tests/distribution.tests.ps1",
     "tests/scheduler-stop-race.tests.ps1",

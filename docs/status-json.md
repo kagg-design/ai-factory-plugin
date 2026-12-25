@@ -156,7 +156,7 @@ shows the same two numbers.
 | `health` | string | `healthy`, `failing`, `stale`, `dead` or `stopped`, below. |
 | `alive` | boolean | The recorded PID runs with the recorded start time. |
 | `pid` | integer or null | Recorded process ID. |
-| `activity` | string | `idle`, `reconciling`, `integrating` or `launching`. |
+| `activity` | string | `idle`, `reconciling`, `integrating`, `launching` or `opening-pr`. |
 | `lastTickAt`, `heartbeatAt` | string or null | UTC times. The heartbeat includes the scheduler heartbeat file of the same process. |
 | `heartbeatAgeSeconds` | integer or null | Age of `heartbeatAt`. |
 | `staleAfterSeconds` | integer | The larger of 120 and four tick intervals. |

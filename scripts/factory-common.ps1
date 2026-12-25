@@ -166,8 +166,11 @@ function Invoke-FactoryNativeProcess {
             $captureWait = if ($ReturnOnTimeout) { [Math]::Min($remaining,5000) } else { $remaining }
             $capture = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($stdoutTask,$stderrTask))
             if (-not $capture.Wait($captureWait)) {
-                if ($ReturnOnTimeout) { $outputCaptureIncomplete = $true }
-                else {
+                if ($ReturnOnTimeout) {
+                    # Stop the descendant. The output already written then becomes readable.
+                    $outputCaptureIncomplete = $true
+                    try { $process.Kill($true); $null = $capture.Wait(1000) } catch { }
+                } else {
                     try { $process.Kill($true) } catch { }
                     throw "Native command '$Command' output capture timed out; inspect the retained isolated job."
                 }

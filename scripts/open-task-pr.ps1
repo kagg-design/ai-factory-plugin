@@ -1,7 +1,9 @@
 #requires -Version 7.6
 param(
     [Parameter(Mandatory = $true)][string]$Repository,
-    [Parameter(Mandatory = $true)][string]$TaskId
+    [Parameter(Mandatory = $true)][string]$TaskId,
+    # The scheduler sets this to wait between pushes that timed out.
+    [ValidateRange(0, 1)][int]$Automatic = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,9 +11,24 @@ $ErrorActionPreference = 'Stop'
 
 function Invoke-TaskPrGit {
     param([string]$Directory, [string[]]$Arguments)
-    $run = Invoke-FactoryNativeProcess -Command git -Arguments (@('-C', $Directory) + $Arguments) -TimeoutSeconds 30
+    $run = Invoke-FactoryNativeProcess -Command git -Arguments (@('-C', $Directory) + $Arguments) -TimeoutSeconds 30 -KillProcessTreeOnTimeout
     if ($run.exitCode -ne 0) { throw "Git failed: $($run.output)" }
     return ([string]$run.stdout).Trim()
+}
+
+function Invoke-TaskPrPush {
+    # Returns false when the deadline passed. The remote can have accepted the
+    # commit by then, so the caller reads the ref before it reports a failure.
+    param([string]$Directory, [string[]]$Arguments)
+    $run = Invoke-FactoryNativeProcess -Command git -Arguments (@('-C', $Directory, 'push') + $Arguments) `
+        -TimeoutSeconds $pushTimeoutSeconds -KillProcessTreeOnTimeout -ReturnOnTimeout
+    if ($run.timedOut) { return $false }
+    if ($run.exitCode -ne 0) {
+        $detail = if ($run.output) { $run.output } else { 'Git returned no diagnostic output.' }
+        $capture = if ($run.outputCaptureIncomplete) { ' (output is incomplete because a child process kept it open)' }
+        throw "Git push failed with code $($run.exitCode)${capture}: $detail"
+    }
+    return $true
 }
 
 function Get-TaskPrRemoteSha {
@@ -62,6 +79,48 @@ function Assert-TaskPrIdentity {
     if (Test-FactoryTaskHasActiveSession -Task $Task) { throw "Task '$TaskId' worker session is still active." }
 }
 
+function Update-TaskPrClaim {
+    # Renew the claim around a long push. A push that takes the full deadline
+    # would otherwise leave too little time before other openers may recover it.
+    param($Context, [string]$ClaimedAt, [string]$Commit, [string]$Branch, [string]$Base)
+    $mutex = Enter-FactoryMutex -ProjectKey $Context.projectKey
+    try {
+        $state = Read-FactoryJson -Path ([string]$Context.statePath)
+        $task = Get-FactoryTask -State $state -TaskId $TaskId
+        Assert-TaskPrIdentity -Task $task -Commit $Commit -Branch $Branch -Base $Base
+        $claim = Get-FactoryNestedValue $task 'pr'
+        if (-not (Test-TaskPrClaim -Claim $claim -ClaimedAt $ClaimedAt -Commit $Commit)) {
+            throw "Another process took over opening the PR for task '$TaskId'."
+        }
+        $now = Get-FactoryUtcTimestamp
+        Set-FactoryProperty -Target $claim -Name 'claimedAt' -Value $now
+        Set-FactoryProperty -Target $task -Name 'updatedAt' -Value $now
+        Write-FactoryJsonAtomic -Path ([string]$Context.statePath) -Value $state
+        return $now
+    } finally { Exit-FactoryMutex -Mutex $mutex }
+}
+
+function Test-TaskPrClaim {
+    param($Claim, [string]$ClaimedAt, [string]$Commit)
+    return $null -ne $Claim -and [string]$Claim.status -eq 'opening' -and
+        [string]$Claim.commit -ceq $Commit -and [string]$Claim.claimedAt -ceq $ClaimedAt
+}
+
+function Test-TaskPrPushDeferred {
+    param($Claim, [string]$Commit)
+    if ([string](Get-FactoryNestedValue $Claim 'status') -ne 'opening' -or
+        [string](Get-FactoryNestedValue $Claim 'commit') -cne $Commit -or
+        -not [string](Get-FactoryNestedValue $Claim 'error')) { return $false }
+    $retryAfter = ConvertFrom-FactoryRoundtripTimestamp (Get-FactoryNestedValue $Claim 'retryAfter')
+    return $retryAfter.success -and $retryAfter.value -gt [DateTime]::UtcNow
+}
+
+# Large packs and pre-push hooks need more time than reads and API requests.
+$pushTimeoutSeconds = 300
+$testPushTimeout = 0
+if ([int]::TryParse([string]$env:CLAUDE_FACTORY_TEST_PR_PUSH_TIMEOUT_SECONDS, [ref]$testPushTimeout) -and
+    $testPushTimeout -gt 0 -and $testPushTimeout -lt $pushTimeoutSeconds) { $pushTimeoutSeconds = $testPushTimeout }
+
 $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'project-context.ps1') -Repository $Repository -Initialize) |
     ConvertFrom-Json -DateKind String
 $config = Read-FactoryJson -Path ([string]$context.configPath)
@@ -102,10 +161,23 @@ if ($remoteUrl -notmatch '^(?:https://github\.com/|git@github\.com:|ssh://git@gi
 }
 $slug = [string]$Matches[1]
 $owner = ($slug -split '/')[0]
+$fetchUrl = Invoke-TaskPrGit -Directory $repositoryRoot -Arguments @('remote', 'get-url', $remote)
+# A separate fetch URL can lag behind the repository that receives the push.
+$refSource = if ($fetchUrl -ceq $remoteUrl) { $remote } else { $remoteUrl }
 $existing = Get-FactoryNestedValue $task 'pr'
 if ($null -ne $existing -and ([string]$existing.branch -cne $branch -or
     [string]$existing.base -cne $base -or [string]$existing.repository -cne $slug)) {
     throw "Task '$TaskId' has a PR record for another commit or branch. Inspect it before retrying."
+}
+# A push that keeps timing out must not occupy every scheduler tick. A branch
+# that reached the reviewed commit in the meantime needs no push.
+if ($Automatic -and (Test-TaskPrPushDeferred $existing $commit) -and
+    (Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $refSource -Branch $branch) -cne $commit) {
+    [ordered]@{
+        taskId = $TaskId; status = 'deferred'; message = 'PR push waits for its retry time.'
+        repository = $slug; branch = $branch; base = $base; commit = $commit; retryAfter = [string]$existing.retryAfter
+    } | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 8
+    return
 }
 
 # Claim the task before any remote write. A rework updates the same worker PR.
@@ -139,6 +211,7 @@ try {
     $previousCommit = if ($recoveringClaim) {
         [string](Get-FactoryNestedValue $existing 'previousCommit')
     } else { [string](Get-FactoryNestedValue $existing 'commit') }
+    $retrySource = if ($recoveringClaim -and [string]$existing.commit -ceq $commit) { $existing } else { $null }
     Set-FactoryProperty -Target $task -Name 'pr' -Value ([pscustomobject]@{
         status = 'opening'; repository = $slug; branch = $branch; base = $base; commit = $commit
         previousCommit = if ($recoveringClaim) {
@@ -147,17 +220,34 @@ try {
         number = if ($null -ne $current) { Get-FactoryNestedValue $current 'number' } else { $null }
         url = if ($null -ne $current) { Get-FactoryNestedValue $current 'url' } else { $null }
         claimedAt = $claimedAt; error = ''
+        retryAfter = [string](Get-FactoryNestedValue $retrySource 'retryAfter')
+        retryDelaySeconds = [int](Get-FactoryNestedValue $retrySource 'retryDelaySeconds' 0)
     })
     Set-FactoryProperty -Target $task -Name 'updatedAt' -Value (Get-FactoryUtcTimestamp)
     Write-FactoryJsonAtomic -Path ([string]$context.statePath) -Value $state
 } finally { Exit-FactoryMutex -Mutex $mutex }
 
+$pushStarted = $false
+$retryAfter = ''
+$retryDelaySeconds = 0
 try {
-    $publishedHead = Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $remote -Branch $branch
-    if ($publishedHead -and $publishedHead -cne $commit) {
-        if ($recordedNumber -lt 1 -or $publishedHead -cne $previousCommit) {
+    $pushArguments = $null
+    $publishedHead = Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $refSource -Branch $branch
+    if ($publishedHead -cne $commit) {
+        if ($publishedHead -and ($recordedNumber -lt 1 -or $publishedHead -cne $previousCommit)) {
             throw "Remote worker branch '$branch' is '$publishedHead', not the recorded PR head; refusing to overwrite it."
         }
+        if (-not $publishedHead -and $recordedNumber -gt 0) {
+            throw "Recorded PR #$($existing.number) has no remote worker branch; refusing to recreate it."
+        }
+        if ($refSource -cne $remote) {
+            $fetchedHead = Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $remote -Branch $branch
+            if ($fetchedHead -cnotin @($commit, $publishedHead)) {
+                throw "Worker branch '$branch' is '$publishedHead' at the push URL but '$fetchedHead' at the fetch URL; refusing to overwrite it."
+            }
+        }
+    }
+    if ($publishedHead -and $publishedHead -cne $commit) {
         $priorPulls = @(Get-TaskPrPulls -RepositoryRoot $repositoryRoot -Slug $slug -Owner $owner -Branch $branch)
         if ($priorPulls.Count -ne 1 -or [int]$priorPulls[0].number -ne $recordedNumber -or
             [string]$priorPulls[0].head.sha -cne $publishedHead -or [string]$priorPulls[0].base.ref -cne $base) {
@@ -165,22 +255,45 @@ try {
         }
         $fastForward = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, 'merge-base', '--is-ancestor', $publishedHead, $commit) -TimeoutSeconds 20
         if ($fastForward.exitCode -eq 0) {
-            $null = Invoke-TaskPrGit -Directory $worktree -Arguments @('push', $remote, "${commit}:refs/heads/$branch")
+            $pushArguments = @($remote, "${commit}:refs/heads/$branch")
         } elseif ($fastForward.exitCode -eq 1) {
-            $null = Invoke-TaskPrGit -Directory $worktree -Arguments @('push', "--force-with-lease=refs/heads/${branch}:$publishedHead", $remote, "${commit}:refs/heads/$branch")
+            $pushArguments = @("--force-with-lease=refs/heads/${branch}:$publishedHead", $remote, "${commit}:refs/heads/$branch")
         } else {
             throw "Could not verify whether PR #$($existing.number) can be updated by fast-forward."
         }
     }
     if (-not $publishedHead) {
-        if ($recordedNumber -gt 0) {
-            throw "Recorded PR #$($existing.number) has no remote worker branch; refusing to recreate it."
+        $pushArguments = @($remote, "${commit}:refs/heads/$branch")
+    }
+    $pushed = $true
+    if ($pushArguments) {
+        $claimedAt = Update-TaskPrClaim $context $claimedAt $commit $branch $base
+        $pushStarted = $true
+        $pushed = Invoke-TaskPrPush -Directory $worktree -Arguments $pushArguments
+    }
+    # Wait 5, 10, 20, 40 and then 60 minutes between pushes that time out.
+    $nextDelaySeconds = [Math]::Min(3600, [Math]::Max(300, 2 * [int](Get-FactoryNestedValue $retrySource 'retryDelaySeconds' 0)))
+    $nextRetry = [DateTime]::UtcNow.AddSeconds($nextDelaySeconds).ToString('o')
+    $retryText = "Factory will check it again, and will not repeat the push before $nextRetry; to retry now, run 'factory pr $TaskId'."
+    try { $observedHead = Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $refSource -Branch $branch }
+    catch {
+        if ($pushed) { throw }
+        $retryAfter = $nextRetry
+        $retryDelaySeconds = $nextDelaySeconds
+        throw "PR push timed out after $pushTimeoutSeconds seconds and worker branch '$branch' could not be read. $retryText $($_.Exception.Message)"
+    }
+    if ($observedHead -cne $commit) {
+        if ($pushed) { throw "Remote worker branch '$branch' did not read back at reviewed commit '$commit'." }
+        $found = if ($observedHead) { "is at '$observedHead'" } else { 'is missing' }
+        if ($observedHead -ceq $publishedHead) {
+            $retryAfter = $nextRetry
+            $retryDelaySeconds = $nextDelaySeconds
+            throw "PR push timed out after $pushTimeoutSeconds seconds; remote worker branch '$branch' $found, unchanged by this push. $retryText"
         }
-        $null = Invoke-TaskPrGit -Directory $worktree -Arguments @('push', $remote, "${commit}:refs/heads/$branch")
+        throw "PR push timed out after $pushTimeoutSeconds seconds; remote worker branch '$branch' $found, not at reviewed commit '$commit'. Factory will not overwrite it. Inspect the branch before retrying."
     }
-    if ((Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $remote -Branch $branch) -cne $commit) {
-        throw "Remote worker branch '$branch' did not read back at reviewed commit '$commit'."
-    }
+    # The review or the claim can change during the push.
+    if ($pushArguments) { $claimedAt = Update-TaskPrClaim $context $claimedAt $commit $branch $base }
 
     $pulls = @(Get-TaskPrPulls -RepositoryRoot $repositoryRoot -Slug $slug -Owner $owner -Branch $branch)
     if ($pulls.Count -gt 1) { throw "More than one open PR uses worker branch '$branch'." }
@@ -215,7 +328,7 @@ try {
         Start-Sleep -Milliseconds $retryDelays[$retry]
         $pulls = @(Get-TaskPrPulls -RepositoryRoot $repositoryRoot -Slug $slug -Owner $owner -Branch $branch)
     }
-    if ($retry -gt 0 -and (Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $remote -Branch $branch) -cne $commit) {
+    if ($retry -gt 0 -and (Get-TaskPrRemoteSha -Directory $repositoryRoot -Remote $refSource -Branch $branch) -cne $commit) {
         throw "Remote worker branch '$branch' did not read back at reviewed commit '$commit'."
     }
 
@@ -225,7 +338,7 @@ try {
         $task = Get-FactoryTask -State $state -TaskId $TaskId
         Assert-TaskPrIdentity -Task $task -Commit $commit -Branch $branch -Base $base
         $claim = Get-FactoryNestedValue $task 'pr'
-        if ($null -eq $claim -or [string]$claim.commit -cne $commit -or [string]$claim.repository -cne $slug) {
+        if (-not (Test-TaskPrClaim -Claim $claim -ClaimedAt $claimedAt -Commit $commit) -or [string]$claim.repository -cne $slug) {
             throw "Task '$TaskId' PR claim changed after GitHub creation."
         }
         Set-FactoryProperty -Target $task -Name 'pr' -Value ([pscustomobject]@{
@@ -242,14 +355,21 @@ try {
         repository = $slug; branch = $branch; base = $base; commit = $commit
     } | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 8
 } catch {
-    $errorText = $_.Exception.Message
+    # Hook output can be long. Keep its start and end in state and in the result.
+    $errorText = Get-FactoryBoundedAttentionReason (Remove-FactoryAnsiSequences $_.Exception.Message)
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey
     try {
         $state = Read-FactoryJson -Path ([string]$context.statePath)
         $task = Get-FactoryTask -State $state -TaskId $TaskId
         $claim = Get-FactoryNestedValue $task 'pr'
-        if ($null -ne $claim -and [string]$claim.status -eq 'opening' -and [string]$claim.commit -ceq $commit) {
+        # An error releases the claim, so record it only on this process's own claim.
+        if (Test-TaskPrClaim -Claim $claim -ClaimedAt $claimedAt -Commit $commit) {
             Set-FactoryProperty -Target $claim -Name 'error' -Value $errorText
+            # An attempt without a push keeps the retry time of the last timeout.
+            if ($pushStarted) {
+                Set-FactoryProperty -Target $claim -Name 'retryAfter' -Value $retryAfter
+                Set-FactoryProperty -Target $claim -Name 'retryDelaySeconds' -Value $retryDelaySeconds
+            }
             Set-FactoryProperty -Target $task -Name 'updatedAt' -Value (Get-FactoryUtcTimestamp)
             Write-FactoryJsonAtomic -Path ([string]$context.statePath) -Value $state
         }

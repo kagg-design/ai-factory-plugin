@@ -17,6 +17,14 @@
   progress writes on lock timeout and record the lock holder. An inspected
   `factory incident retry ID` can resume interrupted installation validation
   with the original patch and approvals, including on the last repair attempt.
+- Give a worker PR push up to 300 seconds instead of 30. After a timeout Factory
+  reads the branch at the push URL. If it is at the reviewed commit, Factory
+  continues with the PR checks and does not push again. Otherwise the PR claim keeps the
+  reason and the scheduler or `factory pr ID` retries it. The scheduler waits 5
+  minutes before it repeats such a push, then up to 60. `factory inspect ID`
+  shows the retry time. A process that lost its claim during a
+  push cannot open the PR. `factory scheduler status` shows `opening-pr` with
+  the task during the push.
 
 - Add `factory source asana-reports off` to decline pending production
   comments and stop future ones in one project. Asana source completion

@@ -24,6 +24,8 @@ public static class FakePrGh
             if (prChecks.Contains("\"bucket\":\"fail\"") || prChecks.Contains("\"bucket\":\"cancel\"")) return 1;
             return 0;
         }
+        string requestLog = Environment.GetEnvironmentVariable("FACTORY_TEST_PR_GH_LOG") ?? "";
+        if (requestLog.Length > 0) File.AppendAllText(requestLog, String.Join(" ", args) + "\n");
         string statePath = Environment.GetEnvironmentVariable("FACTORY_TEST_PR_GH_STATE") ?? "";
         string response = Environment.GetEnvironmentVariable("FACTORY_TEST_PR_GH_RESPONSE") ?? "";
         string countPath = Environment.GetEnvironmentVariable("FACTORY_TEST_PR_GH_COUNT") ?? "";
@@ -165,7 +167,13 @@ public static class FakePrGh
                 File.WriteAllText(firstListRead, firstListResponse);
                 Console.WriteLine("[" + firstListResponse + "]");
             }
-            else Console.WriteLine(File.Exists(statePath) ? "[" + File.ReadAllText(statePath) + "]" : "[]");
+            else
+            {
+                // "@HEAD@" follows the published ref, as the head of a real PR does.
+                string liveRef = Environment.GetEnvironmentVariable("FACTORY_TEST_PR_LIVE_REF") ?? "";
+                string head = liveRef.Length > 0 && File.Exists(liveRef) ? File.ReadAllText(liveRef).Trim() : "";
+                Console.WriteLine(File.Exists(statePath) ? "[" + File.ReadAllText(statePath).Replace("@HEAD@", head) + "]" : "[]");
+            }
         }
         return 0;
     }

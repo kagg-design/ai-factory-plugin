@@ -163,6 +163,13 @@ public static class FakeClaude
             return 0;
         }
 
+        if (args.Length > 0 && args[0] == "--print" && Env("CLAUDE_FACTORY_TEST_REVIEW") != "")
+        {
+            Console.In.ReadToEnd();
+            Console.WriteLine(Env("CLAUDE_FACTORY_TEST_REVIEW"));
+            return 0;
+        }
+
         if (args.Length > 0 && args[0] == "--version")
         {
             string version = Env("CLAUDE_FACTORY_TEST_VERSION");

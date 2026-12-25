@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Repository,
     [Parameter(Mandatory)][string]$TaskId,
     [ValidateRange(0,1)][int]$Automatic = 0,
+    [ValidateRange(0,1)][int]$DeferPr = 0,
     [string]$ClaudeCommand = 'claude',
     [string]$CodexCommand = ''
 )
@@ -35,7 +36,7 @@ try {
         $decision = ConvertFrom-FactoryReviewerDecision $text $task.commit $evidence.diffCheckPassed
         Write-FactoryJsonAtomic $file $decision
         $failure = 'Native review validation failed. Check the commit, base, publication policy and trusted test commands.'
-        $result = & (Join-Path $PSScriptRoot 'record-review.ps1') -Repository $context.repositoryRoot -TaskId $TaskId -ReviewPath $file -ReviewerSnapshot $snapshot -ReviewerBase $evidence.baseCommit -Automatic $Automatic | ConvertFrom-Json -DateKind String
+        $result = & (Join-Path $PSScriptRoot 'record-review.ps1') -Repository $context.repositoryRoot -TaskId $TaskId -ReviewPath $file -ReviewerSnapshot $snapshot -ReviewerBase $evidence.baseCommit -Automatic $Automatic -DeferPr $DeferPr | ConvertFrom-Json -DateKind String
         $result | ConvertTo-Json -Depth 30 -EscapeHandling EscapeHtml
     } catch {
         # A provider failure is not a verdict. Do not retry every tick, route

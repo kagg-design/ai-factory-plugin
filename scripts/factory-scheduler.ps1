@@ -299,7 +299,7 @@ function Update-SchedulerState {
 
 function Set-SchedulerActivity {
     param(
-        [ValidateSet("idle", "reconciling", "integrating", "launching")][string]$Activity,
+        [ValidateSet("idle", "reconciling", "integrating", "launching", "opening-pr")][string]$Activity,
         [string]$TaskId = "",
         [string]$TaskTitle = "",
         [string]$Since = ""
@@ -702,6 +702,23 @@ function Save-SchedulerPermissionRecoveryFailure {
     } finally { Exit-FactoryMutex $mutex }
 }
 
+function Open-SchedulerTaskPr {
+    param($Task, $Opened, $Errors)
+
+    try {
+        if ($Action -eq 'run') {
+            Set-SchedulerActivity -Activity opening-pr -TaskId ([string]$Task.id) `
+                -TaskTitle ([string](Get-CliSafeProperty $Task 'title' 'Untitled task'))
+        }
+        $result = Invoke-SchedulerChildJson -ScriptName 'open-task-pr.ps1' -Arguments @(
+            '-Repository', [string]$context.repositoryRoot, '-TaskId', [string]$Task.id, '-Automatic', '1'
+        )
+        if ($result -and [string]$result.status -ne 'deferred') { $Opened.Add($result) }
+    } catch { $Errors.Add("PR opening for $($Task.id): $($_.Exception.Message)") }
+    # The end of the tick also resets the activity, so a busy state lock is harmless.
+    if ($Action -eq 'run') { try { Set-SchedulerActivity -Activity idle } catch { } }
+}
+
 function Invoke-SchedulerTick {
     Initialize-SchedulerLogs
     $tickStartedAt = Get-FactoryUtcTimestamp
@@ -833,14 +850,7 @@ function Invoke-SchedulerTick {
                 ([bool]$state.active -or ($prStatus -eq 'opening' -and $prCommit -ceq [string]$_.commit -and
                     [bool](Get-CliSafeProperty $pr 'error')))
             } | Sort-Object createdAt, id)
-            foreach ($prTask in $prReviews) {
-                try {
-                    $opened = Invoke-SchedulerChildJson -ScriptName 'open-task-pr.ps1' -Arguments @(
-                        '-Repository', [string]$context.repositoryRoot, '-TaskId', [string]$prTask.id
-                    )
-                    if ($opened) { $integrated.Add($opened) }
-                } catch { $errors.Add("PR opening for $($prTask.id): $($_.Exception.Message)") }
-            }
+            foreach ($prTask in $prReviews) { Open-SchedulerTaskPr $prTask $integrated $errors }
             $state = Read-FactoryJson -Path ([string]$context.statePath)
         }
         if (-not [bool]$state.paused) {
@@ -948,7 +958,7 @@ function Invoke-SchedulerTick {
                 try {
                     $decision = Invoke-SchedulerChildJson -ScriptName 'run-review.ps1' -Arguments @(
                         '-Repository', [string]$context.repositoryRoot, '-TaskId', [string]$candidate.id,
-                        '-ClaudeCommand', $ClaudeCommand, '-Automatic', '1'
+                        '-ClaudeCommand', $ClaudeCommand, '-Automatic', '1', '-DeferPr', '1'
                     )
                     Write-SchedulerLog -Stream stdout -Event 'independent-review' -Values @{
                         taskId = $candidate.id; commit = $candidate.commit; verdict = $decision.verdict
@@ -956,6 +966,13 @@ function Invoke-SchedulerTick {
                     }
                 } catch { $errors.Add("Independent review for $($candidate.id): $($_.Exception.Message)") }
                 $state = Read-FactoryJson -Path ([string]$context.statePath)
+                $reviewed = $state.tasks | Where-Object id -eq $candidate.id | Select-Object -First 1
+                if ($reviewed -and -not $state.paused -and [string]$reviewed.status -eq 'awaiting-review' -and
+                    (Get-FactoryPublicationMode -Config $null -Task $reviewed) -in @('pr','pr-only') -and
+                    (Test-FactoryTaskHasCurrentApprovedReview -Task $reviewed)) {
+                    Open-SchedulerTaskPr $reviewed $integrated $errors
+                    $state = Read-FactoryJson -Path ([string]$context.statePath)
+                }
             }
         }
         $nextAsanaPoll = Get-SchedulerAutopilotNextPollAt -Config $asanaConfig -State $state

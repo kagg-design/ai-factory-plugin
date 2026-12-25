@@ -1061,6 +1061,33 @@ opens and verifies a promotion PR when production is configured. A failed
 development check queues worker rework on the same PR. PR mode uses CI in place
 of local integration and release checks. `factory pr <id>` only recovers an
 interrupted opening.
+
+A worker PR push can take up to 300 seconds. Other Git reads and GitHub requests keep
+their 30-second limit. After a push timeout Factory stops the Git process and
+reads the worker branch at the push URL:
+
+| Branch at the push URL | Result |
+| --- | --- |
+| At the reviewed commit | Factory continues with the PR checks and does not push again. |
+| Unchanged, missing or unreadable | The PR claim keeps the error and a retry time. |
+| At another commit | Factory does not overwrite it. Inspect the branch before you retry. |
+
+The scheduler waits 5 minutes before it repeats a push that timed out, then 10,
+20, 40 and at most 60 minutes. Until then each tick only reads the branch, and
+opens the PR if the branch is at the reviewed commit. `factory inspect <id>`
+shows the retry time. `factory pr <id>` retries at once. A push that finishes or
+a new reviewed commit resets the delay.
+
+If the fetch and push URLs differ, Factory reads the branch at the push URL
+before and after the push. The fetch URL is an extra guard. Factory does not push
+if the branch there differs and is not at the reviewed commit.
+
+A push that a hook rejects is a failure. `factory inspect <id>` shows the start
+of the hook output. If the push leaves a child process that holds the output
+open, Factory stops it and marks the output as incomplete.
+`factory scheduler status` shows `opening-pr` and the task while the scheduler
+opens a PR, also right after an automatic review.
+
 For `master`, the promotion merge records its exact SHA and waits for the
 GitHub commit status contexts and push workflow IDs observed on the previous
 `master` SHA. This includes statuses published by deployment services and GitHub Actions push

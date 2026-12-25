@@ -1056,6 +1056,8 @@ function Write-CliInspect {
         } elseif ($checks) { Add-CliInspectLine -Lines $lines -Text "PR checks: $($checks.status) / $(ConvertTo-CliLine $checks.summary)" }
         $prError = ConvertTo-CliLine (Get-CliProperty $pr 'error')
         if ($prError) { Add-CliInspectLine -Lines $lines -Text "PR error: $prError" }
+        $prRetryAfter = ConvertTo-CliLine (Get-CliProperty $pr 'retryAfter')
+        if ($prError -and $prRetryAfter) { Add-CliInspectLine -Lines $lines -Text "Next PR push: not before $prRetryAfter. To retry now: factory pr $TaskId" }
     }
     Add-CliTestEvidence -Lines $lines -Evidence $testEvidence -Task $task
     $previewWorktree = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $task -Name "worktree")
@@ -1420,6 +1422,10 @@ function Write-CliPr {
     $result = Invoke-CliJsonScript -ScriptName 'open-task-pr.ps1' -Arguments @(
         '-Repository', [string]$Context.repositoryRoot, '-TaskId', $TaskId
     )
+    if ([string]$result.status -eq 'opening') {
+        Write-Output "PR is already being opened for $($result.branch) @ $($result.commit). Check it with: factory inspect $TaskId"
+        return
+    }
     Write-Output "PR #$([int]$result.number): $([string]$result.url)"
     Write-Output "Worker branch: $([string]$result.branch) @ $([string]$result.commit) -> $([string]$result.base)"
     Write-Output "Pilot PR is open. Inspect its checks in GitHub; Factory has not published the target branch."
@@ -3238,6 +3244,7 @@ switch ($normalizedCommand) {
             if ($delivery -eq 'local') { Write-Output "Local branch retained. Inspect with factory inspect $Target" }
             elseif ($delivery -eq 'pr-only') {
                 if (Get-CliProperty $review 'prError') { Write-Output "PR opening failed: $($review.prError). Retry with factory pr $Target" }
+                elseif ($review.pr.status -eq 'opening') { Write-Output "PR is already being opened. Check it with: factory inspect $Target" }
                 else { Write-Output "PR: $($review.pr.url). CI on GitHub, merge by team." }
             } else { Write-Output "Next: factory go $Target" }
         }
