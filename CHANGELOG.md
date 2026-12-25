@@ -2,6 +2,13 @@
 
 ## Unreleased — 4.0.0
 
+- Report the effective pre-push hook for PR delivery in `factory init`,
+  `factory doctor` and at worker launch, before coding starts. Factory names a
+  missing tool only when the hook text supports it, checks each worker worktree
+  separately from the main checkout, and shows other hooks as unverified. An
+  error in the check never stops these commands.
+  Nothing is run, installed or configured. Guide: `docs/dev/PROJECT-CONFIG.md`.
+
 - Give Claude and Codex workers and both review paths the same rules for changes
   to UI, resource selection, persistence, import and export. They compare a
   neighboring flow, check server-side validation against visible choices, and

@@ -87,6 +87,56 @@ fixture for `worker`, `sync` and `review` with the same attestation as
 The hook owns fixture provisioning and lifetime. CI-only verification skips
 these local suites and reports their deferral separately from the diff check.
 
+### Pre-push hook check
+
+Git runs the repository's `pre-push` hook when Factory opens a PR, after coding
+and review. A tool that exists only in the main checkout is missing in the
+worker worktree, and the push fails. For `pr-only` and `pr-merge`, Factory
+reports this earlier:
+
+* `factory init` describes the hook in the open checkout, also with `--dry-run`.
+* `factory doctor` shows `prePushHook` for the main checkout and
+  `prePushHook:<task-id>` for each unfinished PR task with a worktree.
+* Worker launch checks the prepared worktree, prints a finding and saves it for
+  `factory inspect`. The worker prompt gets only the number of findings. The
+  saved text is not refreshed later; use `factory doctor` for that.
+
+The check never stops setup, doctor or a launch. An internal error is reported
+as unverified.
+
+Git resolves the hook path, including an absolute or relative `core.hooksPath`.
+
+| Result | Meaning |
+| --- | --- |
+| None active | Git finds no hook, or the hook starts with `exit 0`. A tracked hook that Git does not select is mentioned. |
+| Missing | The hook calls a tool that is not in the checkout or on `PATH`, or refers to an absent `pre-push` file. |
+| Unverified | Factory cannot tell what the hook needs. Check it by hand. |
+| Found | Every recognized tool is present. Other commands were not checked. |
+
+To fix a missing tool, set `projectProfile.verification` to `targeted` and
+`projectProfile.dependencies` to `auto` for lockfile-based installs. CI-only
+setup cannot install dependencies. You can also list `node_modules` or `vendor`
+in `copyIgnoredFiles`, or prepare the worker worktree yourself before review.
+
+The check only reads files. It never runs a hook, installs packages, changes Git
+settings or pushes. Its limits:
+
+* It recognizes common Node and PHP tools, explicit `node_modules/.bin` and
+  `vendor/bin` paths, and scripts named in `package.json` or `composer.json`.
+* Git does not add `node_modules/.bin` or `vendor/bin` to a hook's `PATH`. A tool
+  that is only there satisfies a package script, `npx --no-install` or an explicit
+  path. A bare name in a hook file stays unverified.
+* It follows literal references to other `pre-push` files in the same checkout,
+  not other scripts.
+* A hook over 64 KiB is unverified. So is one with a line over 2,000 characters,
+  more than 20 referenced scripts, more than 20 tools or too many commands.
+  `package.json` and `composer.json` are read up to 512 KiB, not through a symlink.
+* Lists show at most three names. Unusual file names are only counted.
+* A hook that changes `PATH` or directory, sources a script or tests for its
+  tools is unverified. So is a hook that is not a shell script.
+* `PATH` can differ between this check and the later push.
+* Hooks defined only through Git's `hook.<name>.*` settings are not detected.
+
 ### Evidence that changed tests ran
 
 A green job proves that the job ran. It does not prove that a new test was part

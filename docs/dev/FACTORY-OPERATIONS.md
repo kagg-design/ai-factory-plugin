@@ -1428,7 +1428,8 @@ factory runtime [status|migrate]
   required factory-health failure. It also reports runtime-blocked worker
   sessions and their captured wait reason. Reconciliation moves one to task
   state `blocked` after the private `blockedSessionTimeoutMinutes` threshold
-  (30 minutes by default), releasing its coding slot.
+  (30 minutes by default), releasing its coding slot. For PR delivery it also
+  reports the [pre-push hook](PROJECT-CONFIG.md#pre-push-hook-check).
 - `factory scheduler status` validates the recorded PID/start time and named
   ownership, reports busy activity and its live heartbeat, and prints the tick
   and error log paths without calling AI.

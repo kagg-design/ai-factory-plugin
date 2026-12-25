@@ -1040,7 +1040,8 @@ function Write-CliInspect {
         [pscustomobject]@{ Label = "Publication mode"; Value = Get-FactoryPublicationMode -Config $null -Task $task },
         [pscustomobject]@{ Label = "Branch"; Value = Get-CliProperty -InputObject $task -Name "branch" },
         [pscustomobject]@{ Label = "Commit"; Value = Get-CliProperty -InputObject $task -Name "commit" },
-        [pscustomobject]@{ Label = "Worktree"; Value = Get-CliProperty -InputObject $task -Name "worktree" }
+        [pscustomobject]@{ Label = "Worktree"; Value = Get-CliProperty -InputObject $task -Name "worktree" },
+        [pscustomobject]@{ Label = "Push check"; Value = Get-CliProperty (Get-CliProperty $task 'prePushHook') 'detail' }
     )) {
         $value = ConvertTo-CliLine -Value $field.Value
         if ($value) { Add-CliInspectLine -Lines $lines -Text "$($field.Label): $value" }

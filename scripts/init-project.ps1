@@ -4,6 +4,7 @@ param([string]$Repository, [string[]]$Options = @(), [switch]$Yes)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'factory-common.ps1')
 . (Join-Path $PSScriptRoot 'worker-mcp.ps1')
+. (Join-Path $PSScriptRoot 'pre-push-hook.ps1')
 
 # Discovery reads Git objects, never worktree symlinks, .env, or install scripts.
 function Read-SetupGit {
@@ -207,6 +208,7 @@ Write-Output $(switch ($mode) {
     'pr' { 'Push a worker branch and open a PR on approved review. GO authorizes merge after CI.' }
     'direct' { "GO authorizes a direct push to origin/$base after checks." }
 })
+if ($mode -in @('pr-only','pr')) { Write-Output (Get-FactoryPrePushHook -Checkout $root -RepositoryRoot $root -Config $settings).detail }
 if ($interactive) { $Yes = (Read-Host 'Save these private project settings? [y/N]') -match '^(yes|y)$' }
 if ($dryRun -or -not $Yes) { Write-Output 'Nothing written. Confirm interactively or supply --yes.'; return }
 

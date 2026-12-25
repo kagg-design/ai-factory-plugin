@@ -10,6 +10,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "worker-launch.ps1")
 . (Join-Path $PSScriptRoot "codex-runtime.ps1")
 . (Join-Path $PSScriptRoot 'worker-mcp.ps1')
+. (Join-Path $PSScriptRoot 'pre-push-hook.ps1')
 $context = (& pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "project-context.ps1") -Repository $Repository -Initialize) |
     ConvertFrom-Json -DateKind String
 $config = Read-FactoryJson -Path $context.configPath
@@ -268,6 +269,21 @@ if ($profile) {
     if ((Get-FactoryPublicationMode $config) -in @('pr','pr-only')) {
         Add-DoctorCheck -Name 'githubCli' -Passed ($null -ne (Get-Command gh -ErrorAction SilentlyContinue)) -Detail 'GitHub PR delivery requires an authenticated gh client.'
     }
+}
+$hookTargets = [ordered]@{}
+if ((Get-FactoryPublicationMode $config) -in @('pr','pr-only')) { $hookTargets['prePushHook'] = [string]$context.repositoryRoot }
+else { Add-DoctorCheck -Name 'prePushHook' -Passed $true -Severity 'info' -Detail 'checked only for PR delivery' }
+foreach ($hookTask in @($state.tasks)) {
+    # Only an existing worktree shows what the push will find.
+    $hookWorktree = [string](Get-FactoryNestedValue $hookTask 'worktree')
+    if ((Get-FactoryNestedValue $hookTask 'status') -in @('starting','planning','running','blocked','failed','awaiting-review') -and
+        (Get-FactoryPublicationMode $null $hookTask) -in @('pr','pr-only') -and $hookWorktree -and [IO.Directory]::Exists($hookWorktree) -and
+        (Test-FactoryPathInsideRoot $hookWorktree ([string]$context.worktreeRoot))) { $hookTargets["prePushHook:$($hookTask.id)"] = $hookWorktree }
+}
+foreach ($hookName in $hookTargets.Keys) {
+    $hookCheck = Get-FactoryPrePushHook -Checkout $hookTargets[$hookName] -RepositoryRoot ([string]$context.repositoryRoot) -Config $config `
+        -Scope $(if ($hookName -ceq 'prePushHook') { 'repository' } else { 'worker' })
+    Add-DoctorCheck -Name $hookName -Passed ($hookCheck.status -in @('none','found')) -Severity 'warning' -Detail $hookCheck.detail
 }
 $databaseIsolationSettings = $null
 try {

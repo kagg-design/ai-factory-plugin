@@ -726,7 +726,8 @@ worker-agent definition, active agent-resolution path, plugin manifest,
 repository and remote branches, private runtime JSON, factory session lock,
 worktree registry, Agent View, Claude Remote Control status and bridge URL when
 available, scheduler, configured test-database isolation
-and its PostgreSQL prerequisites, and Asana connector warning. An
+and its PostgreSQL prerequisites, `prePushHook` findings for PR delivery (an
+unverified hook needs a manual check, never a bypass), and Asana connector warning. An
 `inline-fallback` resolution is an active compatibility workaround, not a
 default-template worker. The launcher supplies both the public skill and its
 companion plugin. Doctor is diagnostic and must not launch, integrate, push, or
