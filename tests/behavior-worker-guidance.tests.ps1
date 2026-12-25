@@ -36,7 +36,13 @@ try {
         }
         $started = Start-McpWorker -Behavior $mode
         Assert-WorkerMcp ($started.run.exitCode -eq 0) "The $mode Codex worker did not start: $($started.run.output)"
-        $prompt = [IO.File]::ReadAllText((Join-Path $context.sessionsPath "$(ConvertTo-FactoryTaskArtifactName $started.id)-a1-prompt.txt"))
+        $promptPath = Join-Path $context.sessionsPath "$(ConvertTo-FactoryTaskArtifactName $started.id)-a1-prompt.txt"
+        # Match the read/write handle held by Start-Process -RedirectStandardInput
+        # on Windows even when FakeCodex exits before this assertion.
+        $redirectedInput = [IO.File]::Open($promptPath, 'Open', 'ReadWrite', 'ReadWrite')
+        try {
+            $prompt = Get-Content -Raw -LiteralPath $promptPath
+        } finally { $redirectedInput.Dispose() }
         Assert-WorkerMcp ((Get-BehaviorSection $prompt "The $mode Codex prompt") -ceq $claude) "The $mode Codex prompt changed the guidance."
         Assert-WorkerMcp ($prompt -match "`"verificationMode`":\s*`"$mode`"") "The Codex prompt lost $mode verification."
         Assert-WorkerMcp (($prompt -match 'Do not start local services or run project\s+suites in this mode') -eq ($mode -eq 'ci')) "The ban on local services is wrong for $mode."

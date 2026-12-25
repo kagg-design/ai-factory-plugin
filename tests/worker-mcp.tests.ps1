@@ -30,7 +30,7 @@ try {
         $isolated = Start-McpWorker -Behavior $case[0]
         Assert-McpIsolated $isolated $case[1] $case[2]
     }
-    $prompt = [IO.File]::ReadAllText(($isolated.launches[-1][-1] -replace '^FACTORY_PROMPT_FILE=', ''))
+    $prompt = Get-Content -Raw -LiteralPath ($isolated.launches[-1][-1] -replace '^FACTORY_PROMPT_FILE=', '')
     Assert-WorkerMcp ($prompt -match 'without configured MCP servers' -and $prompt -notmatch 'PHPSTORM_WORKTREE_SEARCH') 'The isolated worker was told to use an excluded MCP server.'
 
     # A retry starts at the cached resolution and must stay isolated there.

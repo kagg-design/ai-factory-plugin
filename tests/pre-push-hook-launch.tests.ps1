@@ -25,7 +25,7 @@ function Start-HookWorker([string]$Mode, [switch]$Broken) {
         [pscustomobject]@{ run = $run; task = Get-FactoryTask (Read-FactoryJson $context.statePath) $id }
     } else { Start-McpWorker $id }
     Assert-WorkerMcp ($started.run.exitCode -eq 0) "Worker launch failed: $($started.run.output)"
-    $prompt = [IO.File]::ReadAllText((Join-Path $context.sessionsPath "$(ConvertTo-FactoryTaskArtifactName $id)-a1-prompt.txt"))
+    $prompt = Get-Content -Raw -LiteralPath (Join-Path $context.sessionsPath "$(ConvertTo-FactoryTaskArtifactName $id)-a1-prompt.txt")
     return [pscustomobject]@{ id = $id; task = $started.task; run = $started.run; prompt = $prompt }
 }
 

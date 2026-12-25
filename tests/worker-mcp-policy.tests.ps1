@@ -11,7 +11,7 @@ try {
     Assert-WorkerMcp ($normal.run.exitCode -eq 0 -and $normal.launches.Count -eq 1 -and $normal.launches[0][0] -ceq 'consent' -and
         -not ($normal.launches[0] -match 'mcp-config') -and $normal.task.backgroundSession.mcpMode -ceq 'project') "The default changed project MCP: $($normal.run.output)"
 
-    $prompt = [IO.File]::ReadAllText(($normal.launches[0][-1] -replace '^FACTORY_PROMPT_FILE=', ''))
+    $prompt = Get-Content -Raw -LiteralPath ($normal.launches[0][-1] -replace '^FACTORY_PROMPT_FILE=', '')
     Assert-WorkerMcp ($prompt -match 'PHPSTORM_WORKTREE_SEARCH' -and $prompt -notmatch 'without configured MCP servers') 'The default lost its PhpStorm search instructions.'
 
     # Refuse before any session when the CLI cannot isolate or the value is wrong.
