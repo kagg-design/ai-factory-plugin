@@ -261,7 +261,7 @@ function Invoke-FactoryRockEvent {
                 $environment = @{}
                 $tokenName = [string](Get-FactoryNestedValue $Configuration 'tokenEnv' '')
                 if ($tokenName) { $environment[$tokenName] = $null }
-                $response = Invoke-FactoryNativeProcess -Command ([string]$Configuration.claudePath) -Arguments $arguments -WorkingDirectory ([string]$Orchestrator.repoPath) -Environment $environment -TimeoutSeconds ([int]$Configuration.direct.timeoutSeconds)
+                $response = Invoke-FactoryNativeProcess -Claude -Command ([string]$Configuration.claudePath) -Arguments $arguments -WorkingDirectory ([string]$Orchestrator.repoPath) -Environment $environment -TimeoutSeconds ([int]$Configuration.direct.timeoutSeconds)
                 if ([int]$response.exitCode -ne 0) { throw "ROCK process failed with exit $($response.exitCode)." }
                 $output = [string]$response.stdout
             }

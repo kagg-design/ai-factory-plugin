@@ -205,12 +205,12 @@ function Invoke-RockOrchestrator {
         $exitCode = 1
         $started = $false
         try {
-            $claudeCommand = Get-Command ([string]$Config.claudePath) -ErrorAction Stop
+            $claudeCommand = Get-FactoryClaudeExecutable ([string]$Config.claudePath)
             $claudeArgs = @('-p', $prompt, '--permission-mode', 'dontAsk', '--disallowedTools', 'Edit', 'Write', 'NotebookEdit', '--allowedTools') + @($Config.allowedTools)
             if ($extraDirs.Count) { $claudeArgs += @('--add-dir') + $extraDirs }
             $claudeArgs += @('--output-format', 'json')
             $argumentLine = (@($claudeArgs | ForEach-Object { ConvertTo-FactoryWindowsArgument -Value ([string]$_) }) -join ' ')
-            $process = Start-Process -FilePath ([string]$claudeCommand.Source) -ArgumentList $argumentLine -WorkingDirectory $repoPath -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -PassThru
+            $process = Start-Process -FilePath $claudeCommand.path -ArgumentList $argumentLine -WorkingDirectory $repoPath -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -PassThru
             $started = $true
             $timeoutMs = [int]$Config.timeoutMinutes * 60000
             $timer = [Diagnostics.Stopwatch]::StartNew()

@@ -155,6 +155,10 @@ public static class FakeClaude
     public static int Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
+        string executableLog = Env("CLAUDE_FACTORY_TEST_EXECUTABLE_LOG");
+        if (!String.IsNullOrEmpty(executableLog))
+            File.AppendAllText(executableLog, System.Reflection.Assembly.GetExecutingAssembly().Location + "\t" +
+                String.Join(" ", args).Replace("\n", " ") + Environment.NewLine, new UTF8Encoding(false));
         if (args.Length > 0 && args[0] == "utf8-probe")
         {
             Console.WriteLine(Encoding.UTF8.GetString(Convert.FromBase64String(
@@ -174,6 +178,7 @@ public static class FakeClaude
         {
             string version = Env("CLAUDE_FACTORY_TEST_VERSION");
             if (String.IsNullOrEmpty(version)) version = "2.1.218";
+            if (version == "hang") System.Threading.Thread.Sleep(90000);
             Console.WriteLine(version + " (Claude Code)");
             return 0;
         }
@@ -274,6 +279,12 @@ public static class FakeClaude
         if (!String.IsNullOrEmpty(argvFile))
         {
             File.WriteAllLines(argvFile, args, new UTF8Encoding(false));
+        }
+        if (Has(args, "--print"))
+        {
+            Console.WriteLine("cwd=" + Environment.CurrentDirectory + ";removed=" + Env("FACTORY_TEST_REMOVED") +
+                ";added=" + Env("FACTORY_TEST_ADDED") + ";stdin=" + Console.In.ReadToEnd().Trim());
+            return 0;
         }
         if (args.Length > 0 && args[0] == "attach")
         {

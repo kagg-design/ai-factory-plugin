@@ -1253,7 +1253,7 @@ function Write-CliDoctor {
     $doctor = $doctorText | ConvertFrom-Json -DateKind String
     Write-Output "Factory doctor - $($doctor.projectKey)"
     foreach ($check in @($doctor.checks)) {
-        $marker = if ([bool]$check.passed) { "OK" } elseif ([string]$check.severity -eq "warning") { "WARN" } else { "FAIL" }
+        $marker = if ([bool]$check.passed) { "OK" } elseif ([string]$check.severity -eq "warning") { "WARN" } elseif ([string]$check.severity -eq "info") { "SKIP" } else { "FAIL" }
         Write-Output ("[{0}] {1}: {2}" -f $marker, [string]$check.name, (ConvertTo-CliLine -Value $check.detail))
     }
     Write-Output $(if ([bool]$doctor.healthy) {

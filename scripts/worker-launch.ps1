@@ -167,7 +167,7 @@ function Invoke-FactoryWorkerLaunch {
     try {
         if ($PreferredResolution -eq "plugin") {
             $nativeArguments = @($baseArguments + $additionalArguments + @("--agent", "factory:worker") + $tailArguments)
-            $nativeResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments $nativeArguments -WorkingDirectory $Worktree -Environment $Environment
+            $nativeResult = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments $nativeArguments -WorkingDirectory $Worktree -Environment $Environment
             if ($nativeResult.exitCode -ne 0) {
                 $outcomes.plugin = "failed"
                 $failedNativeId = Get-FactoryBackgroundId -Output $nativeResult.output
@@ -216,7 +216,7 @@ function Invoke-FactoryWorkerLaunch {
             $inlineBytes = [Text.Encoding]::UTF8.GetBytes([string]$workerAgent.json)
             $inlineHash = Get-FactorySha256Hex -Bytes $inlineBytes
             $inlineArguments = @($baseArguments + $additionalArguments + @("--agents", [string]$workerAgent.json, "--agent", "worker") + $tailArguments)
-            $inlineResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments $inlineArguments -WorkingDirectory $Worktree -Environment $Environment
+            $inlineResult = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments $inlineArguments -WorkingDirectory $Worktree -Environment $Environment
             if ($inlineResult.exitCode -ne 0) {
                 $outcomes.inlineFallback = "failed"
                 $failedInlineId = Get-FactoryBackgroundId -Output $inlineResult.output
@@ -281,7 +281,7 @@ function Invoke-FactoryWorkerLaunch {
         $systemPromptHash = Get-FactorySha256Hex -Bytes $systemPromptBytes
 
         $systemArguments = @($baseArguments + @("--append-system-prompt-file", $systemPromptFullPath) + $tailArguments)
-        $systemResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments $systemArguments -WorkingDirectory $Worktree -Environment $Environment
+        $systemResult = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments $systemArguments -WorkingDirectory $Worktree -Environment $Environment
         if ($systemResult.exitCode -ne 0) {
             $outcomes.systemPrompt = "failed"
             $failedSystemId = Get-FactoryBackgroundId -Output $systemResult.output

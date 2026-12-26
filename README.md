@@ -63,6 +63,29 @@ Check Claude Code before starting:
 claude --version
 ```
 
+On Windows, Factory requires the native Claude Code executable. It uses the
+first `claude.exe` on `PATH` and ignores `claude.ps1`, `claude.cmd` and similar
+shims from Node version managers, wherever they are on `PATH`. To choose another
+installation for the current terminal, set the full path before you start
+Factory:
+
+```powershell
+$env:CLAUDE_FACTORY_CLAUDE_COMMAND = 'C:\Tools\Claude Code\claude.exe'
+```
+
+`-ClaudeCommand <path>` does the same for one command and takes precedence. Pass
+a path or a name such as `claude.exe`: a plain `claude` is the default and does
+not override the variable. Factory looks for a name only in the full-path
+entries of `PATH`, never in the current folder. `factory start` passes the
+choice to its scheduler but does not save it, so commands that the orchestrator
+runs later use the variable or `PATH`.
+
+The selection must be an `.exe` file. If it is missing or is a script such as
+`claude.cmd`, Factory stops and does not try another installation. In `factory
+doctor`, `claudeExecutable` shows the selected program and its version, and
+`claudeShims` warns about shims that come before it on `PATH`. A client that does
+not answer `--version` within 30 seconds fails `claudeExecutable`.
+
 ## Install and configure
 
 Clone this repository or extract the runtime ZIP. Add the directory containing

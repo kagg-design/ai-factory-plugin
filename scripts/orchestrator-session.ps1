@@ -310,7 +310,7 @@ function Start-FactoryClaudeBackgroundOrchestrator {
         # --bg needs a prompt. Opening the UI must not replay the last user
         # action or authorize any new Factory/project operation.
         $launchArguments += 'You are the Factory Orchestrator. This message only opens the orchestration interface. Wait for the operator next message. Do not call tools, resume previous actions, or modify project or Factory state. On the next operator request, load the Factory skill and canonical protocol if they are not already in context. Accept natural rock <Asana task URL> as the complete conversational ROCK onboarding request for this repository; follow the canonical workflow rather than a native CLI subcommand.'
-        $result = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments $launchArguments -WorkingDirectory ([string]$Context.repositoryRoot)
+        $result = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments $launchArguments -WorkingDirectory ([string]$Context.repositoryRoot)
         $backgroundId = Get-FactoryBackgroundId -Output $result.output
         $receipt.backgroundId = $backgroundId
         Write-FactoryJsonAtomic $receiptPath $receipt
@@ -409,7 +409,7 @@ function Resume-FactoryClaudeBackgroundOrchestrator {
         operation = 'respawn'; repositoryRoot = [string]$Context.repositoryRoot; name = $Name
         requestedSessionId = $sessionId; backgroundId = $backgroundId; startedAt = Get-FactoryUtcTimestamp
     })
-    $result = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @('respawn', $backgroundId) -WorkingDirectory ([string]$Context.repositoryRoot)
+    $result = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments @('respawn', $backgroundId) -WorkingDirectory ([string]$Context.repositoryRoot)
     if ($result.exitCode -ne 0) {
         throw "Claude could not respawn orchestrator '$backgroundId': $($result.output). No replacement was launched. Run 'factory start' to recheck the recorded session; receipt: $receiptPath"
     }

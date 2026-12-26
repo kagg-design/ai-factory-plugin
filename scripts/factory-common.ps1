@@ -71,9 +71,79 @@ function ConvertTo-FactoryWindowsArgument {
     return $builder.ToString()
 }
 
+function Get-FactoryClaudeExecutable {
+    # Selects the program behind every Claude call. An explicit command never
+    # falls back to discovery, and neither accepts a script shim. Windows runs
+    # .cmd and .bat through cmd.exe, which would execute parts of the prompt.
+    param([AllowEmptyString()][string]$ClaudeCommand = '', [bool]$OnWindows = $IsWindows)
+
+    $requested = $ClaudeCommand.Trim().Trim('"')
+    $source = 'explicit Claude command'
+    # Factory commands pass the default name on, so a plain 'claude' is no choice.
+    if ($requested -in @('', 'claude')) {
+        $requested = ([string]$env:CLAUDE_FACTORY_CLAUDE_COMMAND).Trim().Trim('"')
+        $source = 'CLAUDE_FACTORY_CLAUDE_COMMAND'
+    }
+    $explicit = $requested -notin @('', 'claude')
+    if (-not $explicit) { $requested = 'claude'; $source = 'PATH' }
+    $program = if ($OnWindows) { 'claude.exe' } else { 'claude' }
+    $remedy = "To select a native executable, set `$env:CLAUDE_FACTORY_CLAUDE_COMMAND to the full path of $program, or pass that path with -ClaudeCommand."
+    if (-not $OnWindows) {
+        $path = @(Get-Command $requested -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Source }) | Select-Object -First 1
+        if ($path) { return [pscustomobject]@{ path = $path; source = $source; skippedShims = @() } }
+        if ($explicit) { throw "The selected Claude command '$requested' ($source) is not an executable file. No other installation was tried. $remedy" }
+        throw "Claude Code was not found on PATH. Install native Claude Code if it is missing. $remedy"
+    }
+
+    if ($explicit -and $requested -match '[\\/]') {
+        $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($requested)
+        if (-not [IO.Path]::GetExtension($path) -and [IO.File]::Exists("$path.exe")) { $path += '.exe' }
+        if (-not [IO.File]::Exists($path)) {
+            throw "The selected Claude executable does not exist: $path ($source). No other installation was tried. $remedy"
+        }
+        if ([IO.Path]::GetExtension($path) -ne '.exe') {
+            throw "Factory requires a native Claude executable (.exe), not a command shim: $path ($source). No other installation was tried. $remedy"
+        }
+        return [pscustomobject]@{ path = $path; source = $source; skippedShims = @() }
+    }
+
+    # A relative entry would select a program from the current folder, which can
+    # be an untrusted repository. Get-Command follows such entries, so walk PATH.
+    $directories = @(([string]$env:PATH).Split([IO.Path]::PathSeparator) | ForEach-Object { $_.Trim().Trim('"') } |
+        Where-Object { [IO.Path]::IsPathFullyQualified($_) })
+    if ($explicit) {
+        $name = if ([IO.Path]::HasExtension($requested)) { $requested } else { "$requested.exe" }
+        if ([IO.Path]::GetExtension($name) -eq '.exe') {
+            foreach ($directory in $directories) {
+                # Join keeps the folder even for a drive-relative name such as C:claude.exe.
+                $path = [IO.Path]::Join($directory, $name)
+                if ([IO.File]::Exists($path)) { return [pscustomobject]@{ path = $path; source = $source; skippedShims = @() } }
+            }
+        }
+        throw "The selected Claude command '$requested' ($source) is not on PATH as a native executable (.exe). No other installation was tried. $remedy"
+    }
+
+    $shims = [Collections.Generic.List[string]]::new()
+    foreach ($directory in $directories) {
+        $path = [IO.Path]::Combine($directory, 'claude.exe')
+        if ([IO.File]::Exists($path)) {
+            return [pscustomobject]@{ path = $path; source = $source; skippedShims = $shims.ToArray() }
+        }
+        foreach ($name in 'claude.ps1', 'claude.cmd', 'claude.bat', 'claude') {
+            $shim = [IO.Path]::Combine($directory, $name)
+            if ([IO.File]::Exists($shim)) { $shims.Add($shim); break }
+        }
+    }
+    if ($shims.Count) {
+        throw "PATH has no claude.exe, only a script shim that Factory does not run: $($shims -join ', '). Install native Claude Code if it is missing. $remedy"
+    }
+    throw "Claude Code was not found: PATH has no claude.exe. Install native Claude Code if it is missing. $remedy"
+}
+
 function Invoke-FactoryNativeProcess {
     param(
         [Parameter(Mandatory = $true)][string]$Command,
+        [switch]$Claude,
         [string[]]$Arguments = @(),
         [string]$WorkingDirectory = "",
         [hashtable]$Environment = @{},
@@ -85,11 +155,11 @@ function Invoke-FactoryNativeProcess {
     )
 
     if ($Command -in @('pwsh', 'pwsh.exe')) { $Command = Get-FactoryPowerShellCommand }
-    $resolvedCommand = Get-Command $Command -ErrorAction Stop
-    $executable = if ([string]$resolvedCommand.Source) {
-        [string]$resolvedCommand.Source
+    $executable = if ($Claude) {
+        (Get-FactoryClaudeExecutable $Command).path
     } else {
-        [string]$resolvedCommand.Path
+        $resolvedCommand = Get-Command $Command -ErrorAction Stop
+        if ([string]$resolvedCommand.Source) { [string]$resolvedCommand.Source } else { [string]$resolvedCommand.Path }
     }
     if (-not $executable) { throw "Could not resolve executable '$Command'." }
 
@@ -4975,7 +5045,7 @@ function Test-FactoryTerminalAgentRow {
 function Get-FactoryClaudeAgentRows {
     param([Parameter(Mandatory = $true)][string]$ClaudeCommand)
 
-    $result = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @("agents", "--json", "--all")
+    $result = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments @("agents", "--json", "--all")
     if ($result.exitCode -ne 0) {
         throw "Failed to query Claude background sessions: $($result.output)"
     }
@@ -4990,7 +5060,7 @@ function Stop-FactoryClaudeSessionAndWait {
         [int]$TimeoutMilliseconds = 5000
     )
 
-    $stopResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @("stop", $BackgroundId)
+    $stopResult = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments @("stop", $BackgroundId)
     if ($stopResult.exitCode -ne 0) {
         throw "Failed to stop background session '$BackgroundId': $($stopResult.output)"
     }
@@ -5020,7 +5090,7 @@ function Remove-FactoryAgentSessionRow {
         [Parameter(Mandatory = $true)][string]$BackgroundId
     )
 
-    $removeResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @("rm", $BackgroundId)
+    $removeResult = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments @("rm", $BackgroundId)
     if ($removeResult.exitCode -eq 0) {
         return [pscustomobject]@{ id = $BackgroundId; removed = $true; alreadyGone = $false; warning = $null }
     }

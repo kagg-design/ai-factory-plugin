@@ -251,6 +251,8 @@
     "tests/factory-event-metrics.tests.ps1",
     "tests/factory-event-replay.tests.ps1",
     "tests/record-review-lock.tests.ps1",
+    "tests/claude-executable-launch.tests.ps1",
+    "tests/claude-executable.tests.ps1",
     "tests/claude-orchestrator-lifecycle.tests.ps1",
     "tests/held-worker-launch.tests.ps1",
     "tests/local-file-intake.tests.ps1",

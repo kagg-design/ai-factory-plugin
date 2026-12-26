@@ -373,7 +373,7 @@ $testRuntimePrerequisites = {
     Assert-True (-not $tickSkillSource.Contains("CronCreate")) "The internal tick still owns an AI cron scheduler."
     Assert-True ($tickSkillSource.Contains("factory-scheduler.ps1")) "The integration tick does not return capacity to the native scheduler."
     Assert-True (-not $tickSkillSource.Contains("Resolve only obvious mechanical conflicts")) "The legacy tick still asks AI to resolve integration conflicts."
-    Assert-True ($launcherSource.Contains('& $ClaudeCommand attach $backgroundId')) "Launcher does not attach an existing background orchestrator."
+    Assert-True ($launcherSource.Contains('& $claudeExecutable.path attach $backgroundId')) "Launcher does not attach an existing background orchestrator."
     Assert-True ($launcherSource.Contains('Start-FactoryCodexOrchestrator')) "Launcher cannot start a Codex orchestrator."
     Assert-True ($launcherSource.Contains('Get-FactoryRuntimeSelection -Config $factoryConfig -ForStart -Agent $Agent')) "Launcher bypasses the configured runtime selection."
     $defaultRuntime = Resolve-FactoryRuntimePair -Config ([pscustomobject]@{}) -ForStart

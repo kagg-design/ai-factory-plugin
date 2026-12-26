@@ -75,6 +75,23 @@
   Factory no longer runs an `npm.cmd` or `composer.bat` from the worktree and
   does not reuse a failed installation. Guide: `docs/dev/PROJECT-CONFIG.md`.
 
+- Find the native `claude.exe` on Windows when a `claude.ps1` or `claude.cmd`
+  shim comes first on `PATH`. Doctor, orchestrators, workers, session lookup,
+  the Claude reviewer and ROCK now select the same program. The
+  `CLAUDE_FACTORY_CLAUDE_COMMAND` override applies to all of them, and
+  a path in `-ClaudeCommand` takes precedence over it. A missing or unusable
+  explicit path stops with an error instead of using another installation.
+  A relative `PATH` entry never selects a program from the current folder.
+  `factory doctor` adds `claudeExecutable` with the selected version, warns about
+  ignored shims in `claudeShims`, and marks the checks that depend on Claude
+  `SKIP`, so a shim-only `PATH` is one failure. A client that does not answer
+  `--version` within 30 seconds is also one failure and no longer hangs doctor.
+
+- Require the native Claude Code executable on Windows. `claude.cmd` and other
+  batch files, which used to run through the Windows command processor, are
+  refused even when selected explicitly: that processor could run parts of a
+  task's text as commands. ROCK's `claudePath` follows the same rule.
+
 - Show the recorded Factory security result in `factory inspect`, review
   evidence, direct approval and Asana DONE comments. A skipped check displays
   `skipped` with its reason even when a worker reports it as passed, and a

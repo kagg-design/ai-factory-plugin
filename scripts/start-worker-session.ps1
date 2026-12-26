@@ -208,7 +208,7 @@ try {
         }
     }
     if ($workerRuntime -eq "claude") {
-        $versionResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @("--version")
+        $versionResult = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments @("--version")
         $versionText = ([string]$versionResult.output).Trim()
         if ([int]$versionResult.exitCode -ne 0) {
             throw "Could not run Claude Code: $versionText"

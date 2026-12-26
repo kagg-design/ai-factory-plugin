@@ -25,7 +25,7 @@ function Assert-FactoryWorkerMcpIsolation {
     if ([version]$ClaudeVersion -lt [version]'2.1.246') {
         throw "workerMcpMode 'isolated' requires Claude Code 2.1.246 or newer; found $ClaudeVersion. $recovery"
     }
-    $help = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @('--help') -TimeoutSeconds $ProbeTimeoutSeconds `
+    $help = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments @('--help') -TimeoutSeconds $ProbeTimeoutSeconds `
         -KillProcessTreeOnTimeout -ReturnOnTimeout
     # A failed probe says nothing about the flags, so do not report them missing.
     $failure = if ($help.timedOut -or $help.outputCaptureIncomplete) { "did not finish within $ProbeTimeoutSeconds seconds" }

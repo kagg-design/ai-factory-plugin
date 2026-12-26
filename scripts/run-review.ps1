@@ -30,6 +30,9 @@ try {
         if ((Get-FactoryReviewSnapshot $currentConfig $state $task) -cne $snapshot) {
             throw 'The review configuration changed during evidence collection.'
         }
+        if ($selected.runtime -eq 'claude') {
+            try { $null = Get-FactoryClaudeExecutable $ClaudeCommand } catch { $failure = $_.Exception.Message; throw }
+        }
         $failure = "The selected reviewer ($($selected.runtime)/$($selected.model)) failed. Check its credentials, access and availability."
         $text = Invoke-FactoryReviewerModel $config $selected $evidence.payload $ClaudeCommand $CodexCommand
         $failure = 'The reviewer did not return a valid decision for the checked commit.'

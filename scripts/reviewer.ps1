@@ -220,6 +220,7 @@ function Invoke-FactoryReviewerModel {
         switch ($Reviewer.runtime) {
             'claude' {
                 $parameters.Command = $ClaudeCommand
+                $parameters.Claude = $true
                 $parameters.Arguments = @('--print','--model',$Reviewer.model,'--output-format','text',
                     '--no-session-persistence','--no-chrome','--tools','','--setting-sources','',
                     '--strict-mcp-config','--mcp-config','{"mcpServers":{}}')

@@ -124,6 +124,13 @@ if ($selectedAgent -eq "codex" -or $workerAgent -eq "codex") {
     # become stale after the next Codex update.
     Set-FactoryProperty -Target $factoryConfig -Name "codexCommand" -Value $configuredCodexCommand
 }
+$claudeExecutable = $null
+if ($selectedAgent -eq 'claude') {
+    $claudeExecutable = Get-FactoryClaudeExecutable $ClaudeCommand
+    # Child processes may start in another folder. Leave a bare name as it is,
+    # so a running scheduler finds Claude again after an update moves it.
+    if ($ClaudeCommand -match '[\\/]') { $ClaudeCommand = $claudeExecutable.path }
+}
 if ($configuredRuntime -or $selectedAgent -eq 'google') {
     Set-FactoryProperty -Target $factoryConfig -Name "activeRuntimes" -Value $selection
 } else {
@@ -170,6 +177,7 @@ try {
     Write-Host "Worktrees: $($context.worktreeRoot)" -ForegroundColor Cyan
     Write-Host "Orchestrator runtime: $selectedAgent" -ForegroundColor Cyan
     if ($selectedAgent -eq "claude") {
+        Write-Host "Claude CLI: $($claudeExecutable.path) ($($claudeExecutable.source))" -ForegroundColor Cyan
         if (-not $Resume -and -not $Continue) {
             Write-Host "Session view: background orchestrator attached in this terminal; left arrow opens Agent View" -ForegroundColor Cyan
             Write-Host "Claude Remote Control goes offline when the idle background process stops. Run factory start locally to wake it." -ForegroundColor Cyan
@@ -371,7 +379,7 @@ try {
         Start-FactoryLauncherScheduler -Context $context -PluginRoot $pluginRoot -ClaudeCommand $ClaudeCommand
         Set-Location $context.repositoryRoot
         $env:CLAUDE_FACTORY_ORCHESTRATOR = "1"
-        & $ClaudeCommand attach $backgroundId
+        & $claudeExecutable.path attach $backgroundId
         exit $LASTEXITCODE
     }
 
@@ -389,14 +397,14 @@ try {
             -Name $sessionName -Arguments $claudeArguments -SessionId $storedSessionId -Rotation $pendingRotation
         Start-FactoryLauncherScheduler -Context $context -PluginRoot $pluginRoot -ClaudeCommand $ClaudeCommand
         Write-Host "Attaching factory orchestrator: $($launched.id)" -ForegroundColor Green
-        & $ClaudeCommand attach ([string]$launched.id)
+        & $claudeExecutable.path attach ([string]$launched.id)
         exit $LASTEXITCODE
     }
 
     Set-Location $context.repositoryRoot
     $env:CLAUDE_FACTORY_ORCHESTRATOR = "1"
     Start-FactoryLauncherScheduler -Context $context -PluginRoot $pluginRoot -ClaudeCommand $ClaudeCommand
-    & $ClaudeCommand @claudeArguments
+    & $claudeExecutable.path @claudeArguments
     exit $LASTEXITCODE
 } finally {
     if ($orchestratorEnvironmentWasSet) {

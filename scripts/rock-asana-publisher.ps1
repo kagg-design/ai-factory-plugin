@@ -218,7 +218,7 @@ function Get-FactoryRockPublisherOutcome {
 
 function Invoke-FactoryRockExistingAsanaPublisher {
     param($Configuration,$Item)
-    $version=Invoke-FactoryNativeProcess ([string]$Configuration.claudePath) @('--version') -TimeoutSeconds 15
+    $version=Invoke-FactoryNativeProcess ([string]$Configuration.claudePath) @('--version') -TimeoutSeconds 15 -Claude
     if($version.stdout -notmatch '(\d+\.\d+\.\d+)' -or [version]$matches[1] -lt [version]'2.1.295'){throw 'Coordinator publication requires Claude hooks with onFailure=block (2.1.295+).'}
     $prepared=New-FactoryRockPublisherRequest $Configuration $Item
     $paths=$prepared.paths;$mutation=$prepared.mutation
@@ -252,7 +252,7 @@ Proposal: $payload
     $tools=@('ToolSearch','mcp__claude_ai_Asana__get_task','mcp__claude_ai_Asana__get_task_stories','mcp__claude_ai_Asana__add_comment','mcp__claude_ai_Asana__update_tasks')
     $arguments=@('-p',$prompt,'--settings',$paths.settings,'--tools','ToolSearch','--permission-mode','dontAsk','--allowedTools')+$tools+@('--output-format','json')
     $goal=Get-FactoryRockOrchestrator $Configuration ([string]$Item.rockId)
-    $result=Invoke-FactoryNativeProcess ([string]$Configuration.claudePath) $arguments -WorkingDirectory ([string]$goal.repoPath) -TimeoutSeconds 450
+    $result=Invoke-FactoryNativeProcess ([string]$Configuration.claudePath) $arguments -WorkingDirectory ([string]$goal.repoPath) -TimeoutSeconds 450 -Claude
     $audit=Read-FactoryJson $paths.audit
     if($null -ne $audit.proof){return $audit.proof}
     $statusRefused=$result.exitCode -eq 0 -and $Item.kind -eq 'status' -and -not [bool]$Item.needsVerification -and
@@ -271,7 +271,7 @@ Proposal: $payload
         Write-FactoryRockJson $paths.request $request
         $readbackPrompt="Read ONLY Asana task $($Item.targetGid) with get_task (include_comments=false, include_subtasks=false, opt_fields=gid,completed,resource_subtype,custom_fields). Report whether its Factory field matches $($Item.factoryState). Do not call any mutation tool. The native hook records the actual tool result; your text is not proof."
         $readbackArguments=@('-p',$readbackPrompt,'--settings',$paths.settings,'--tools','ToolSearch','--permission-mode','dontAsk','--allowedTools','ToolSearch','mcp__claude_ai_Asana__get_task','--output-format','json')
-        $readback=Invoke-FactoryNativeProcess ([string]$Configuration.claudePath) $readbackArguments -WorkingDirectory ([string]$goal.repoPath) -TimeoutSeconds 120
+        $readback=Invoke-FactoryNativeProcess ([string]$Configuration.claudePath) $readbackArguments -WorkingDirectory ([string]$goal.repoPath) -TimeoutSeconds 120 -Claude
         $audit=Read-FactoryJson $paths.audit
         if($null -ne $audit.proof){return $audit.proof}
         if($readback.exitCode -ne 0){throw "Coordinator status read-back failed ($($readback.exitCode)); publication is unconfirmed."}

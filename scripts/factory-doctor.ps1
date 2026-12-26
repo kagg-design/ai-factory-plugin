@@ -25,8 +25,15 @@ function Add-DoctorCheck {
         [string]$Name,
         [bool]$Passed,
         [string]$Detail,
-        [ValidateSet("required", "warning", "info")][string]$Severity = "required"
+        [ValidateSet("required", "warning", "info")][string]$Severity = "required",
+        [switch]$NeedsClaude
     )
+    # One missing client must not read as several separate failures.
+    if ($NeedsClaude -and $claudeFailure) {
+        $Passed = $false
+        $Severity = "info"
+        $Detail = "not checked; fix claudeExecutable first"
+    }
     $checks.Add([pscustomobject]@{
         name = $Name
         passed = $Passed
@@ -35,21 +42,43 @@ function Add-DoctorCheck {
     })
 }
 
+$claudeRoles = @(
+    if ($runtimeSelection.orchestrator -eq "claude") { "orchestrator" }
+    if ($workerRuntime -eq "claude") { "worker" }
+    if ([string](Get-FactoryNestedValue (Get-FactoryNestedValue $config "reviewer") "runtime") -eq "claude") { "reviewer" }
+)
+$claudePath = ""
+$claudeFailure = ""
+$claudeDetail = "not selected"
+$claudeVersion = $null
+if ($claudeRoles.Count) {
+    try {
+        $claudeExecutable = Get-FactoryClaudeExecutable $ClaudeCommand
+        $claudePath = $claudeExecutable.path
+        try { $claudeVersion = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments @("--version") -TimeoutSeconds 30 -KillProcessTreeOnTimeout }
+        catch { throw "$claudePath did not answer --version: $($_.Exception.Message) Run it in a terminal to find the cause, or set `$env:CLAUDE_FACTORY_CLAUDE_COMMAND to the full path of a working claude.exe." }
+        $claudeNumber = if ($claudeVersion -and [int]$claudeVersion.exitCode -eq 0 -and $claudeVersion.output -match '\d+\.\d+\.\d+') { $Matches[0] } else { "unknown" }
+        $claudeDetail = "$claudePath, version $claudeNumber ($($claudeExecutable.source); $($claudeRoles -join ', '))"
+    } catch { $claudeDetail = $claudeFailure = $_.Exception.Message }
+}
+Add-DoctorCheck -Name "claudeExecutable" -Passed (-not $claudeFailure) -Severity $(if ($claudeRoles.Count) { "required" } else { "info" }) -Detail $claudeDetail
+if ($claudePath -and $claudeExecutable.skippedShims.Count) {
+    # The shim can belong to a newer installation than the selected executable.
+    Add-DoctorCheck -Name "claudeShims" -Passed $false -Severity "warning" `
+        -Detail "ignored script shims earlier on PATH: $($claudeExecutable.skippedShims -join ', '). If claudeExecutable shows the wrong installation, set `$env:CLAUDE_FACTORY_CLAUDE_COMMAND to the full path of the intended claude.exe."
+}
+
 $versionText = "not selected"
 $versionMatch = [regex]::Match("", '(\d+\.\d+\.\d+)')
 $versionOk = $workerRuntime -ne "claude"
 if ($workerRuntime -eq "claude") {
-    try {
-        $versionResult = Invoke-FactoryNativeProcess -Command $ClaudeCommand -Arguments @("--version")
-        $versionText = ([string]$versionResult.output).Trim()
+    if ($claudeVersion) {
+        $versionText = ([string]$claudeVersion.output).Trim()
         $versionMatch = [regex]::Match($versionText, '(\d+\.\d+\.\d+)')
-        $versionOk = [int]$versionResult.exitCode -eq 0 -and $versionMatch.Success -and [version]$versionMatch.Groups[1].Value -ge [version]"2.1.139"
-    } catch {
-        $versionText = $_.Exception.Message
-        $versionOk = $false
+        $versionOk = [int]$claudeVersion.exitCode -eq 0 -and $versionMatch.Success -and [version]$versionMatch.Groups[1].Value -ge [version]"2.1.139"
     }
 }
-Add-DoctorCheck -Name "claudeVersion" -Passed $versionOk -Severity $(if ($workerRuntime -ne "claude") { "info" } else { "required" }) -Detail $versionText
+Add-DoctorCheck -Name "claudeVersion" -NeedsClaude:($workerRuntime -eq "claude") -Passed $versionOk -Severity $(if ($workerRuntime -ne "claude") { "info" } else { "required" }) -Detail $versionText
 $requiredCmdlets = @("ConvertFrom-Json", "ConvertTo-Json")
 $missingCmdlets = @(
     $requiredCmdlets | Where-Object {
@@ -120,6 +149,7 @@ $resolutionDetail = if ($noWorkingResolution) {
 }
 Add-DoctorCheck `
     -Name "workerAgentResolution" `
+    -NeedsClaude:($workerRuntime -eq "claude") `
     -Passed $(if ($workerRuntime -ne "claude") { $true } else { $workerAgentOk -and $versionOk -and -not $noWorkingResolution }) `
     -Severity $(if ($workerRuntime -ne "claude") { "info" } else { "required" }) `
     -Detail $(if ($workerRuntime -ne "claude") { "Claude worker resolution is inactive; selected runtime is $workerRuntime." } else { $resolutionDetail })
@@ -143,7 +173,10 @@ if ($workerRuntime -ne 'claude') {
                 elseif ($mcpEntry.stdout) { Get-FactoryProjectMcpNotice $mcpFile.stdout }
             Add-DoctorCheck -Name 'workerMcp' -Passed (-not $mcpNotice) -Severity 'warning' -Detail $(if ($mcpNotice) { $mcpNotice } else { 'project: no servers in the committed .mcp.json' })
         }
-    } catch { Add-DoctorCheck -Name 'workerMcp' -Passed $false -Detail $_.Exception.Message }
+    } catch {
+        $isolated = (Get-FactoryNestedValue $config 'workerMcpMode') -ceq 'isolated'
+        Add-DoctorCheck -Name 'workerMcp' -NeedsClaude:$isolated -Passed $false -Detail $_.Exception.Message
+    }
 }
 
 $codexCapabilities = if ($workerRuntime -eq "codex") {
@@ -234,11 +267,12 @@ try {
     if ($reviewer) {
         $client = switch ($reviewer.runtime) {
             'google' { 'gcloud' }
-            'claude' { $ClaudeCommand }
+            'claude' { $claudePath }
             'codex' { Resolve-FactoryCodexCommand -Config $config -ExplicitCommand $CodexCommand }
         }
-        $available = $null -ne (Get-Command $client -ErrorAction SilentlyContinue)
-        Add-DoctorCheck -Name 'reviewer' -Passed $available -Detail "$($reviewer.runtime)/$($reviewer.model) via $client (local client check only)"
+        $isClaude = $reviewer.runtime -eq 'claude'
+        $available = $isClaude -or $null -ne (Get-Command $client -ErrorAction SilentlyContinue)
+        Add-DoctorCheck -Name 'reviewer' -NeedsClaude:$isClaude -Passed $available -Detail "$($reviewer.runtime)/$($reviewer.model) via $client (local client check only)"
     }
 } catch { Add-DoctorCheck -Name 'reviewer' -Passed $false -Detail $_.Exception.Message }
 $publicationReadiness = Get-FactoryPublicationReadiness -Config $config -State $state -RepositoryRoot ([string]$context.repositoryRoot)
@@ -445,7 +479,10 @@ Add-DoctorCheck -Name "factorySessionLock" -Passed $true -Severity "info" -Detai
 $agentViewOk = $workerRuntime -ne "claude"
 $agentRows = $null
 $agentViewDetail = if ($workerRuntime -ne "claude") { "not used by the $workerRuntime runtime" } else { "unavailable" }
-if ($workerRuntime -eq "claude") {
+if ($claudeFailure) {
+    # Later calls would wait for the same unresponsive client without a limit.
+    $agentRows = @()
+} elseif ($workerRuntime -eq "claude") {
     $agentRows = @()
     try {
         $agentRows = @(Get-FactoryClaudeAgentRows -ClaudeCommand $ClaudeCommand)
@@ -455,21 +492,21 @@ if ($workerRuntime -eq "claude") {
         $agentViewDetail = $_.Exception.Message
     }
 }
-Add-DoctorCheck -Name "agentView" -Passed $agentViewOk -Severity $(if ($workerRuntime -ne "claude") { "info" } else { "required" }) -Detail $agentViewDetail
+Add-DoctorCheck -Name "agentView" -NeedsClaude:($workerRuntime -eq "claude") -Passed $agentViewOk -Severity $(if ($workerRuntime -ne "claude") { "info" } else { "required" }) -Detail $agentViewDetail
 $claudeRemote = Get-FactoryClaudeRemoteControlStatus -Context $context -Config $config -ClaudeCommand $ClaudeCommand -AgentRows $agentRows
 if ($null -ne $claudeRemote) {
-    Add-DoctorCheck -Name 'claudeRemoteControl' -Severity 'warning' -Passed ($claudeRemote.processState -eq 'running' -and $claudeRemote.url) `
+    Add-DoctorCheck -Name 'claudeRemoteControl' -NeedsClaude -Severity 'warning' -Passed ($claudeRemote.processState -eq 'running' -and $claudeRemote.url) `
         -Detail ((Format-FactoryClaudeRemoteControl $claudeRemote) -join ' ')
 }
 
 $connectorCommand = if ($workerRuntime -eq "codex") { $CodexCommand } else { $ClaudeCommand }
-$mcpText = if ($workerRuntime -eq 'google') { '' } else {
+$mcpText = if ($workerRuntime -eq 'google' -or ($workerRuntime -eq 'claude' -and $claudeFailure)) { '' } else {
     # Claude's list runs a health check that can start configured servers. Keep
     # the repository's own servers out of it by listing from an empty folder.
     $mcpDirectory = $null
     try {
         if ($workerRuntime -eq 'claude') { $mcpDirectory = [IO.Directory]::CreateTempSubdirectory('factory-doctor-').FullName }
-        $mcpResult = Invoke-FactoryNativeProcess -Command $connectorCommand -Arguments @("mcp", "list") -WorkingDirectory ([string]$mcpDirectory)
+        $mcpResult = Invoke-FactoryNativeProcess -Command $connectorCommand -Claude:($workerRuntime -eq 'claude') -Arguments @("mcp", "list") -WorkingDirectory ([string]$mcpDirectory)
         ([string]$mcpResult.output).Trim()
     } catch { $_.Exception.Message } finally {
         if ($mcpDirectory) { try { [IO.Directory]::Delete($mcpDirectory, $true) } catch { } }
@@ -478,6 +515,7 @@ $mcpText = if ($workerRuntime -eq 'google') { '' } else {
 $asanaMentioned = $mcpText -match '(?i)\basana\b'
 Add-DoctorCheck `
     -Name "asanaConnector" `
+    -NeedsClaude:($workerRuntime -eq "claude") `
     -Passed $(if ($workerRuntime -ne "claude") { $true } else { $asanaMentioned }) `
     -Severity $(if ($workerRuntime -ne "claude") { "info" } else { "warning" }) `
     -Detail $(if ($asanaMentioned) {
