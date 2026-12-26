@@ -57,6 +57,21 @@ would then run with the administrator token.
 Then open `http://127.0.0.1:47800/` on the laptop. With no factory yet, the
 list is empty; factories appear as you set them up with `factory init`.
 
+The blue factory icon appears in the Windows notification area, sometimes
+under hidden icons. Double-click to open the overview. **Pair and open browser**
+opens the pairing page in your default browser. From the inbox, click
+**Factory console** to return to the overview. Look for **Paired** beside
+**My factories**. If another browser profile shows **Read-only**, run
+`factory console pair` in your own PowerShell window and paste the new link
+into that profile's address bar within two minutes. Each link works once.
+Pair again after a console restart. **Start** runs in the background.
+Only **Open terminal** needs Windows Terminal with `wt.exe` on PATH.
+
+Star the projects you want and choose **Start favorites**. To have one of
+them open automatically, also select **Start at sign-in** on its card.
+Updating the checkout alone does not register a logon task. See
+[Starting factories and opening chats](CONSOLE.md#starting-factories-and-opening-chats).
+
 ## Set up phone access
 
 Run these commands **in your own terminal, not through an AI agent** or any

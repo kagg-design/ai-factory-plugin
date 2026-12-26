@@ -79,7 +79,7 @@ export function Stat({ label, value, tone = 'text-foreground' }) {
     return (
         <div className="min-w-0">
             <div className={`text-lg font-semibold leading-tight ${tone}`}>{value}</div>
-            <div className="truncate text-xs text-muted-foreground">{label}</div>
+            <div className="break-words text-xs text-muted-foreground">{label}</div>
         </div>
     );
 }

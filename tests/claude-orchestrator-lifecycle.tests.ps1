@@ -169,6 +169,25 @@ try {
     $argv = [IO.File]::ReadAllLines($argvPath)
     Assert-Lifecycle ($argv[0] -eq 'attach' -and $argv[1] -eq 'test1234') 'Start tried to resume a still-resident conversation instead of attaching it.'
     Assert-Lifecycle (-not [IO.File]::Exists($stopsPath)) 'Start stopped a resident session.'
+    Remove-Item -LiteralPath $argvPath -Force
+    $headless = Invoke-FactoryNativeProcess -Command 'pwsh' -Arguments @(
+        '-NoProfile', '-NonInteractive', '-File', (Join-Path $PluginRoot 'start-factory.ps1'), '-Repository', $repository,
+        '-ClaudeCommand', $fakeClaude, '-RuntimeHome', $runtime, '-ConsoleProjectId', $context.projectKey, '-ConsoleBackground')
+    Assert-Lifecycle ($headless.exitCode -eq 0 -and $headless.output -match 'Reusing background orchestrator: test1234') "Background start lost the resident: $($headless.output)"
+    Assert-Lifecycle (-not (Test-Path $argvPath) -and -not (Test-Path $backgroundArgvPath)) 'Background start attached a terminal or forked the conversation.'
+    # Trace the two project checks in the real console launch. Neither fixture
+    # directory has .idea, so this cannot open the developer's IDE.
+    $consoleStart = @'
+$null = Set-PSBreakpoint -Command Invoke-FactoryPhpStormProjectOpen -Action { [Console]::WriteLine('Checking IDE project'); continue }
+& $args[0] -Repository $args[1] -ClaudeCommand $args[2] -RuntimeHome $args[3] -ConsoleProjectId $args[4]
+exit $LASTEXITCODE
+'@
+    $viaConsole = Invoke-FactoryNativeProcess -Command 'pwsh' -Arguments @(
+        '-NoProfile', '-CommandWithArgs', $consoleStart, (Join-Path $PluginRoot 'start-factory.ps1'),
+        $repository, $fakeClaude, $runtime, $context.projectKey)
+    Assert-Lifecycle ($viaConsole.exitCode -eq 0 -and $viaConsole.output -match 'Reusing background orchestrator: test1234') "Terminal did not reuse the saved row: $($viaConsole.output)"
+    Assert-Lifecycle ([regex]::Matches($viaConsole.stdout, 'Checking IDE project').Count -eq 2) 'Console startup skipped the repository or worktree PhpStorm check.'
+    Assert-Lifecycle ([IO.File]::ReadAllLines($argvPath)[0] -eq 'attach') 'Open terminal did not attach.'
 
     # A failed stop must never fall through to a second writer for the same UUID.
     Remove-Item -LiteralPath $argvPath -Force

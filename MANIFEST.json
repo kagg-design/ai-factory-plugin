@@ -326,6 +326,7 @@
     "console/server/conversation-store.js",
     "console/server/identity.js",
     "console/server/inbox.js",
+    "console/server/launchers.js",
     "console/server/main.js",
     "console/server/pairing.js",
     "console/server/read-model.js",
@@ -354,6 +355,7 @@
     "console/test/inbox-view.test.js",
     "console/test/inbox.test.js",
     "console/test/live.test.js",
+    "console/test/launchers.test.js",
     "console/test/message-text.test.js",
     "console/test/metrics.test.js",
     "console/test/pairing-api.test.js",
@@ -382,6 +384,7 @@
     "console/ui/src/components/base.jsx",
     "console/ui/src/components/GapBanner.jsx",
     "console/ui/src/components/Header.jsx",
+    "console/ui/src/components/LaunchControls.jsx",
     "console/ui/src/components/MessageItem.jsx",
     "console/ui/src/components/SearchPanel.jsx",
     "console/ui/src/components/SessionNotices.jsx",
@@ -419,9 +422,12 @@
     "scripts/console-bridge.ps1",
     "scripts/console-control.ps1",
     "scripts/console-logon.vbs",
+    "scripts/console-launch.ps1",
+    "scripts/console-tray.ps1",
     "scripts/console-setup.ps1",
     "tests/console-inbox.tests.ps1",
     "tests/console-install.tests.ps1",
+    "tests/console-launch.tests.ps1",
     "tests/console.tests.ps1"
   ]
 }

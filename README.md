@@ -924,6 +924,14 @@ terminal, never in a worker, orchestrator or Claude Code shell. See the
 step, and [installing the console](docs/dev/CONSOLE-INSTALL.md) covers phone
 access through your own Tailscale account.
 
+On Windows, double-click the Factory tray icon or use **Pair and open browser**.
+On the overview, star your projects and choose **Start favorites** to run
+them in the background. Use **Open terminal** for a tab in Windows Terminal,
+**Restart scheduler** to restart just the queue processor, or **Stop factory**
+to stop one project and keep its conversation. **Start at sign-in** is optional
+for each favorite. A paired phone can wake a saved chat without starting the
+queue. See [Starting factories and opening chats](docs/dev/CONSOLE.md#starting-factories-and-opening-chats).
+
 The COMPLETED figure counts distinct task IDs across the summary archive and
 live completed tasks. Rejected outcomes are archived but excluded from that
 figure. History shows the newest 50 completion rows by default; use

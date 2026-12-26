@@ -104,6 +104,12 @@ try {
     $identityPath = Get-FactoryOrchestratorIdentityPath -Context $context -Runtime 'google'
     $sessionId = (Read-FactoryJson $identityPath).sessionId
     $sessionPath = Join-Path $context.sessionsPath "google-orchestrator-$sessionId.json"
+    $background = Invoke-FactoryNativeProcess -Command 'pwsh' -Arguments @(
+        '-NoProfile', '-NonInteractive', '-File', (Join-Path $PluginRoot 'start-factory.ps1'), '-Repository', $repo,
+        '-RuntimeHome', $runtimeHome, '-ConsoleProjectId', $context.projectKey, '-ConsoleBackground'
+    ) -TimeoutSeconds 30 -KillProcessTreeOnTimeout
+    Assert-GooglePilot ($background.exitCode -eq 0 -and $background.output -notmatch 'Use /events' -and
+        (Read-FactoryJson $identityPath).sessionId -eq $sessionId) "Background startup entered the Gemini input loop or lost its session: $($background.output)"
 
     $restart = Invoke-FactoryNativeProcess -Command 'pwsh' -Arguments @(
         '-NoProfile', '-File', (Join-Path $PluginRoot 'factory.ps1'), 'restart', '-Repository', $repo,

@@ -18,14 +18,14 @@ const ANSWER_PATH = '/api/factories/example-0a1b2c3d/questions/qr-1f0c9a2b3c4d5e
 const ANSWER = JSON.stringify({ answers: [{ number: 1, choice: 'yes' }, { number: 2, choice: 'no' }], expectedVersion: '2026-12-19T10:05:00.0000000Z' });
 
 // A console with phone access on; `phone` is what main.js passes from tailscale.json.
-async function withPhoneConsole(body, { phone = { ownerLogin: OWNER, host: HOST } } = {}) {
+async function withPhoneConsole(body, { phone = { ownerLogin: OWNER, host: HOST }, launchers = null } = {}) {
     const ports = [];
     let access = null;
     const consoleApp = await startConsole({
         identityResolvers: [(request, context) => access.resolver(request, context), directLoopbackResolver],
         onConnection: (socket) => { ports.push(socket.remotePort); access.onConnection(socket); },
         tailscaleState: () => access.state(),
-        appOptions: { phone },
+        appOptions: { phone, launchers },
     });
     const { port } = consoleApp;
     const serve = { TCP: { 443: { HTTPS: true } }, Web: { [`${HOST}:443`]: { Handlers: { '/': { Proxy: `http://127.0.0.1:${port}/${SECRET}` } } } } };
@@ -77,6 +77,17 @@ test('a phone request can neither ask for a pairing code nor spend a code meant 
     assert.equal((await exchangeOnPhone(port, forPhone.code)).status, 403, 'a code works for one try only');
     assert.deepEqual(writes(sources), []);
 }));
+
+test('a paired phone can wake a chat but cannot pose as the desktop launcher', () => withPhoneConsole(async ({ port }) => {
+    const path = '/api/factories/example-0a1b2c3d/launch';
+    const body = JSON.stringify({ action: 'chat' });
+    assert.equal((await phone(port, path, { headers: json, body })).status, 401);
+    const issued = await issue(port, { target: 'phone' });
+    const paired = await exchangeOnPhone(port, issued.body.code);
+    const headers = { ...json, Cookie: paired.headers['set-cookie'][0].split(';')[0], 'X-Console-Write-Token': paired.body.writeToken };
+    const result = await phone(port, path, { headers, body });
+    assert.deepEqual(result.body, { id: 'example-0a1b2c3d', action: 'chat', local: false });
+}, { launchers: { perform: (id, { action }, local) => ({ status: 200, body: { id, action, local } }) } }));
 
 test('a phone paired from the owner terminal answers on the stripped path with a Secure cookie', () => withPhoneConsole(async ({ port, sources }) => {
     const issued = await issue(port, { target: 'phone' });

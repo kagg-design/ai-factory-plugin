@@ -69,6 +69,16 @@ Nothing here opens a port to the internet or changes DNS.
 - Opening the ts.net address in a browser on the laptop itself is refused
   `(self-origin)`: use `http://127.0.0.1:47800/` there.
 
+## Open an orchestrator
+
+After pairing, open the factories overview. **Wake and open chat** resumes
+the saved Claude session on the computer and opens its verified session link
+in the browser. The process must be running to open the link, and Remote
+Control still needs a working connection. **Connect Codex** reports the shared
+server connection so you can continue in Codex. Both actions leave the queue
+and its pause untouched. Factory, scheduler, terminal and sign-in controls stay on the
+computer. See [launcher controls](CONSOLE.md#starting-factories-and-opening-chats).
+
 ## Commands
 
 | Command | Effect |

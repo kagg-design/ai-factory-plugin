@@ -3,11 +3,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { createConsoleApp } from './app.js';
 import { loadTailscaleConfig, resolveConfig, STATIC_DIR } from './config.js';
 import { directLoopbackResolver } from './identity.js';
 import { ReadModel } from './read-model.js';
-import { createCliSources } from './sources.js';
+import { childEnvironment, createCliSources } from './sources.js';
+import { createLaunchers } from './launchers.js';
 import { SseHub } from './sse.js';
 import { createPhoneAccess } from './tailscale.js';
 
@@ -34,8 +37,20 @@ function readVersion(pluginRoot) {
     }
 }
 
+function startTray(config, favorites, log) {
+    if (process.platform !== 'win32' || process.env.CLAUDE_FACTORY_CONSOLE_NO_TRAY === '1') return;
+    const tray = spawn(config.pwsh, ['-NoProfile', '-NoLogo', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass',
+        '-File', path.join(config.pluginRoot, 'scripts', 'console-tray.ps1'), '-Port', String(config.port), '-ParentId', String(process.pid)],
+    { windowsHide: true, env: childEnvironment(), stdio: ['ignore', 'pipe', 'ignore'] });
+    tray.on('error', () => log('could not start the Windows tray icon'));
+    tray.on('exit', (code) => { if (code) log('Windows tray icon stopped with exit code ' + code); });
+    createInterface({ input: tray.stdout }).on('line', (line) => { if (line === 'favorites') favorites(false); });
+}
+
 async function main() {
     const config = resolveConfig();
+    const logon = process.env.CLAUDE_FACTORY_CONSOLE_LOGON === '1';
+    delete process.env.CLAUDE_FACTORY_CONSOLE_LOGON;
     const log = createLog(config.logFile);
     const sources = createCliSources({ pluginRoot: config.pluginRoot, pwsh: config.pwsh, log });
     const readModel = new ReadModel({ sources, statusFloorMs: config.statusFloorMs, statusChangeMinMs: config.statusChangeMinMs, probeIntervalMs: config.probeIntervalMs, log });
@@ -70,7 +85,9 @@ async function main() {
         process.exit(0);
     }
 
+    const launchers = config.logFile && config.token ? createLaunchers({ directory: path.dirname(config.logFile), sources, readModel, log }) : null;
     const app = createConsoleApp({
+        launchers,
         port: config.port, readModel, hub, staticDir: STATIC_DIR, token: config.token,
         instanceId: config.instanceId, version: readVersion(config.pluginRoot), log,
         identityResolvers: phone ? [phone.resolver, directLoopbackResolver] : undefined,
@@ -80,6 +97,14 @@ async function main() {
         onShutdown: () => setImmediate(() => stop('shutdown request')),
     });
     await app.listen();
+    if (launchers) {
+        let batch;
+        const favorites = (automaticOnly) => {
+            batch ??= launchers.startFavorites(automaticOnly).catch(() => log('could not read favorites at startup')).finally(() => { batch = null; });
+        };
+        startTray(config, favorites, log);
+        if (logon) favorites(true);
+    }
     log(`console listening on http://127.0.0.1:${config.port}/ (pid ${process.pid}, instance ${config.instanceId})`);
     if (phone) {
         phone.start();

@@ -12,10 +12,13 @@ param(
     [string]$Model = "",
     [ValidateSet("claude", "codex", "google")][string]$Agent = "",
     [string]$CodexCommand = "",
-    [switch]$ResumeActiveRuntimes
+    [switch]$ResumeActiveRuntimes,
+    [string]$ConsoleProjectId = "",
+    [switch]$ConsoleBackground
 )
 
 $ErrorActionPreference = "Stop"
+if ($ConsoleBackground -and -not $ConsoleProjectId) { throw 'Background startup requires a verified Console project.' }
 $selectedModes = @(@($Resume, $Continue, $New) | Where-Object { $_ })
 if ($selectedModes.Count -gt 1) {
     throw "-Resume, -Continue, and -New are mutually exclusive."
@@ -37,6 +40,9 @@ $standaloneRoot = Join-Path $pluginRoot "standalone"
 function Start-FactoryLauncherScheduler {
     param($Context, [string]$PluginRoot, [string]$ClaudeCommand)
 
+    # Console starts the scheduler separately after a successful background
+    # start. Opening just a terminal must leave a stopped scheduler alone.
+    if ($ConsoleProjectId) { return }
     $factoryConfig = Read-FactoryJson -Path ([string]$Context.configPath)
     $nativeScheduler = if ($null -ne $factoryConfig.PSObject.Properties["nativeScheduler"]) {
         $factoryConfig.nativeScheduler
@@ -60,6 +66,17 @@ function Start-FactoryLauncherScheduler {
     }
 }
 if ($RuntimeHome) { $env:CLAUDE_FACTORY_HOME = [IO.Path]::GetFullPath($RuntimeHome) }
+
+if ($ConsoleProjectId) {
+    # A click must never initialize a moved or deleted project, or switch providers.
+    $known = & (Join-Path $pluginRoot 'scripts\project-context.ps1') -Repository $Repository | ConvertFrom-Json
+    if ($known.projectKey -cne $ConsoleProjectId -or
+        -not (Test-Path -LiteralPath $known.statePath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $known.configPath -PathType Leaf)) {
+        throw 'This factory changed. Refresh the console before starting.'
+    }
+    $ResumeActiveRuntimes = $true
+}
 
 $contextJson = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pluginRoot "scripts\project-context.ps1") -Repository $Repository -Initialize
 $context = $contextJson | ConvertFrom-Json -DateKind String
@@ -161,6 +178,9 @@ try {
     # Runtime selection changes only after this launcher owns the project's lead
     # session. A failed attempt to switch a live factory must not retarget workers.
     $pendingRotation = Get-FactoryPendingOrchestratorRotation -Context $context -Runtime $selectedAgent
+    if ($ConsoleProjectId -and $null -ne $pendingRotation) {
+        throw 'Resolve the pending rotation from PowerShell before starting from the console.'
+    }
     if ($null -ne $pendingRotation -and ($Resume -or $Continue)) {
         throw "A $selectedAgent orchestrator rotation is pending. Start normally to activate it, or run 'factory rotate cancel' before using -Resume/-Continue."
     }
@@ -178,7 +198,9 @@ try {
     Write-Host "Orchestrator runtime: $selectedAgent" -ForegroundColor Cyan
     if ($selectedAgent -eq "claude") {
         Write-Host "Claude CLI: $($claudeExecutable.path) ($($claudeExecutable.source))" -ForegroundColor Cyan
-        if (-not $Resume -and -not $Continue) {
+        if ($ConsoleBackground) {
+            Write-Host "Session view: background orchestrator" -ForegroundColor Cyan
+        } elseif (-not $Resume -and -not $Continue) {
             Write-Host "Session view: background orchestrator attached in this terminal; left arrow opens Agent View" -ForegroundColor Cyan
             Write-Host "Claude Remote Control goes offline when the idle background process stops. Run factory start locally to wake it." -ForegroundColor Cyan
             Write-Host "Pin the session with Ctrl+T in Agent View to keep it running. Use factory status for its Remote Control URL." -ForegroundColor Cyan
@@ -206,7 +228,7 @@ try {
         Start-FactoryLauncherScheduler -Context $context -PluginRoot $pluginRoot -ClaudeCommand $ClaudeCommand
         $env:CLAUDE_FACTORY_ORCHESTRATOR = "1"
         Start-FactoryGoogleOrchestrator -Context $context -Settings $googleSettings -Name $sessionName `
-            -ClaudeCommand $ClaudeCommand -New:$startNewConversation -RequireExisting:($Resume -or $Continue) -Rotation $pendingRotation
+            -ClaudeCommand $ClaudeCommand -New:$startNewConversation -RequireExisting:($Resume -or $Continue) -Rotation $pendingRotation -PrepareOnly:$ConsoleBackground
         exit 0
     }
 
@@ -224,6 +246,7 @@ try {
             -Model $orchestratorModel `
             -SessionName $sessionName `
             -Rotation $pendingRotation `
+            -Background:$ConsoleBackground `
             -ExitCodeVariableName "factoryCodexExitCode"
         exit $factoryCodexExitCode
     }
@@ -376,6 +399,7 @@ try {
             Write-Warning "This running conversation is named '$([string]$background.name)'. The configured name '$sessionName' will apply after factory restart."
         }
         Write-Host "Reusing background orchestrator: $backgroundId" -ForegroundColor Green
+        if ($ConsoleBackground) { exit 0 }
         Start-FactoryLauncherScheduler -Context $context -PluginRoot $pluginRoot -ClaudeCommand $ClaudeCommand
         Set-Location $context.repositoryRoot
         $env:CLAUDE_FACTORY_ORCHESTRATOR = "1"
@@ -395,6 +419,7 @@ try {
         Write-Host "$(if ($storedSessionId) { "Resuming factory conversation in background: $storedSessionId" } else { 'Creating background factory conversation...' })" -ForegroundColor Green
         $launched = Start-FactoryClaudeBackgroundOrchestrator -ClaudeCommand $ClaudeCommand -Context $context `
             -Name $sessionName -Arguments $claudeArguments -SessionId $storedSessionId -Rotation $pendingRotation
+        if ($ConsoleBackground) { exit 0 }
         Start-FactoryLauncherScheduler -Context $context -PluginRoot $pluginRoot -ClaudeCommand $ClaudeCommand
         Write-Host "Attaching factory orchestrator: $($launched.id)" -ForegroundColor Green
         & $claudeExecutable.path attach ([string]$launched.id)

@@ -93,7 +93,7 @@ function Resolve-FactoryStatusRepository {
 
     # Accept only a path whose canonical project key names this directory.
     $candidates = [Collections.Generic.List[string]]::new()
-    foreach ($name in @('orchestrator-session.json', 'codex-orchestrator-session.json')) {
+    foreach ($name in @('orchestrator-session.json', 'codex-orchestrator-session.json', 'google-orchestrator-session.json')) {
         $path = Join-Path $ProjectData $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
         try { $candidates.Add([string](Get-FactoryNestedValue (Read-FactoryJson -Path $path -RetryCount 1) 'repositoryRoot' '')) } catch {}

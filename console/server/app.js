@@ -1,6 +1,6 @@
 // The console's HTTP service: a small JSON API, the server-sent event stream
-// and the built interface. It listens on 127.0.0.1 only. Its writes (an
-// answer, a GO or reject decision) come only from a browser page paired with
+// and the built interface. It listens on 127.0.0.1 only. Browser writes
+// (including launcher actions) come only from a page paired with
 // `factory console pair`: the paired cookie, the write token header, the
 // page's Origin and a JSON body; see docs/dev/CONSOLE.md.
 
@@ -107,7 +107,7 @@ const unpairedMessage = (identity) => (identity?.kind === 'tailscale' ? UNPAIRED
 // token: the shutdown token from console.json, which also asks for a pairing code.
 // writeIdentity: which request identities may write (identity.js canWrite).
 // phone: { ownerLogin, host } of tailscale.json when phone access is on, else null.
-export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, staticDir, token = '', actions = null, instanceId, version = null, identityResolvers,
+export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, staticDir, token = '', actions = null, launchers = null, instanceId, version = null, identityResolvers,
     onConnection, tailscaleState = () => ({ configured: false }), phone = null, writeIdentity = (identity) => canWrite(identity, phone), pairingTtlMs = PAIRING_TTL_MS, phonePairingTtlMs = PHONE_PAIRING_TTL_MS, sessionIdleMs, sessionMaxAgeMs, now = Date.now, onShutdown = () => {}, log = () => {} }) {
     assertLoopbackHost(host);
     const act = actions ?? createActions({ readModel, sources: readModel.sources, log });
@@ -197,6 +197,18 @@ export function createConsoleApp({ port, host = CONSOLE_HOST, readModel, hub, st
 
     async function api(request, response, url) {
         const parts = url.pathname.split('/').slice(2).map(decodeURIComponent);
+        if (launchers && request.method === 'GET' && url.pathname === '/api/launchers') {
+            try { return send(response, 200, await launchers.overview()); }
+            catch { return send(response, 503, { error: { kind: 'launcher', message: 'Cannot read launch settings or sessions. Check the console log.' } }); }
+        }
+        if (launchers && request.method === 'POST' && parts.length === 3 && parts[0] === 'factories' && parts[2] === 'launch') {
+            const gate = writeGate(request);
+            if (gate.status) return send(response, gate.status, gate.body);
+            const body = await readJsonBody(request, 512);
+            if (body.refusal) return send(response, body.refusal.status, body.refusal.body, { Connection: 'close' });
+            const result = await launchers.perform(parts[1], body.value, request.identity.kind === 'local');
+            return send(response, result.status, result.body);
+        }
         if (request.method === 'POST' && parts[0] === 'console' && parts.length === 2) return consoleRoute(request, response, parts.join('/'));
         const write = parts[0] === 'factories' && parts.length === 5 &&
             ((parts[2] === 'questions' && parts[4] === 'answer') || (parts[2] === 'tasks' && parts[4] === 'decision'));

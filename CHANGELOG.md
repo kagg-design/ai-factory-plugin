@@ -2,6 +2,12 @@
 
 ## Unreleased — 4.0.0
 
+- Start factories in the background from Factory Console or its tray icon.
+  Control Claude, Codex or Gemini, open a terminal separately, restart the
+  scheduler or stop a factory. Opt in to Windows sign-in per project. A paired phone can wake
+  a saved Claude session or connect the shared Codex server without starting
+  the task queue. Update the console with `factory console setup`.
+
 - Report the effective pre-push hook for PR delivery in `factory init`,
   `factory doctor` and at worker launch, before coding starts. Factory names a
   missing tool only when the hook text supports it, checks each worker worktree

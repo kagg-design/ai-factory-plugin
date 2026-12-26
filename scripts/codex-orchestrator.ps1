@@ -884,6 +884,8 @@ function Start-FactoryCodexOrchestrator {
         [string]$Model = "",
         [string]$SessionName = "",
         $Rotation = $null,
+        [switch]$WakeOnly,
+        [switch]$Background,
         [Parameter(Mandatory = $true)][string]$ExitCodeVariableName
     )
 
@@ -891,9 +893,11 @@ function Start-FactoryCodexOrchestrator {
         $nameConfig = Read-FactoryJson -Path ([string]$Context.configPath)
         $SessionName = Get-FactoryOrchestratorDisplayName -Alias (Get-FactoryOrchestratorAlias -Config $nameConfig -Context $Context)
     }
-    $skillLink = Install-FactoryCodexSkillLink -PluginRoot $PluginRoot
-    if ([bool]$skillLink.created) {
-        Write-Host "Codex skill linked: $($skillLink.target)" -ForegroundColor Green
+    if (-not $WakeOnly) {
+        $skillLink = Install-FactoryCodexSkillLink -PluginRoot $PluginRoot
+        if ([bool]$skillLink.created) {
+            Write-Host "Codex skill linked: $($skillLink.target)" -ForegroundColor Green
+        }
     }
 
     $identityPath = Join-Path ([string]$Context.projectData) "codex-orchestrator-session.json"
@@ -922,6 +926,9 @@ function Start-FactoryCodexOrchestrator {
         [string](Get-FactoryNestedValue -Target $identity -Name "legacySessionId" -Default "")
     }
 
+    if ($WakeOnly -and (-not $storedSessionId -or $identityBackend -ne 'shared-app-server')) {
+        throw 'Wake requires a saved shared Codex thread in this repository.'
+    }
     if (($Resume -or $Continue) -and -not $storedSessionId -and -not $legacySessionId) {
         throw "No stored Codex factory orchestrator exists for this repository. Run 'factory start -Agent codex' to create it."
     }
@@ -960,7 +967,7 @@ function Start-FactoryCodexOrchestrator {
             -Environment $environment `
             -TranscriptPath $appServerTranscriptPath `
             -Endpoint ([string]$sharedServer.endpoint) `
-            -SessionName $SessionName
+            -SessionName $(if ($WakeOnly) { '' } else { $SessionName })
         if (-not $available) {
             throw "Stored app-backed Codex orchestrator '$storedSessionId' is unavailable. Run 'factory start -Agent codex -New' to create a replacement."
         }
@@ -1011,6 +1018,10 @@ You are the Factory Orchestrator for this repository. This bootstrap turn only e
 
     # The native rollout path is resolved from CODEX_HOME when the index is read.
     Invoke-FactorySessionIndexSafely 'Codex orchestrator start' { Register-FactoryOrchestratorSessionIndex $Context 'codex' $storedSessionId }
+    if ($WakeOnly -or $Background) {
+        Set-Variable -Scope 1 -Name $ExitCodeVariableName -Value 0
+        return
+    }
     $resumeArguments = @("--remote", [string]$sharedServer.endpoint, "resume") + $sharedArguments + @($storedSessionId)
     $previous = @{}
     try {

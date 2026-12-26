@@ -10,7 +10,8 @@
 
 # The service and the launcher; the shipped console/server and console/dist
 # files come from MANIFEST.json, which lists what the build and the ZIP hold.
-$script:FactoryConsoleSetupFiles = @('MANIFEST.json', 'factory.ps1', 'scripts/console-logon.vbs', 'scripts/console-bridge.ps1')
+$script:FactoryConsoleSetupFiles = @('MANIFEST.json', 'factory.ps1', 'scripts/console-logon.vbs', 'scripts/console-bridge.ps1',
+    'start-factory.ps1', 'scripts/console-launch.ps1', 'scripts/console-tray.ps1')
 
 # The code a running console loaded: the service, the built interface, and the
 # scripts its long-lived read bridges dot-source (console/server/sources.js).

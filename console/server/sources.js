@@ -7,7 +7,8 @@
 //   - `factory status` to reconcile, then `factory sessions` (docs/dev/SESSION-INDEX.md)
 //   - `factory question list --json` (docs/dev/FACTORY-QUESTION-RECORDS.md)
 //   - `factory inspect TASK_ID -NoReconcile` for a GO or MY CALL plan and risks
-// and the only ways it writes, each an existing operator command:
+//   - scripts/console-launch.ps1 for session status, terminal start and chat wake
+// and the existing queue and record commands:
 //   - `factory question answer RECORD_ID --qN yes|no|other:TEXT [--note TEXT]`
 //   - `factory go TASK_ID` and `factory reject TASK_ID -Keep [REASON]`
 //   - `factory purge record PROJECT_ID -ExpectedFolder FOLDER... [-AllCopies] [-Force] [-IncludePluginRuntime] -Yes --json`
@@ -21,6 +22,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { CHOICES, DECISIONS, isRecordId } from './answers.js';
 import { isProjectId, isTaskId } from './contracts.js';
+import { isLaunchAction } from './launchers.js';
 
 const INHERITED_ROLE_VARIABLES = ['CLAUDE_FACTORY_TASK_ID', 'CLAUDE_FACTORY_ORCHESTRATOR', 'CLAUDE_FACTORY_EVENT_ACTOR', 'CLAUDE_FACTORY_CONSOLE_TOKEN'];
 
@@ -164,6 +166,15 @@ export function createCliSources({ pluginRoot, pwsh = 'pwsh', log = () => {}, ru
     // metrics read. That bridge keeps each factory's read while its log is unchanged.
     const metricsReader = metricsBridge ?? new ReadBridge({ pwsh, script, timeoutMs: 180_000, log });
     return {
+        async launch(action, id) {
+            const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                path.join(pluginRoot, 'scripts', 'console-launch.ps1'), '-Action', action];
+            if (action !== 'list') {
+                if (!isLaunchAction(action) || !isProjectId(id)) throw new Error('Invalid launcher request.');
+                args.push(namedArgument('ProjectId', id));
+            }
+            return parseJsonOutput(await run(pwsh, args, { timeoutMs: 120_000, killOnTimeout: action === 'list', settleOnExitMs: 150 }), 'console launcher');
+        },
         async readStatus() {
             return parseJsonOutput(await factory(['status', '--json', '--all'], { timeoutMs: 120_000 }), 'factory status --json --all');
         },

@@ -5,6 +5,7 @@ param([string]$PluginRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PluginRoot 'scripts/factory-common.ps1')
 . (Join-Path $PluginRoot 'scripts/reviewer.ps1')
+. (Join-Path $PSScriptRoot 'test-executable.ps1')
 
 function Assert-ReviewLock { param([bool]$Condition, [string]$Message) if (-not $Condition) { throw $Message } }
 
@@ -13,7 +14,7 @@ $repository = Join-Path $fixture 'repository'
 $shimDir = Join-Path $fixture 'bin'
 $marker = Join-Path $fixture 'git-paused.marker'
 $savedHome = $env:CLAUDE_FACTORY_HOME
-$reviewProcess = $null
+$review = $null
 
 function Start-PausedReview {
     param([string]$ReviewPath)
@@ -34,7 +35,35 @@ function Start-PausedReview {
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $start
     Assert-ReviewLock $process.Start() 'Could not start the review fixture.'
-    return $process
+    return [pscustomobject]@{
+        process = $process
+        stdout = $process.StandardOutput.ReadToEndAsync()
+        stderr = $process.StandardError.ReadToEndAsync()
+    }
+}
+
+function Wait-ReviewFixture {
+    param($Review, [string]$Failure, [switch]$UntilPaused)
+    $process = $Review.process
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $process.HasExited -and $clock.Elapsed.TotalSeconds -lt 60) {
+        if ($UntilPaused -and [IO.File]::Exists($marker)) { return }
+        [void]$process.WaitForExit(50)
+    }
+
+    $timedOut = -not $process.HasExited
+    if ($timedOut) {
+        $process.Kill($true)
+        [void]$process.WaitForExit(5000)
+    }
+    # A descendant can hold a redirected pipe open even after the child exits.
+    $drained = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($Review.stdout, $Review.stderr), 5000)
+    if (-not $UntilPaused -and -not $timedOut -and $drained) { return }
+
+    $code = if ($process.HasExited) { $process.ExitCode } else { 'still running' }
+    $stdout = if ($Review.stdout.IsCompletedSuccessfully) { $Review.stdout.Result } else { '<incomplete>' }
+    $stderr = if ($Review.stderr.IsCompletedSuccessfully) { $Review.stderr.Result } else { '<incomplete>' }
+    throw "$Failure Timed out: $timedOut. Exit code: $code. Stdout: $stdout Stderr: $stderr"
 }
 
 try {
@@ -106,29 +135,37 @@ if /I "%3"=="fetch" (
 )
 '@ + "`r`n`"$realGit`" %*`r`n"
     [IO.File]::WriteAllText((Join-Path $shimDir 'git.cmd'), $shim)
-    $listing = Join-Path $shimDir 'listing.cmd'
-    [IO.File]::WriteAllText($listing, '@echo [{"id":"review-bg","sessionId":"review-session","state":"working"}]')
-    $reviewProcess = Start-PausedReview $reviewPath
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
-    while (-not (Test-Path -LiteralPath $marker) -and [DateTime]::UtcNow -lt $deadline -and -not $reviewProcess.HasExited) {
-        Start-Sleep -Milliseconds 50
+    $listing = Join-Path $shimDir 'listing.exe'
+    Build-FactoryTestExecutable -OutputAssembly $listing -TypeDefinition @'
+using System;
+class ReviewListing {
+    public static int Main(string[] args) {
+        if (args.Length != 3 || args[0] != "agents" || args[1] != "--json" || args[2] != "--all") return 1;
+        Console.WriteLine(@"[{""id"":""review-bg"",""sessionId"":""review-session"",""state"":""working""}]");
+        return 0;
     }
-    Assert-ReviewLock (Test-Path -LiteralPath $marker) 'The review fixture did not reach its paused Git command.'
+}
+'@
+    $review = Start-PausedReview $reviewPath
+    Wait-ReviewFixture $review -UntilPaused -Failure 'The review fixture did not reach its paused Git command.'
     $probe = $null
     try {
         $probe = Enter-FactoryMutex -ProjectKey $context.projectKey -TimeoutMilliseconds 1000
     } finally { Exit-FactoryMutex $probe }
+    $rows = @()
     $tick = & (Join-Path $PluginRoot 'scripts/reconcile-worker-sessions.ps1') `
-        -Repository $repository -ProjectContext $context -ClaudeCommand $listing | ConvertFrom-Json
+        -Repository $repository -ProjectContext $context -ClaudeCommand $listing -ClaudeRowsOut ([ref]$rows) | ConvertFrom-Json
+    Assert-ReviewLock ($rows.Count -eq 1 -and $rows[0].id -ceq 'review-bg' -and
+        $rows[0].sessionId -ceq 'review-session' -and $rows[0].state -ceq 'working') 'Reconcile did not read the expected Claude session listing.'
     $observed = (Read-FactoryJson $context.statePath).tasks[0]
     $seen = $observed.backgroundSession.lastSeenAt
     Assert-ReviewLock ($tick.sessionsSeen -eq 1 -and $tick.changed -eq 0 -and $seen -cgt $now -and
         $null -eq $observed.review) 'Reconcile did not refresh the listed session during validation.'
     Remove-Item -LiteralPath $marker
-    Assert-ReviewLock $reviewProcess.WaitForExit(15000) 'The review fixture did not finish.'
-    $stdout = $reviewProcess.StandardOutput.ReadToEnd()
-    $stderr = $reviewProcess.StandardError.ReadToEnd()
-    Assert-ReviewLock ($reviewProcess.ExitCode -eq 0) "The review fixture failed: $stderr"
+    Wait-ReviewFixture $review -Failure 'The review fixture did not finish.'
+    $stdout = $review.stdout.Result
+    $stderr = $review.stderr.Result
+    Assert-ReviewLock ($review.process.ExitCode -eq 0) "The review fixture failed: $stderr"
     $result = $stdout | ConvertFrom-Json -DateKind String
     Assert-ReviewLock ($result.verdict -eq 'approved' -and $result.planHash.Length -eq 64) 'The approved review plan was not recorded.'
     # The fixture's legacy low-risk humanCall is accepted, but never auto-GOs.
@@ -154,13 +191,9 @@ if /I "%3"=="fetch" (
     # A concurrent state change during fetch must invalidate the snapshot. The
     # review input remains available for a deliberate retry.
     Write-FactoryJsonAtomic $reviewPath $reviewInput
-    $reviewProcess.Dispose()
-    $reviewProcess = Start-PausedReview $reviewPath
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
-    while (-not (Test-Path -LiteralPath $marker) -and [DateTime]::UtcNow -lt $deadline -and -not $reviewProcess.HasExited) {
-        Start-Sleep -Milliseconds 50
-    }
-    Assert-ReviewLock (Test-Path -LiteralPath $marker) 'The second review did not reach the paused Git fetch.'
+    $review.process.Dispose()
+    $review = Start-PausedReview $reviewPath
+    Wait-ReviewFixture $review -UntilPaused -Failure 'The second review did not reach the paused Git fetch.'
     $mutex = Enter-FactoryMutex -ProjectKey $context.projectKey -TimeoutMilliseconds 1000
     try {
         $state = Read-FactoryJson $context.statePath
@@ -169,14 +202,17 @@ if /I "%3"=="fetch" (
         Write-FactoryJsonAtomic $context.statePath $state
     } finally { Exit-FactoryMutex $mutex }
     Remove-Item -LiteralPath $marker
-    Assert-ReviewLock $reviewProcess.WaitForExit(15000) 'The stale review fixture did not finish.'
-    $staleError = $reviewProcess.StandardError.ReadToEnd()
-    Assert-ReviewLock ($reviewProcess.ExitCode -ne 0 -and $staleError -match 'changed during review validation') 'A stale review overwrote a concurrent task change.'
+    Wait-ReviewFixture $review -Failure 'The stale review fixture did not finish.'
+    $staleError = $review.stderr.Result
+    Assert-ReviewLock ($review.process.ExitCode -ne 0 -and $staleError -match 'changed during review validation') 'A stale review overwrote a concurrent task change.'
     Assert-ReviewLock (Test-Path -LiteralPath $reviewPath) 'A rejected stale review removed its retry input.'
     Assert-ReviewLock ((Read-FactoryJson $context.statePath).tasks[0].status -eq 'held') 'A rejected stale review changed task status.'
     # Operator-direct approval applies the same evidence rules as readiness.
-    # The remote is this disposable repository, so fetch stays local.
-    & $realGit -C $repository remote add origin $repository
+    # Keep fetch local without starting a Git transport shell.
+    $bundle = Join-Path $fixture 'develop.bundle'
+    & $realGit -C $repository bundle create $bundle refs/heads/develop
+    Assert-ReviewLock ($LASTEXITCODE -eq 0) 'Could not bundle the fixture review base.'
+    & $realGit -C $repository remote add origin $bundle
     $config.integrationTestCommands = @('git diff --check')
     Write-FactoryJsonAtomic $context.configPath $config
     $row = { param($Command, $Status) [pscustomobject]@{ command = $Command; status = $Status; summary = 'fixture' } }
@@ -212,9 +248,9 @@ if /I "%3"=="fetch" (
     }
     Write-Host 'record-review releases the state lock during fetch and rejects stale review state.'
 } finally {
-    if ($null -ne $reviewProcess) {
-        if (-not $reviewProcess.HasExited) { $reviewProcess.Kill() }
-        $reviewProcess.Dispose()
+    if ($null -ne $review) {
+        if (-not $review.process.HasExited) { $review.process.Kill($true) }
+        $review.process.Dispose()
     }
     if ($null -eq $savedHome) { Remove-Item Env:CLAUDE_FACTORY_HOME -ErrorAction SilentlyContinue }
     else { $env:CLAUDE_FACTORY_HOME = $savedHome }

@@ -15,7 +15,8 @@ function Get-FreePort {
     $listener.Start(); try { return ([Net.IPEndPoint]$listener.LocalEndpoint).Port } finally { $listener.Stop() }
 }
 
-$saved = @{}
+$saved = @{ CLAUDE_FACTORY_CONSOLE_NO_TRAY = $env:CLAUDE_FACTORY_CONSOLE_NO_TRAY }
+$env:CLAUDE_FACTORY_CONSOLE_NO_TRAY = '1'
 $agentVariables = @('CLAUDE_FACTORY_TASK_ID', 'CLAUDE_FACTORY_ORCHESTRATOR', 'CLAUDECODE')
 foreach ($name in @('CLAUDE_FACTORY_CONSOLE_HOME', 'CLAUDE_FACTORY_HOME', 'CLAUDE_FACTORY_CONSOLE_PORT', 'CLAUDE_FACTORY_CONSOLE_TASK_NAME', 'CLAUDE_FACTORY_TAILSCALE') + $agentVariables) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
 # The operator's commands run here, also when the suite runs in an agent

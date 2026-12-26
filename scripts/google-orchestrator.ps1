@@ -153,7 +153,7 @@ function Invoke-FactoryGoogleOperatorCommand {
 }
 
 function Start-FactoryGoogleOrchestrator {
-    param($Context, $Settings, [string]$Name, [string]$ClaudeCommand, [switch]$New, [switch]$RequireExisting, $Rotation)
+    param($Context, $Settings, [string]$Name, [string]$ClaudeCommand, [switch]$New, [switch]$RequireExisting, $Rotation, [switch]$PrepareOnly)
 
     $identityPath = Get-FactoryOrchestratorIdentityPath -Context $Context -Runtime 'google'
     $sessionId = ''
@@ -183,6 +183,7 @@ function Start-FactoryGoogleOrchestrator {
         Write-Host "Previous task handoff: $($Rotation.handoffPath)"
     }
     Invoke-FactorySessionIndexSafely 'Google orchestrator start' { Register-FactoryOrchestratorSessionIndex $Context 'google' $sessionId $path }
+    if ($PrepareOnly) { return }
     Write-Host "Google model: $($Settings.model). Use /events for scheduler updates, /retry for an unfinished turn and /exit to close."
     if ($session.pendingRequestId) { Write-Host 'A turn is pending. Enter /retry to continue.' }
     $seen = 0L

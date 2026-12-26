@@ -46,7 +46,8 @@ function Register-ScheduledTask {
 }
 function Unregister-ScheduledTask { param($TaskName, $Confirm) $script:registered.Remove($TaskName) }
 
-$saved = @{}
+$saved = @{ CLAUDE_FACTORY_CONSOLE_NO_TRAY = $env:CLAUDE_FACTORY_CONSOLE_NO_TRAY }
+$env:CLAUDE_FACTORY_CONSOLE_NO_TRAY = '1'
 foreach ($name in @('CLAUDE_FACTORY_CONSOLE_HOME', 'CLAUDE_FACTORY_HOME', 'CLAUDE_FACTORY_CONSOLE_PORT', 'CLAUDE_FACTORY_CONSOLE_TASK_NAME', 'CLAUDE_FACTORY_TAILSCALE', 'CLAUDE_FACTORY_NODE', 'PATH')) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
 $root = Join-Path ([IO.Path]::GetTempPath()) "factory-console-setup-$([Guid]::NewGuid().ToString('N'))"
 $env:CLAUDE_FACTORY_HOME = Join-Path $root 'runtime'
@@ -65,9 +66,9 @@ $oldNode = Join-Path $tools 'node.cmd'
 $empty = [IO.Directory]::CreateDirectory((Join-Path $root 'empty')).FullName
 $incomplete = [IO.Directory]::CreateDirectory((Join-Path $root 'incomplete')).FullName
 $noDist = Join-Path $root 'no-dist'
-Copy-PluginPart $noDist @('MANIFEST.json', 'factory.ps1', 'scripts/console-logon.vbs', 'scripts/console-bridge.ps1', 'console/server')
+Copy-PluginPart $noDist ($script:FactoryConsoleSetupFiles + 'console/server')
 $copy = Join-Path $root 'copy'
-Copy-PluginPart $copy @('MANIFEST.json', 'factory.ps1', 'config.default.json', 'scripts', 'console/server', 'console/dist')
+Copy-PluginPart $copy @('MANIFEST.json', 'factory.ps1', 'start-factory.ps1', 'config.default.json', 'scripts', 'console/server', 'console/dist')
 $busy = $null
 try {
     # Prerequisites and a busy port fail before anything changes: no task, no console, no files.

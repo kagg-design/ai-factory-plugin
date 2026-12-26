@@ -4,11 +4,9 @@
 this machine and updates the page live. It shows what the factory commands
 report, holds no factory lock, writes no factory state itself and is not
 needed by any factory or scheduler. Stopping it, or a crash, changes nothing
-for them. Its only writes are existing operator commands run for the operator
-from the inbox: `factory question answer`, `factory go` and
-`factory reject -Keep` ([Inbox](#inbox)), and from the overview
-`factory purge record` for an old factory record, and only from a browser page paired
-with `factory console pair` ([Writes and pairing](#writes-and-pairing)).
+for them. A paired browser can use the [launcher](#starting-factories-and-opening-chats),
+answer questions, run GO or reject from the [inbox](#inbox) and remove an old
+factory record locally. See [Writes and pairing](#writes-and-pairing).
 
 It has the service, its API and live stream, the factories overview,
 the factory screen with its tasks by state, the metrics page, the
@@ -18,6 +16,79 @@ and, when the owner sets it up, requests from their own phone through
 `tailscale serve`: see [CONSOLE-PHONE.md](CONSOLE-PHONE.md).
 To install or update it on your own machine in one step, follow
 [CONSOLE-INSTALL.md](CONSOLE-INSTALL.md).
+
+## Starting factories and opening chats
+
+The Windows tray icon belongs to the running console. Double-click it to
+open the overview. **Pair and open browser** runs `factory console pair --open`
+on your computer. Pairing expires at console restart. The icon can take up to
+two seconds to disappear on shutdown. Set `CLAUDE_FACTORY_CONSOLE_NO_TRAY=1`
+before starting the console for a windowless installation.
+
+**Live** means the page is receiving updates. **Paired** beside **My factories**
+means this browser profile can use the controls. The tray opens the default
+browser. To pair a different profile, run `factory console pair` in your own
+PowerShell window and paste the fresh link into that profile's address bar
+within two minutes. A read-only control opens instructions and sends no
+action. After pairing, click the action again.
+
+The cards appear while the console checks sessions. You can already add
+a favorite during the check. Startup and chat availability depend on the
+session results.
+
+On the paired computer, **Start** prepares the selected provider in the
+background and starts the scheduler when the project enables it with
+`nativeScheduler.startWithOrchestrator`. **Start favorites**, the tray and
+sign-in use the same path. An explicit queue pause stays in effect.
+
+The overview shows the provider, terminal and scheduler independently.
+The worker count can be zero while the conversation is available.
+
+- **Claude** starts or reuses the saved background session. Closing the
+  terminal detaches the client. **Stop Claude** disconnects the session and
+  preserves history. The scheduler continues independently.
+- **Codex** uses a saved thread on the shared app-server. Stopping an active
+  turn checks both thread ID and repository. It keeps the thread and the
+  shared server available for other factories.
+- **Gemini** prepares a local conversation on demand. It sends no prompt at
+  startup and needs no resident model process. Use the terminal to type.
+- **Open terminal** opens a named tab in the **Factory** Windows Terminal
+  window. It needs `wt.exe` on PATH. It can start the provider if needed
+  and leaves the scheduler unchanged. An attached terminal is never duplicated.
+- **Start scheduler**, **Stop scheduler** and **Restart scheduler** operate
+  only on this project's native scheduler. They preserve the queue pause.
+- **Stop factory** asks for confirmation, stops the scheduler first and
+  stops the project's provider activity. It leaves tasks and history in
+  place. Active workers are allowed to finish. If any remain, the page
+  reports a partial stop and asks you to retry after they finish.
+  Close an attached Codex or Gemini terminal first.
+
+Like `factory start`, a new background session or terminal checks the repository and worktree
+container when `ide.phpstormWorktreeProject` is enabled. If PhpStorm is running,
+it opens existing projects with a missing window. PhpStorm may ask where to
+open each project. Choose **New Window** to keep the current project open.
+Opening a chat alone does not run this startup check.
+
+Use **Refresh sessions** after external changes. Open a terminal for
+provider startup diagnostics.
+
+**Start at sign-in** is off by default. Check it on each favorite to launch
+that project when the logon task starts the console. Removing the star also
+cancels automatic launch. An ordinary console restart or update does not
+launch the selection. Closing the browser leaves the factory running.
+
+On either paired device, **Wake and open chat** asks Claude to respawn the
+saved background session and verifies the repository, session and running
+process before opening its Remote Control link. **Open chat** rechecks a
+running session too. A link alone does not confirm reachability. If the
+process is unknown or history cannot be verified, inspect `factory status`
+in the repository. See [Claude Remote Control](FACTORY-OPERATIONS.md#reach-a-claude-orchestrator-from-your-phone)
+for pinning and connection checks. **Connect Codex** uses a saved shared
+thread and reports the server's Remote status. Open that thread in Codex.
+Gemini requires a local terminal. A chat action sends no prompt, starts no
+queue and cannot authorize publication. A pending launch or rotation needs
+local resolution. A phone cannot open Windows Terminal or change preferences.
+The computer must be awake and the phone [paired over Tailscale](CONSOLE-PHONE.md).
 
 ## Requirements
 
@@ -87,6 +158,7 @@ overrides the directory):
 | --- | --- |
 | `console.json` | PID, process start time, port, instance ID and the shutdown token of the running service. Readable by the current Windows account only, as the token asks for pairing codes; the console does not start when that cannot be applied. |
 | `console.log` | The service log, rotated at 1 MiB to `console.log.1`. Startup failures are written here too. |
+| `launchers.json` | Favorite project IDs and individual sign-in choices. The file contains no commands, conversation links or tokens. |
 | `tailscale.json` | Phone access: owner login, ts.net name and path secret. Readable by the current Windows account only; kept across restarts. |
 | `setup.json` | Written by `setup`: the folder, the port and a hash of `console/server`, `console/dist`, `scripts/` (the read bridges dot-source them) and `MANIFEST.json` it started, so a re-run knows whether to restart. A missing or malformed file counts as absent. Uninstall leaves it; delete it by hand. No secret. |
 
@@ -120,6 +192,8 @@ browser ──HTTP/SSE──▶ console/server (Node, 127.0.0.1 only)
 | --- | --- |
 | `scripts/console-control.ps1` | `start`, `stop`, `status` and the command parser. |
 | `scripts/console-autostart.ps1`, `scripts/console-logon.vbs` | The logon task. |
+| `scripts/console-launch.ps1`, `console/server/launchers.js` | Session discovery, favorite settings, duplicate prevention, terminal launch and chat wake. |
+| `scripts/console-tray.ps1` | Windows notification icon and local menu. |
 | `scripts/console-bridge.ps1` | The read bridge: one JSON request per line on stdin, one answer per line on stdout. The console runs two, one for metrics. |
 | `console/server/main.js` | Entry point. |
 | `console/server/app.js` | HTTP routes, static files, security headers. |
@@ -202,7 +276,9 @@ output pipes.
 
 ## Read contracts
 
-The service reads factory data only through these, and nothing else:
+In addition to the session listing, the console reads the following factory data.
+The visible overview checks sessions every 30 seconds. One Claude listing
+serves all its cards. Codex Remote is checked once per runtime home.
 
 1. **Machine status**: `factory status --json --all`, schema version 1
    ([status-json.md](../status-json.md)). A document whose `schemaVersion` is
@@ -315,6 +391,8 @@ All routes answer JSON with `Cache-Control: no-store`. Errors have the form
 | Route | Answer |
 | --- | --- |
 | `GET /api/health` | `ok`, `instanceId`, `pid`, `port`, `host`, `startedAt`, `version`, `tailscale` (phone access state, never the secret). |
+| `GET /api/launchers` | Project ID, provider, process and Remote states, terminal ownership, action availability and favorite settings. No chat URLs. |
+| `POST /api/factories/<projectId>/launch` | Paired writes only. The body contains just `action`. The computer may send `start`, `stop`, `terminal`, `provider-start`, `provider-stop`, `scheduler-start`, `scheduler-stop`, `scheduler-restart`, `favorite`, `unfavorite`, `automatic` or `manual`. Both devices may send `chat`. The server rechecks the project and accepts no shell commands or folder names. |
 | `GET /api/factories` | `{ fetchedAt, stale, error, document, lastEvents }`: the status document of every factory, or `null` with an error. `lastEvents` maps the `projectId` of each factory whose event log the service has already read to its newest event, or `null` for an empty log; this request reads no event log itself. |
 | `GET /api/factories/<projectId>` | `{ status, project, events, history }`. `events` has `complete`, `passes`, `gaps`, `error`, `count`, `lastSeq`, `readAt`, `replayedStatuses` and the 50 most recent events. `history` has one entry per task of the event log, newest activity first, at most 100: `taskId`, `status` (replayed from its `task.*` events, `removed` after `task.removed`), `lastType`, `firstAt`, `lastAt`, `lastSeq`, `count`. 404 when the factory is not in the status document. |
 | `GET /api/factories/<projectId>/tasks/<taskId>/events` | `events`, `complete`, `passes`, `error`, `replayedStatus`, `projectComplete`, `projectGaps`, `gapsInTaskRange`. |

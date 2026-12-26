@@ -173,7 +173,15 @@ export function useLiveConsole() {
         readPairing().catch(() => {});
         // Another tab of this console paired or lost its pairing.
         const onStorage = (change) => { if (change.key === STORED || change.key === null) readPairing().catch(() => {}); };
+        // A suspended tab may have missed the storage event. Verify a new
+        // token with the service before enabling any controls in this tab.
+        const onVisible = () => {
+            if (document.hidden) return;
+            const kept = stored();
+            if (kept && kept.token !== pairing.token) readPairing().catch(() => {});
+        };
         window.addEventListener('storage', onStorage);
+        document.addEventListener('visibilitychange', onVisible);
         connect();
         window.addEventListener('online', online);
         return () => {
@@ -181,6 +189,7 @@ export function useLiveConsole() {
             clearTimeout(timer);
             window.removeEventListener('online', online);
             window.removeEventListener('storage', onStorage);
+            document.removeEventListener('visibilitychange', onVisible);
             source?.close();
         };
     }, [reload, notify]);

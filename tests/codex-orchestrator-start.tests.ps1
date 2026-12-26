@@ -37,14 +37,17 @@ try {
     $defaultConfig = [pscustomobject]@{ orchestrator = [pscustomobject]@{} }
     $sessionName = Get-FactoryOrchestratorDisplayName (Get-FactoryOrchestratorAlias -Config $defaultConfig -Context $context)
     if ($sessionName -cne 'Factory repository with spaces') { throw 'Default Codex name changed the repository folder.' }
-    foreach ($mode in @('new', 'resume')) {
+    foreach ($mode in @('background', 'resume')) {
         $launchExitCode = -1
         Start-FactoryCodexOrchestrator -CodexCommand $fakeCodex -PluginRoot $PluginRoot -Context $context `
             -Model 'test-model' -SessionName $sessionName `
-            -Resume:($mode -eq 'resume') -ExitCodeVariableName 'launchExitCode'
+            -Background:($mode -eq 'background') -Resume:($mode -eq 'resume') -ExitCodeVariableName 'launchExitCode'
         if ($launchExitCode -ne 0) { throw "Codex $mode attach rejected the launch arguments (exit $launchExitCode)." }
     }
 
+    # Console wake revalidates the exact thread without another terminal, name change or bootstrap.
+    Start-FactoryCodexOrchestrator -CodexCommand $fakeCodex -PluginRoot $PluginRoot -Context $context `
+        -WakeOnly -SessionName $sessionName -ExitCodeVariableName 'launchExitCode'
     $lines = @(Get-Content -LiteralPath $logPath -Encoding UTF8)
     $requests = @($lines | Where-Object { $_.StartsWith("app-server-request`t") } | ForEach-Object {
         $_.Substring("app-server-request`t".Length) | ConvertFrom-Json -DateKind String
@@ -59,15 +62,15 @@ try {
     if (@(Compare-Object $expectedRoots @($parameters.runtimeWorkspaceRoots)).Count -ne 0) {
         throw 'Server-side thread lost a required workspace root.'
     }
-    if (@($requests | Where-Object { $_.method -eq 'thread/read' }).Count -ne 1) {
-        throw 'Resume did not validate the saved conversation.'
+    if (@($requests | Where-Object { $_.method -eq 'thread/read' }).Count -ne 2) {
+        throw 'Resume and wake must both validate the saved conversation.'
     }
     $names = @($requests | Where-Object { $_.method -eq 'thread/name/set' })
     if ($names.Count -ne 2 -or @($names | Where-Object { $_.params.name -cne $sessionName }).Count) {
         throw 'New and resumed Codex orchestrators did not share the full repository folder label.'
     }
     $attaches = @($lines | Where-Object { $_ -match '^--remote\t.*\tresume\t' })
-    if ($attaches.Count -ne 2) { throw 'Expected one terminal attach for each startup.' }
+    if ($attaches.Count -ne 1) { throw 'Only the terminal resume may attach, not background start or wake.' }
     foreach ($attach in $attaches) {
         $argv = $attach.Split("`t")
         if ($argv[-1] -ne $environment.CLAUDE_FACTORY_TEST_CODEX_THREAD_ID) { throw 'Attached to the wrong conversation.' }
