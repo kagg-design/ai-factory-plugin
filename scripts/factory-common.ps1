@@ -3070,6 +3070,32 @@ function Get-FactoryPublicSnapshotChecker {
     return $Matches[1]
 }
 
+function Get-FactoryPythonPath {
+    # Read the pin from this installation, never from a candidate worktree.
+    $pin = Join-Path $PSScriptRoot '../maintenance/.python-version'
+    $name = if ($IsWindows) { 'python.exe' } else { 'python3' }
+    if (-not [IO.File]::Exists($pin)) {
+        # Public packages omit the private maintenance tools.
+        $app = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($app) { return $app.Source }
+        throw "Public mirror validation requires Python 3.11 or newer. Make '$name' available on PATH."
+    }
+
+    $version = [version]([IO.File]::ReadAllText($pin).Trim())
+    $series = $version.ToString(2)
+    $alternate = if ($IsWindows) { 'py.exe' } else { "python$series" }
+    $probe = 'import sys; print(sys.executable if sys.version.split()[0] == sys.argv[1] else "")'
+    foreach ($command in $name, $alternate) {
+        $app = Get-Command $command -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $app) { continue }
+        $arguments = @('-I', '-S', '-X', 'utf8', '-c', $probe, $version.ToString())
+        if ($command -eq 'py.exe') { $arguments = @("-$series") + $arguments }
+        $result = Invoke-FactoryNativeProcess $app.Source $arguments -TimeoutSeconds 10 -KillProcessTreeOnTimeout
+        if ($result.exitCode -eq 0 -and $result.stdout) { return $result.stdout }
+    }
+    throw "Factory maintenance requires Python $version. Install it or make it available on PATH."
+}
+
 function Get-FactoryGitleaksPath {
     # Resolve before entering the candidate repository. Never search its
     # working directory for a scanner or accept its scanner configuration.
@@ -3101,10 +3127,7 @@ function Assert-FactoryPublicSnapshot {
         throw 'Restore maintenance/public_snapshot.py from the base commit. Changes to the Public mirror checker require a Factory incident or manual review outside task publication.'
     }
     if (-not $trusted) { return }
-    $python = if ($IsWindows) { 'python' } else { 'python3' }
-    if (-not (Get-Command $python -CommandType Application -ErrorAction SilentlyContinue)) {
-        throw "Public mirror validation requires Python 3.11 or newer. Make '$python' available on PATH."
-    }
+    $python = Get-FactoryPythonPath
     $scanner = Get-FactoryGitleaksPath
     # Run the base checker against the candidate policy and committed blobs.
     # Without a scanner we can still enforce the path and text rules.

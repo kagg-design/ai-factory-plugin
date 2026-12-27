@@ -47,7 +47,7 @@ if ((Test-Path -LiteralPath (Join-Path $PluginRoot 'maintenance/public_snapshot.
         Write-Output 'Public mirror scan skipped. Gitleaks unavailable. Scan deferred to CI.'
         return
     }
-    $python = if ($IsWindows) { 'python' } else { 'python3' }
+    $python = Get-FactoryPythonPath
     $scanPackage = @'
 from pathlib import Path
 import runpy, shutil, sys, tempfile

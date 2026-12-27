@@ -521,6 +521,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $PluginRoot 'maintenance/public_snap
 function Assert-Mirror([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw $Message }
 }
+
+$expectedPython = [IO.File]::ReadAllText((Join-Path $PluginRoot 'maintenance/.python-version')).Trim()
+$mirrorPython = Get-FactoryPythonPath
+$actualPython = Invoke-FactoryNativeProcess $mirrorPython @('-I', '--version') -TimeoutSeconds 10
+Assert-Mirror ($actualPython.exitCode -eq 0 -and $actualPython.stdout -ceq "Python $expectedPython") "Expected Python $expectedPython for mirror checks."
+
 function Invoke-MirrorGit([string]$Directory, [string[]]$Arguments) {
     $run = Invoke-FactoryNativeProcess git (@('-C', $Directory) + $Arguments) -TimeoutSeconds 30
     if ($run.exitCode) { throw $run.output }
@@ -741,7 +747,7 @@ class Scanner {
             $pending = Submit-MirrorResult 'running' $flagged @{FACTORY_TEST_SCAN_ERROR='1'}
             Assert-Mirror ($pending.status -eq 'blocked' -and -not $pending.resultRecordedAt -and
                 $pending.error -match 'Gitleaks' -and $pending.error -notmatch 'private-scanner') 'A scanner error consumed the worker result or leaked output.'
-            $withoutScanner = @($PSHOME, (Split-Path (Get-Command git).Source), (Split-Path (Get-Command python).Source),
+            $withoutScanner = @($PSHOME, (Split-Path (Get-Command git).Source), (Split-Path $mirrorPython),
                 [Environment]::SystemDirectory) -join [IO.Path]::PathSeparator
             $deferred = Invoke-MirrorReconcile @{GITLEAKS_BIN=$null; PATH=$withoutScanner; LOCALAPPDATA=$fixture}
             Assert-Mirror ($deferred.status -eq 'awaiting-review' -and $deferred.workerResult.publicMirrorCheck.status -eq 'skipped' -and

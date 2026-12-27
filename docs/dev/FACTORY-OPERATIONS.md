@@ -899,8 +899,11 @@ installed, `factory inspect` shows the skipped scan for each checked stage.
 These native results are separate from the worker's own tests. The public
 mirror workflow always requires Gitleaks.
 
-Factory runs the checker from the Git base using Python 3.11 or newer
-(`python` on Windows, `python3` elsewhere). A changed or removed checker,
+Factory runs the checker from the Git base. In a development checkout,
+Factory uses the exact Python version in its own `maintenance/.python-version`.
+It checks `python` on Windows and `python3` elsewhere, then tries the Windows
+`py` launcher or a versioned `python3.x` executable. Public packages without
+the version file use Python 3.11 or newer on PATH. A changed or removed checker,
 missing Python, a Git error or a ten-minute timeout blocks validation and
 leaves the worker result pending for reconciliation. Restore the checker
 from the base and submit any checker change through a Factory incident or
@@ -1641,8 +1644,9 @@ can run while another task owns the full-suite lane. Only take that lane for
 a local full Factory suite when the task explicitly requires it. Normal sync,
 integration and release checks retain their leases.
 
-Run from the plugin root on Windows with PowerShell 7.6 or newer, Git, Python
-and the .NET Framework C# compiler for disposable CLI fixtures.
+Run from the plugin root on Windows with PowerShell 7.6 or newer, Git and
+the .NET Framework C# compiler for disposable CLI fixtures. For mirror tests,
+install the Python version in `maintenance/.python-version`.
 
 ```powershell
 pwsh -NoProfile -File tests/run-tests.ps1 -Only project-profile,open-task-pr
