@@ -133,8 +133,29 @@ $cases += 'error', 'fail', '' | ForEach-Object {
     @{ row = [pscustomobject]@{ command = 'phpunit'; status = $_; summary = 'fixture' }; more = @($unit); failed = 1; error = 'worker result with failed tests' }
 }
 $cases += @{ row = [pscustomobject]@{ command = $claim.command; status = 'error'; summary = 'exit 1' }; more = @($unit); failed = 1; error = 'worker result with failed tests' }
+# A test filter or the repository's own file of that name keeps its credit.
+foreach ($command in 'vendor/bin/phpunit --filter SecurityScriptTest', 'pwsh -File tests/security-check.ps1', 'bash -c "pwsh -File .\tools\security-check.ps1 | tail -5"', 'pwsh -File "C:\my app\tests\security-check.ps1"',
+    '& ("tests\security-check.ps1")', "pwsh -File te''sts\security-check.ps1", 'pwsh -File:"C:/app/tests/security-check.ps1"',
+    'pwsh -Command "& \"C:\my app\tests\security-check.ps1\""', 'composer test', 'pwsh -File tests/run-tests.ps1 -Only quality-gates') {
+    $evidence = Get-FactoryCheckEvidence (Get-OutcomeTask) @([pscustomobject]@{ command = $command; status = 'passed'; summary = 'ok' })
+    Assert-Outcome ($evidence.workerPassed -eq 1) "An unrelated check lost its pass: $command"
+}
+foreach ($command in 'cd scripts; pwsh -File security-check.ps1 | tail', 'bash -c "./security-check.ps1"', 'pwsh -File $dir/security-check.ps1 | tail', 'bash -c "%TOOLS%\security-check.ps1"',
+    'pwsh -File tests/security-check.ps1; pwsh -File C:/f/scripts/security-check.ps1', 'echo ${securityScript}',
+    'pwsh -File C:\p\scripts.\security-check.ps1 | tail -1', 'pwsh -File C:\p\scripts..\security-check.ps1 | tail -1', 'pwsh -File C:\p\scr""ipts\security-check.ps1 | tail -1',
+    "pwsh -File C:\p\scr''ipts\security-check.ps1 | tail -1", 'pwsh -File C:\p\scr`ipts\security-check.ps1 | tail -1', 'pwsh -File C:\p\scr""ipts.\security-check.ps1 | tail -1',
+    'pwsh -Command "& C:\p\scr\"\"ipts\security-check.ps1 | tail -1"', 'pwsh -File C:\p\scripts\security""-check.ps1 | tail -1',
+    'pwsh -File C:\p\"scripts"\security-check.ps1 | tail -1', 'pwsh -File C:\p\"scripts\security-check.ps1" | tail -1', "pwsh -File C:\p\'scripts'\security-check.ps1 | tail -1",
+    'pwsh -File C:\p\`scripts\security-check.ps1 | tail -1', 'C:\p\"\"scripts\security-check.ps1', 'pwsh -Command "& C:\p\`scr\"\"ipts\security-check.ps1 | tail -1"',
+    'pwsh -File scripts\SECURI~1.PS1 | tail -1', 'pwsh -File C:\p\scripts\secu""ri~2.ps1 | tail -1') {
+    $evidence = Get-FactoryCheckEvidence (Get-OutcomeTask) @([pscustomobject]@{ command = $command; status = 'passed'; summary = 'ok' })
+    Assert-Outcome ($evidence.workerPassed -eq 0) "A wrapped Factory scan earned a pass: $command"
+}
 $reviewPath = Join-Path $context.sessionsPath 'outcome-review.json'
 Write-FactoryJsonAtomic $reviewPath ([pscustomobject]@{ commit = $first; verdict = 'approved'; summary = 'Direct fixture approval.' })
+Set-OutcomeState { param($state) $state.tasks[0].workerResult.tests = @($cases[0].row, $unit) }
+$view = Get-OutcomeInspect
+Assert-Outcome ($view -match 'Test: passed \(no pass credit: names the Factory security check\) \S+ pwsh' -and $view -match 'Test: passed \S+ phpunit') "Inspect showed a wrapped scan as a plain pass: $view"
 foreach ($case in $cases) {
     $tests = @($case.row) + @($case['more'] | Where-Object { $_ })
     Set-OutcomeState { param($state) $state.tasks[0].workerResult.tests = $tests }
@@ -205,6 +226,20 @@ Set-OutcomeCommand "Set-Content -LiteralPath dirty.txt -Value changed; Write-Out
 Assert-Outcome ((Invoke-OutcomeCheck).exitCode -eq 0 -and (Get-OutcomeTask).security.status -eq 'passed' -and
     (Get-FactorySecurityOutcome (Get-OutcomeTask)).scope -eq 'unbound') 'A scan that changed the checkout certified HEAD.'
 [IO.File]::Delete((Join-Path $repository 'dirty.txt'))
+# Index flags hide a change to a tracked file from git status.
+Set-OutcomeCommand "Write-Output 'Summary: clean'; exit 0"
+[IO.File]::WriteAllText((Join-Path $repository 'tracked.txt'), 'committed')
+$null = Invoke-OutcomeGit add tracked.txt
+$null = Invoke-OutcomeGit commit -q -m tracked
+foreach ($flag in 'assume-unchanged', 'skip-worktree') {
+    $null = Invoke-OutcomeGit update-index "--$flag" tracked.txt
+    [IO.File]::WriteAllText((Join-Path $repository 'tracked.txt'), 'hidden change')
+    Assert-Outcome (-not (Invoke-OutcomeGit status --porcelain) -and (Invoke-OutcomeCheck).exitCode -eq 0 -and
+        (Get-FactorySecurityOutcome (Get-OutcomeTask)).scope -eq 'unbound') "A file marked $flag was scanned as the commit."
+    $null = Invoke-OutcomeGit update-index "--no-$flag" tracked.txt
+    $null = Invoke-OutcomeGit checkout -q -- tracked.txt
+}
+$null = Invoke-OutcomeGit reset -q --hard $second
 
 Set-OutcomeCommand "Write-Output '$sentinel'; Write-Output 'Security: vulnerable dependency'; exit 7"
 $red = Invoke-OutcomeCheck '-Json'
@@ -242,7 +277,24 @@ foreach ($case in @(
 }
 Assert-Outcome ((Get-OutcomeInspect).Contains('an earlier failed scan is not cleared')) 'Inspect hid the failure that an unbound record left open.'
 [IO.File]::Delete($dirty)
-# The same skip on a clean commit clears it, then the finding returns.
+# A clean scan of another commit, such as the base, leaves it open as well,
+# also when a second one follows. During rework it counts until the result.
+$null = Invoke-OutcomeGit checkout -q --detach $first
+foreach ($round in 1, 2) {
+    $null = Invoke-OutcomeCheck
+    $later = Get-OutcomeTask
+    $outcome = Get-FactorySecurityOutcome $later
+    Assert-Outcome ($later.security.clearedFailure -and $outcome.scope -eq 'stale' -and $outcome.unresolvedFailure -and
+        (Get-FactoryCheckEvidence $later @($unit)).securityFailed) "A scan of another commit cleared a failed scan (round $round)."
+}
+$blockers = (Get-FactoryDirectApprovalReadiness $config (Read-FactoryJson $context.statePath) $later).blockers
+Assert-Outcome (($blockers -match 'cleared only for another commit or attempt; the current commit needs a new scan') -and
+    -not ($blockers -match 'commit the fix')) "A failure cleared elsewhere asked for a fix, not a scan: $($blockers -join '; ')"
+Assert-Outcome ((Get-OutcomeInspect).Contains('does not cover the current commit and attempt; an earlier failed scan is not cleared')) 'Inspect hid the failure that a scan of another commit left open.'
+$later.status = 'running'; Set-FactoryProperty $later 'reworkRequestedAt' (Get-FactoryUtcTimestamp)
+Assert-Outcome (-not (Get-FactorySecurityOutcome $later).unresolvedFailure) 'A clean scan during rework did not clear the failure.'
+$null = Invoke-OutcomeGit checkout -q --detach $second
+# The same skip on the delivered commit clears it, then the finding returns.
 $null = Invoke-OutcomeCheck
 Assert-Outcome (-not (Get-FactoryCheckEvidence (Get-OutcomeTask) @()).securityFailed -and
     (Get-FactorySecurityOutcome (Get-OutcomeTask)).scope -eq 'current') 'A scan of a clean commit did not clear the failure.'

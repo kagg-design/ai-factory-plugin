@@ -1,5 +1,6 @@
 #requires -Version 7.6
-# MCP policy for background Claude workers. Dot-source after factory-common.ps1.
+# MCP policy for background Claude workers. Dot-source after factory-common.ps1;
+# the prompt check also needs the transcript readers of quality-gates.ps1.
 # Factory never approves a server or edits Claude's own MCP and trust settings.
 
 function Get-FactoryWorkerMcpMode {
@@ -28,7 +29,8 @@ function Assert-FactoryWorkerMcpIsolation {
     $help = Invoke-FactoryNativeProcess -Claude -Command $ClaudeCommand -Arguments @('--help') -TimeoutSeconds $ProbeTimeoutSeconds `
         -KillProcessTreeOnTimeout -ReturnOnTimeout
     # A failed probe says nothing about the flags, so do not report them missing.
-    $failure = if ($help.timedOut -or $help.outputCaptureIncomplete) { "did not finish within $ProbeTimeoutSeconds seconds" }
+    $failure = if ($help.timedOut) { "did not finish within $ProbeTimeoutSeconds seconds" }
+        elseif ($help.outputCaptureIncomplete) { "exited, but another process kept its output open, so the output may be incomplete" }
         elseif ($help.exitCode -ne 0) { "exited with code $($help.exitCode)" }
     if ($failure) { throw "Could not check MCP isolation support: 'claude --help' for Claude Code $ClaudeVersion $failure. $recovery" }
     foreach ($flag in '--strict-mcp-config', '--mcp-config') {
@@ -106,7 +108,7 @@ function Update-FactoryWorkerPromptStall {
         elseif ($hasServers) { ' If Claude shows an MCP approval, set workerMcpMode to project with factory config edit and report the problem.' }
     # Launch marked the rework instructions as delivered, so they must be sent again.
     $restart = if ((Get-FactoryNestedValue $Task 'commit') -or (Get-FactoryNestedValue $Task 'reworkRequestedAt')) {
-        "in the orchestrator chat, repeat the original instructions with /factory rework $($Task.id) --text `"INSTRUCTIONS`""
+        "in the orchestrator chat, repeat the original instructions with /factory rework $($Task.id) `"INSTRUCTIONS`""
     } else { "claude stop $id, then factory retry $($Task.id)" }
     Set-FactoryProperty $session 'promptStall' ([pscustomobject]@{
         detectedAt = ConvertTo-FactoryRoundtripTimestamp $NowUtc

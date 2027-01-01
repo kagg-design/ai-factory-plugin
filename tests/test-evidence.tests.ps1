@@ -48,10 +48,10 @@ try {
     Assert-Evidence ((Get-FactoryTestChanges $repo "$commit..$commit").tests.Count -eq 0) 'An empty diff listed tests.'
     Assert-Evidence (($changes.support -join ' ') -ceq 'tests/README.md tests/TestCase.php tests/bootstrap.php') "Wrong support files: $($changes.support)"
     Assert-Evidence (($changes.ciConfig -join ' ') -ceq '.github/workflows/old.yml tests/bootstrap.php') "Wrong CI configuration: $($changes.ciConfig)"
-    foreach ($name in @('tests/test-media.php', 'tests/test-setup-wizard.php', 'src/media.spec.js', 'web/__tests__/media.jsx', 'pkg/media_test.go', 'tests/MediaCest.php', 'tests/media.tests.ps1')) {
+    foreach ($name in @('tests/test-media.php', 'tests/test-setup-wizard.php', 'tests/SetupTest.php', 'tests/setupTest.js', 'src/media.spec.js', 'web/__tests__/media.jsx', 'pkg/media_test.go', 'tests/MediaCest.php', 'tests/media.tests.ps1')) {
         Assert-Evidence (Test-FactoryTestFileName $name) "$name was not recognized as a test."
     }
-    foreach ($name in @('tests/test-helpers.php', 'tests/test-plan.md', 'tests/Pest.php', 'tests/data.test.json', 'src/latest.php')) {
+    foreach ($name in @('tests/test-helpers.php', 'tests/test-plan.md', 'tests/Pest.php', 'tests/data.test.json', 'src/latest.php', 'tests/setupTests.js', 'tests/setupTests.ts')) {
         Assert-Evidence (-not (Test-FactoryTestFileName $name)) "$name was taken for a test."
     }
     foreach ($name in @('phpunit.xml.dist', 'phpunit.integration.xml', 'jest.config.js', '.github/actions/setup/action.yml', 'tests/Pest.php')) {
@@ -85,12 +85,14 @@ try {
         (ConvertTo-FactoryEvidenceText ('x' * 400)).Length -eq 300) 'Unsafe or long text was kept.'
 
     # A vendor directory above the checkout has no meaning. One inside it does.
-    $tracked = [Collections.Generic.HashSet[string]]::new([string[]]@('tests/FooTest.php'))
+    $tracked = [Collections.Generic.HashSet[string]]::new([string[]]@('tests/FooTest.php', 'demo/tests/FooTest.php'))
     foreach ($case in @(
         @('/srv/vendor/demo/tests/FooTest.php', '/srv/vendor/demo', '', 'tests/FooTest.php'),
         @('/srv/vendor/demo/vendor/acme/tests/FooTest.php', '/srv/vendor/demo', '', ''),
         @('/opt/vendor/_work/demo/demo/tests/FooTest.php', '', 'demo', 'tests/FooTest.php'),
         @('/home/runner/work/demo/demo/vendor/acme/tests/FooTest.php', '', 'demo', ''),
+        @('D:\a\demo\demo\tests\FooTest.php', '', 'demo', 'tests/FooTest.php'),
+        @('D:\a\demo\demo\vendor\acme\tests\FooTest.php', '', 'demo', ''),
         @('/srv/vendor/demo/tests/FooTest.php', '', 'demo', '')
     )) {
         Assert-Evidence ((Resolve-FactoryTestResultPath $case[0] $tracked $case[1] $case[2]) -ceq $case[3]) "Wrong match for $($case[0])."
@@ -162,6 +164,21 @@ try {
     $refused = $false
     try { $null = Read-FactoryTestResults $results $repo $commit $tests 'ci' } catch { $refused = $true }
     Assert-Evidence $refused 'A report with a DTD was accepted.'
+
+    # An archive that a scanner still holds keeps the results already read.
+    $source = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PluginRoot 'scripts/integrate-pr-task.ps1'), [ref]$null, [ref]$null)
+    . ([scriptblock]::Create($source.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-PrTestResults' }, $true).Extent.Text))
+    $context = [pscustomobject]@{ repositoryRoot = $repo }
+    $locks = [Collections.Generic.List[IDisposable]]::new()
+    function Invoke-PrApi { param($Method, $Endpoint)
+        if ($Endpoint -match '/artifacts\?') { return [pscustomobject]@{ artifacts = @([pscustomobject]@{ id = 1; name = 'junit'; expired = $false; size_in_bytes = 10; created_at = '2026-01-02T00:00:00Z'; workflow_run = [pscustomobject]@{ head_sha = $commit } }) } }
+        return [pscustomobject]@{ total_count = 1; workflow_runs = @([pscustomobject]@{ id = 91; workflow_id = 1; event = 'push'; status = 'completed'; head_sha = $commit; run_started_at = '2026-01-01T00:00:00Z' }) }
+    }
+    function Save-PrArtifactArchive { param($Slug, $Id, $Path) $locks.Add([IO.File]::Open($Path, 'Create', 'ReadWrite', 'None')) }
+    function Expand-PrTestReports { }
+    function Read-FactoryTestResults { [pscustomobject]@{ path = $media; status = 'passed' } }
+    try { $locked = Get-PrTestResults 'acme/demo' $commit @($media) @('junit') } finally { foreach ($lock in $locks) { $folder = Split-Path $lock.Name; $lock.Dispose(); Remove-Item -LiteralPath $folder -Recurse -Force } }
+    Assert-Evidence (@($locked.results).Count -eq 1 -and @($locked.warnings).Count -eq 1 -and $locked.warnings[0] -match 'Could not remove the temporary folder') "A locked archive lost results: $($locked | ConvertTo-Json -Compress -Depth 5)"
     Write-Output 'Test evidence checks passed.'
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force

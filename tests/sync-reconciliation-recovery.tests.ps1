@@ -355,8 +355,17 @@ try {
             $scan.commit = $replayed; $scan.status = 'failed'
             Save-RecoveryState
             Write-FactoryJsonAtomic $reportPath @{ tests = $tests }
-            Invoke-RecoveryScript 'sync-task.ps1' $finalize -ExpectedError 'the Factory security check failed'
+            Invoke-RecoveryScript 'sync-task.ps1' $finalize -ExpectedError 'the last Factory security check failed'
+            # So does an earlier failure that a later scan did not clear.
             $scan.status = 'passed'
+            foreach ($mark in 'unresolvedFailure', 'clearedFailure') {
+                $scan.commit = $task.commit
+                Set-FactoryProperty $scan $mark $true
+                Save-RecoveryState
+                Invoke-RecoveryScript 'sync-task.ps1' $finalize -ExpectedError 'did not clear an earlier failure'
+                $scan.PSObject.Properties.Remove($mark)
+            }
+            $scan.commit = $replayed
             Save-RecoveryState
             Write-FactoryJsonAtomic $reportPath @{ tests = $skipped }
             $result = Invoke-RecoveryScript 'sync-task.ps1' $finalize

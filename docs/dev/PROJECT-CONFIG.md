@@ -391,15 +391,15 @@ keeps three facts apart:
   with only skipped cases does not count. Reports without `file` prove nothing.
 
 Only files with a test name are expected in a report, for example
-`MediaTest.php`, `test-media.php` or `media.spec.js`. Other files under `tests/`,
-such as `bootstrap.php`, `TestCase.php` or `README.md`, are listed as test support
-files that JUnit cannot confirm.
+`MediaTest.php`, `test-media.php` or `media.spec.js`. Other files under
+`tests/`, such as `bootstrap.php`, `TestCase.php`, `setupTests.js` or
+`README.md`, are listed as test support files that JUnit cannot confirm.
 
 If the reviewed diff changes the code that produces this evidence, the summary
 says `CI configuration changed in this diff` even when every test is confirmed.
 This covers `.github/workflows`, `.github/actions` and other CI definitions,
-PHPUnit, Codeception and JavaScript test runner config, and test bootstrap files.
-It does not cover scripts in `composer.json` or `package.json`.
+PHPUnit, Codeception and JavaScript test runner config, and test bootstrap
+files. It does not cover scripts in `composer.json` or `package.json`.
 
 Results belong to one commit. Rework, a changed PR head or a new review discards
 them. A job reported on GitHub's test merge counts only if that merge has the
@@ -437,9 +437,9 @@ the failed ones. A missing or unreadable report leaves the test unconfirmed and
 does not change the CI result.
 
 Factory reads the results when the task becomes `pr-ready`. If the report is not
-there yet, `factory inspect` shows `CI test results pending: run N in progress`.
-The scheduler does not check again. After the run completes, `factory pr ID`
-reads the results again.
+there yet, `factory inspect` shows `CI test results pending: run N was in
+progress at TIME`. That is a snapshot. The scheduler does not check again. After
+the run completes, `factory pr ID` reads the results again.
 
 **Setup 2: run a trusted targeted check with an isolated WordPress fixture.**
 

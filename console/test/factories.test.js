@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as server from '../server/contracts.js';
-import { byNeed, factorySubtitle, factoryTitle, isLocalPage, isOrphaned, isRecentRecord, isRecentWrite, needRank, oldRecord, orphanNotice, orphanReasonText, overview, pageTitle, pluginRuntimeConfirmation, removalConfirmation, runtimeFolder, taskEntry } from '../ui/src/factories.js';
+import { byNeed, factorySubtitle, factoryTitle, isLocalPage, isOrphaned, isRecentRecord, isRecentWrite, needRank, oldRecord, orphanNotice, orphanReasonText, overview, pageTitle, pluginRuntimeConfirmation, recordedActiveNote, removalConfirmation, runtimeFolder, taskEntry } from '../ui/src/factories.js';
 import { fixture } from './fixtures.js';
 
 const STATUS = fixture('status-v1.json');
@@ -35,7 +35,7 @@ test('the overview leaves out old factory records and counts only what it shows'
     // Each one says what it is, where it lives and how to remove it in a terminal.
     assert.deepEqual(hiddenRecords, [{ projectId: 'old-55667788', title: 'OldShop', orphanReason: 'repository-missing', repositoryPath: 'C:\\src\\old',
         runtimeHome: 'C:\\FactoryRuntime', folder: 'C:\\FactoryRuntime\\projects\\old-55667788', copies: ['C:\\FactoryRuntime\\projects\\old-55667788'],
-        configRepo: 'old-shop', stateWrittenAt: '2026-11-08T10:00:00.0000000Z', recentlyWritten: false, recentCopies: [], pluginRuntimeFolders: [],
+        configRepo: 'old-shop', stateWrittenAt: '2026-11-08T10:00:00.0000000Z', recentlyWritten: false, recentCopies: [], pluginRuntimeFolders: [], recordedActive: false,
         preview: 'factory purge record old-55667788', command: 'factory purge record old-55667788 -Yes' }]);
     assert.equal(hiddenRecords[0].folder, server.projectDataPath(project('old-55667788')), 'the folder the page confirms is the one the service checks');
     assert.equal(orphanReasonText('repository-missing'), 'repository folder no longer exists');
@@ -112,6 +112,22 @@ test('an old record lists every copy of its ID; a recent copy needs -Force and a
     const single = oldRecord(weekOld, [], now);
     assert.deepEqual([single.copies.length, single.command, pluginRuntimeConfirmation(single)], [1, 'factory purge record old-55667788 -Yes', null]);
     assert.doesNotMatch(removalConfirmation(single), /copies|7 days/);
+});
+
+test('a record still recorded as active is removed from PowerShell only, with -Force in the command', () => {
+    const now = Date.parse('2026-12-21T12:00:00Z');
+    const record = { projectId: 'old-55667788', runtimeHome: 'C:\\FactoryRuntime', orphaned: true, ok: true, recordedActive: true, freshness: { stateWrittenAt: '2026-11-01T00:00:00Z' } };
+    const active = oldRecord(record, [], now);
+    assert.deepEqual([active.recordedActive, active.recentlyWritten, active.command], [true, false, 'factory purge record old-55667788 -Force -Yes']);
+    assert.match(recordedActiveNote(active), /^Remove from PowerShell only: .*with -Force\.$/);
+    // Also when only a copy in another home records it; the service agrees.
+    const shadowed = [{ projectId: 'OLD-55667788', runtimeHome: 'C:\\src\\plugin\\runtime', stateWrittenAt: '2026-11-01T00:00:00Z', recordedActive: true }];
+    const idle = { ...record, recordedActive: false };
+    assert.equal(oldRecord(idle, shadowed, now).command, 'factory purge record old-55667788 -AllCopies -Force -Yes');
+    assert.deepEqual(server.recordCopies({ machine: { shadowedProjects: shadowed } }, idle).map((copy) => copy.recordedActive), [false, true]);
+    // The command refuses a recent one even with -Force.
+    assert.match(recordedActiveNote(oldRecord({ ...record, freshness: { stateWrittenAt: '2026-12-20T12:00:00Z' } }, [], now)), /refuses it until the state is older\.$/);
+    assert.equal(recordedActiveNote(oldRecord(idle, [], now)), null);
 });
 
 test('a direct link to an old record gets a notice instead of a factory screen', () => {

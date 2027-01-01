@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { backHref, buildTable, conversationRoute, matchRoute, paths, safeFrom } from '../ui/src/routes.js';
+import { backHref, buildTable, conversationRoute, matchRoute, paths, safeFrom, screenKey } from '../ui/src/routes.js';
 
 const table = buildTable([
     { name: 'factory', pattern: '/factory/:projectId' },
@@ -73,4 +73,12 @@ test('an event link opens at its session and time', () => {
     const hash = paths.conversation('p', 'T-1', { session: 'c1', at: '2026-12-01T10:00:00Z', from: paths.factory('p') });
     assert.deepEqual(opened(hash), { projectId: 'p', taskId: 'T-1', anchor: null, session: 'c1', at: '2026-12-01T10:00:00Z', from: '#/factory/p' });
     for (const hash of ['#/factory/p/task/T-1', '#/factory/p/task/T-1/other']) assert.equal(opened(hash), null, hash);
+});
+
+test('another screen or parameter is a new screen, a query change is not', () => {
+    const key = (hash) => screenKey(matchRoute(table, hash));
+    assert.notEqual(key('#/'), key('#/factory/p'));
+    assert.notEqual(key('#/factory/p'), key('#/factory/q'));
+    assert.equal(key(paths.conversation('p', 'T-1')), key(paths.conversation('p', 'T-1', { anchor: 'c1:0:2' })));
+    assert.equal(screenKey(null), screenKey(null), 'an unknown route has a key too');
 });

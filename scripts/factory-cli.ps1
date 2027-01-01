@@ -947,13 +947,15 @@ function Write-CliStatus {
 }
 
 function Add-CliInspectLine {
-    param([Collections.Generic.List[string]]$Lines, [string]$Text)
-    # Task records hold text from GitHub, workers and sources. Keep it inert here.
-    $Text = (Remove-FactoryAnsiSequences $Text) -replace '[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]', ''
+    param([Collections.Generic.List[string]]$Lines, [string]$Text, [string]$Connector = $script:Tree.Branch)
+    # Task records hold text from GitHub, workers and sources. Keep it inert here:
+    # no controls, and no invisible or direction-changing format characters. .NET
+    # matches \p{Cf} per UTF-16 unit, so tag characters (U+E0000-U+E007F) are named.
+    $Text = (Remove-FactoryAnsiSequences $Text) -replace '[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Cf}]|\uDB40[\uDC00-\uDC7F]', ''
     if ($Text) {
         Add-CliWrappedLine `
             -Lines $Lines `
-            -FirstPrefix "$($script:Tree.Branch)$($script:Tree.Horizontal) " `
+            -FirstPrefix "$Connector$($script:Tree.Horizontal) " `
             -ContinuationPrefix "$($script:Tree.Vertical)  " `
             -Text $Text
     }
@@ -971,7 +973,7 @@ function Add-CliTestEvidence {
         Add-CliInspectLine -Lines $Lines -Text "CI configuration changed in this diff: $(ConvertTo-FactoryEvidenceText (Get-FactoryPathSummary $Evidence.ciConfig)). Job names and test results come from the changed code."
     }
     if ($Evidence.pendingRuns.Count) {
-        Add-CliInspectLine -Lines $Lines -Text "CI test results pending: run $($Evidence.pendingRuns -join ', ') in progress. Read them again with: factory pr $($Task.id)"
+        Add-CliInspectLine -Lines $Lines -Text "$(Get-FactoryPendingRunText $Evidence) Read them again with: factory pr $($Task.id)"
     }
     if ($Evidence.warning) { Add-CliInspectLine -Lines $Lines -Text "CI test results: $(ConvertTo-CliLine $Evidence.warning)" }
     if ($Evidence.localWarning) { Add-CliInspectLine -Lines $Lines -Text "Local test results: $(ConvertTo-CliLine $Evidence.localWarning)" }
@@ -1005,11 +1007,7 @@ function Write-CliInspect {
     $status = [string](Get-CliProperty -InputObject $task -Name "status")
     $action = Get-CliNextAction -Task $task -State $State -Config $Config
     $lines = New-Object Collections.Generic.List[string]
-    Add-CliWrappedLine `
-        -Lines $lines `
-        -FirstPrefix "$($script:Tree.Top)$($script:Tree.Horizontal) " `
-        -ContinuationPrefix "$($script:Tree.Vertical)  " `
-        -Text "Task $id $($script:Tree.Horizontal) $title"
+    Add-CliInspectLine -Lines $lines -Connector $script:Tree.Top -Text "Task $id $($script:Tree.Horizontal) $title"
     $source = Get-CliTaskSourceInfo -Task $task
     if ($source.IsLocal) {
         Add-CliInspectLine -Lines $lines -Text "Source: local / $($source.Id)"
@@ -1118,7 +1116,8 @@ function Write-CliInspect {
     foreach ($test in $evidence.checks) {
         $testCommand = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $test -Name "command") -Fallback "unnamed check"
         $testStatus = ConvertTo-CliLine -Value (Get-CliProperty -InputObject $test -Name "status") -Fallback "unknown"
-        Add-CliInspectLine -Lines $lines -Text "Test: $testStatus $($script:Tree.Horizontal) $testCommand"
+        $credit = if ($testStatus -eq 'passed' -and (Test-FactorySecurityCheckMention $test)) { ' (no pass credit: names the Factory security check)' }
+        Add-CliInspectLine -Lines $lines -Text "Test: $testStatus$credit $($script:Tree.Horizontal) $testCommand"
     }
     foreach ($phase in 'workerResult','review','integration','production') {
         $mirror = Get-CliProperty (Get-CliProperty $task $phase) 'publicMirrorCheck'
@@ -2641,7 +2640,8 @@ function Write-CliHelp {
                 "and records the removal in <runtime home>\removed-records.jsonl. Without -Yes it only previews.",
                 "A record with copies in more than one runtime home needs -AllCopies, which removes every copy only when each is old and idle.",
                 "One whose state was written within 7 days needs -Force: an unknown repository, or one on an unplugged drive, does not prove it is old.",
-                "A copy in a plugin checkout's runtime folder needs -IncludePluginRuntime. A task that is starting, planning or running refuses it.",
+                "A copy in a plugin checkout's runtime folder needs -IncludePluginRuntime. A task recorded as active refuses it;",
+                "-Force overrides that only when no live process is found and the state is older than 7 days.",
                 "-ExpectedFolder, once per folder, refuses unless the folders that would go are exactly those folders."
             ) | Write-Output
         }

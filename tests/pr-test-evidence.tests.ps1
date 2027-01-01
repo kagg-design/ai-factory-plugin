@@ -40,6 +40,14 @@ try {
     Assert-PrEvidence ($view.Contains("$flag. Job names") -and $view.Contains('Test support files: tests/bootstrap.php')) $view
     Assert-PrEvidence ((Read-FactoryView @('status')).Contains('CI configuration changed') -and $saved.pr.checks.testGap.Contains($flag)) 'The handoff hid the CI change.'
 
+    # A task title or a file name can hide or reorder text on screen.
+    $bidi = [string][char]0x202e; $zero = [string][char]0x200b
+    # Tag characters are surrogate pairs, which \p{Cf} alone does not match.
+    $tags = -join (0xE0001, 0xE0020, 0xE0041, 0xE007F | ForEach-Object { [char]::ConvertFromUtf32($_) })
+    Set-EvidenceTask { $task.title = "Evi$($bidi)dence$($zero)$tags title"; $task.review.changedTests = @("tests/$($bidi)Media$($zero)$($tags)Test.php") }
+    $marked = Read-FactoryView @('inspect', 'evidence')
+    Assert-PrEvidence ($marked -notmatch '\p{Cf}|\uDB40' -and $marked.Contains('Evidence title') -and $marked.Contains('Changed test: tests/MediaTest.php /')) "Inspect kept invisible format characters: $marked"
+
     # Rework replaces the commit. The earlier success must not carry over.
     Set-EvidenceTask { $task.commit = 'f' * 40; $task.status = 'awaiting-review'; $task.review = $task.review; $task.pr = $saved.pr }
     $view = Read-FactoryView @('inspect', 'evidence')

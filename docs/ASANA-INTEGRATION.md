@@ -166,13 +166,17 @@ shown as unbound; they stay readable but certify nothing. Inspection, review
 evidence, direct approval and the production report use this record. A
 worker's own row for `security-check.ps1` is shown as a claim and never counts
 as a passed check. The same holds for any row whose command or name mentions
-`security-check.ps1` or `securityScript`, for example a piped or wrapped run.
+`security-check.ps1` or the word `securityScript`, for example a piped or
+wrapped run; inspection marks it `no pass credit`. A path in a plainly named
+folder other than `scripts`, such as `tests/security-check.ps1`, is the
+repository's own file and keeps its result.
 A failed worker row always counts as a failed check, and so does a row whose
-status is not `passed`, `skipped` or `failed`.
+status is not `passed`, `skipped` or `failed`, such as `deferred`.
 
-A failed record blocks `go --direct` until a newer scan of a clean commit
-replaces it, even when it is stale or unbound. To clear it, fix the finding, commit it in the worker
-worktree, and run the check again. A rework does this as part of its checks.
+A failed record blocks `go --direct` and sync finalize until a newer scan of
+the delivered commit replaces it, even when it is stale or unbound. To clear it,
+fix the finding, commit it in the worker worktree, and run the check again. A
+rework does this as part of its checks.
 To rescan the current commit by hand:
 
 ```powershell
@@ -180,9 +184,13 @@ pwsh -NoProfile -File scripts/security-check.ps1 -Repository <repository> -TaskI
 ```
 
 A pass or an optional skip removes the block only when the scan is tied to a
-commit, which requires a clean worktree. An unbound pass or skip is saved with
-`unresolvedFailure: true` and keeps the block: the commit may still contain the
-finding.
+commit, which requires a clean worktree. A file marked assume-unchanged or
+skip-worktree makes the worktree unclean; an ignored file does not. An unbound
+pass or skip is saved with `unresolvedFailure: true` and keeps the block: the
+commit may still contain the finding. One tied to another commit, such as the
+base or the commit before a sync, is saved with `clearedFailure: true` and
+keeps the block as well. During rework it counts until the new result is
+accepted; if that result has another commit, scan again.
 
 Security commands must mask secrets and prefix summary lines with `Security:`,
 `Summary:` or `[security-summary]`. Only these lines enter Factory state and

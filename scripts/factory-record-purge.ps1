@@ -12,7 +12,9 @@
 # a file in it is open and which discovery skips; a later confirmed run
 # finishes such a leftover when its deletion stopped halfway, after its own
 # record was checked and removed and only under the leftover record's lock. A
-# copy in a plugin checkout's runtime/ folder also needs -IncludePluginRuntime.
+# copy in a plugin checkout's runtime/ folder also needs -IncludePluginRuntime,
+# and so does the leftover of another record there. With -ExpectedFolder a run
+# finishes only its own record's leftovers. Leftovers it leaves are reported.
 
 # A runtime folder name; Windows drops a trailing dot, so none is accepted.
 $script:FactoryRecordPurgeKey = '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?<!\.)$'
@@ -20,8 +22,9 @@ $script:FactoryRecordPurgeRecentDays = 7
 $script:FactoryRecordPurgeLeftover = '^\.removing-(?<key>[A-Za-z0-9][A-Za-z0-9._-]{0,127})-\d{8}-\d{6}-\d{3}$'
 $script:FactoryRecordPurgeLeftoverLockMs = 500
 # Task statuses a runtime move refuses as well (migrate-runtime.ps1), even
-# without a recorded session or a live launcher.
-$script:FactoryRecordPurgeActiveStatuses = @('starting', 'planning', 'running', 'integrating', 'production')
+# without a recorded session or a live launcher. Nothing updates the ledger of
+# an abandoned record, so here -Force overrides them once the state is old.
+$script:FactoryRecordPurgeActiveStatuses = @('starting', 'planning', 'awaiting-input', 'running', 'integrating', 'production', 'cleaning')
 
 function Test-FactoryRecordPurgeMutexHeld {
     param([Parameter(Mandatory = $true)][string]$Name)
@@ -51,8 +54,8 @@ function Get-FactoryRecordPurgeLiveProcesses {
         $status = [string](Get-FactoryNestedValue $task 'status' '')
         if (Test-FactoryTaskLauncherActive -Task $task) { $live.Add("the launch process of task $id") }
         if ($status -eq 'cleaning' -and (Test-FactoryRecordedProcess -ProcessRecord (Get-FactoryNestedValue $task 'cleanup'))) { $live.Add("the cleanup of task $id") }
-        if ($status -in $script:FactoryRecordPurgeActiveStatuses) { $live.Add("task $id, which is $status") }
-        if (Test-FactoryTaskHasActiveSession -Task $task) { $live.Add("the $(if ($status -eq 'awaiting-review') { 'review' } else { 'worker' }) session of task $id") }
+        $session = Get-FactoryNestedValue $task 'backgroundSession'
+        if (Test-FactoryRecordedProcess -ProcessRecord ([pscustomobject]@{ pid = Get-FactoryNestedValue $session 'processId' 0; processStartTimeUtc = Get-FactoryNestedValue $session 'processStartTimeUtc' })) { $live.Add("the session process of task $id") }
     }
     $files = [ordered]@{ 'test-lease.json' = 'the test-lane holder'; 'factory-lock-owner.json' = 'the state lock owner'; 'preview.json' = 'the browser preview' }
     foreach ($name in $files.Keys) {
@@ -70,6 +73,19 @@ function Get-FactoryRecordPurgeLiveProcesses {
         }
     }
     return $live.ToArray()
+}
+
+# Tasks and sessions the ledger still records as active although none of the
+# checks above proves a live process: an abandoned record keeps them forever.
+function Get-FactoryRecordPurgeRecordedActivity {
+    param($State)
+
+    foreach ($task in @(Get-FactoryNestedValue $State 'tasks' @())) {
+        $id = [string](Get-FactoryNestedValue $task 'id' '')
+        $status = [string](Get-FactoryNestedValue $task 'status' '')
+        if ($status -in $script:FactoryRecordPurgeActiveStatuses) { "task $id is recorded as $status" }
+        if (Test-FactoryTaskHasActiveSession -Task $task) { "the $(if ($status -eq 'awaiting-review') { 'review' } else { 'worker' }) session of task $id is recorded as active" }
+    }
 }
 
 # One copy of the record, checked on its own: an old record, readable, a plain
@@ -98,6 +114,8 @@ function Get-FactoryRecordPurgeCopy {
         recentlyWritten = $written -gt [DateTime]::UtcNow.AddDays(-$script:FactoryRecordPurgeRecentDays)
         # The plugin repository protects its runtime/ folder: such a copy needs -IncludePluginRuntime.
         pluginRuntime = Test-FactoryStatusPluginRuntimeHome -RuntimeHome ([string]$Entry.runtimeHome) -PluginRoot $PluginRoot
+        # Recorded, not proven: an old record needs -Force for it.
+        recordedActive = @(Get-FactoryRecordPurgeRecordedActivity -State $state)
     }
 }
 
@@ -137,6 +155,12 @@ function Get-FactoryRecordPurgeTarget {
     }
     $primary = Get-FactoryRecordPurgeCopy -Entry $entry -PluginRoot $PluginRoot -Label "'$ProjectId'" -SkipLockOwner:$SkipLockOwner
     $all = @($primary) + @($others | ForEach-Object { Get-FactoryRecordPurgeCopy -Entry $_ -PluginRoot $PluginRoot -Label "the copy $($_.projectData) of '$ProjectId'" -SkipLockOwner:$SkipLockOwner })
+    # A recent state may still belong to a running factory: -Force does not help.
+    $recorded = @($all | Where-Object { @($_.recordedActive).Count })
+    $recent = @($all | Where-Object { $_.recentlyWritten })
+    if ($recorded.Count -and $recent.Count) {
+        throw "Refusing '$ProjectId': $(@($recorded | ForEach-Object { $_.recordedActive }) -join ', '), and its state was written within $($script:FactoryRecordPurgeRecentDays) days ($(@($recent | ForEach-Object { "$($_.projectData) at $($_.stateWrittenAt)" }) -join '; ')). Reconnect its repository and run 'factory stop' there, or try again with -Force once the state is older than that."
+    }
     return [ordered]@{ projectId = $ProjectId } + $primary + [ordered]@{ copies = $all }
 }
 
@@ -178,23 +202,39 @@ function Get-FactoryRecordPurgeLeftovers {
     }
 }
 
-# Finishes the leftovers, each under the state lock of its own record. A
+# Why this run only reports a leftover instead of finishing it; empty when it
+# may finish it. A record's own leftover was confirmed when it was moved aside.
+function Get-FactoryRecordPurgeLeftoverRefusal {
+    param([Parameter(Mandatory = $true)]$Leftover, [Parameter(Mandatory = $true)][string]$PluginRoot, [Parameter(Mandatory = $true)][string]$ProjectId, [switch]$OwnOnly, [switch]$IncludePluginRuntime)
+
+    if ($Leftover.projectKey -ceq $ProjectId) { return '' }
+    if ($OwnOnly) { return "it belongs to '$($Leftover.projectKey)', and -ExpectedFolder confirmed only the folders of '$ProjectId'" }
+    if (-not $IncludePluginRuntime -and (Test-FactoryStatusPluginRuntimeHome -RuntimeHome $Leftover.runtimeHome -PluginRoot $PluginRoot)) {
+        return "it belongs to '$($Leftover.projectKey)' in the runtime folder of a plugin checkout, which needs -IncludePluginRuntime"
+    }
+    return ''
+}
+
+# Finishes the given leftovers, each under the state lock of its own record. A
 # leftover whose lock another command holds may be a removal still deleting it
 # or a copy an -AllCopies rollback is about to move back: it is skipped and
-# reported, never touched.
+# reported, never touched. One that is already gone counts as finished.
 function Complete-FactoryRecordPurgeLeftovers {
-    param([Parameter(Mandatory = $true)][string]$PluginRoot, [string]$Actor = 'operator')
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Leftovers, [Parameter(Mandatory = $true)][string]$PluginRoot, [Parameter(Mandatory = $true)][string]$ProjectId,
+        [string]$Actor = 'operator', [switch]$OwnOnly, [switch]$IncludePluginRuntime)
 
     $finished = [Collections.Generic.List[string]]::new()
     $skipped = [Collections.Generic.List[object]]::new()
-    foreach ($leftover in @(Get-FactoryRecordPurgeLeftovers -PluginRoot $PluginRoot)) {
+    foreach ($leftover in $Leftovers) {
+        $refusal = Get-FactoryRecordPurgeLeftoverRefusal -Leftover $leftover -PluginRoot $PluginRoot -ProjectId $ProjectId -OwnOnly:$OwnOnly -IncludePluginRuntime:$IncludePluginRuntime
+        if ($refusal) { $skipped.Add([ordered]@{ path = $leftover.path; reason = $refusal }); continue }
         try { $mutex = Enter-FactoryMutex -ProjectKey $leftover.projectKey -TimeoutMilliseconds $script:FactoryRecordPurgeLeftoverLockMs } catch {
             $skipped.Add([ordered]@{ path = $leftover.path; reason = "the state lock of '$($leftover.projectKey)' is held by another factory command, which may still be removing or restoring it" })
             continue
         }
         try {
             # Another run may have finished it while this one waited.
-            if (-not (Test-Path -LiteralPath $leftover.path)) { continue }
+            if (-not (Test-Path -LiteralPath $leftover.path)) { $finished.Add($leftover.path); continue }
             try { Remove-FactoryRecordTree -Path $leftover.path } catch {
                 $skipped.Add([ordered]@{ path = $leftover.path; reason = "it could not be removed: $($_.Exception.Message)" })
                 continue
@@ -211,9 +251,11 @@ function Get-FactoryRecordPurgeGuards {
 
     $recent = @($Target.copies | Where-Object { $_.recentlyWritten })
     $plugin = @($Target.copies | Where-Object { $_.pluginRuntime })
+    $recorded = @($Target.copies | ForEach-Object { $_.recordedActive })
     return [pscustomobject]@{
-        recent = $recent; plugin = $plugin
-        why = "its state was written within $($script:FactoryRecordPurgeRecentDays) days ($(@($recent | ForEach-Object { "$($_.projectData) at $($_.stateWrittenAt)" }) -join '; ')), and a repository that is unknown, or reads as missing because its drive is unplugged or unmapped, does not prove the factory is old, so it may still be a live factory"
+        recent = $recent; plugin = $plugin; needsForce = [bool]($recent.Count + $recorded.Count)
+        # Never both: a recent record with recorded activity is refused outright.
+        why = if ($recorded.Count) { "$($recorded -join ', '). No live process was found and the state is older than $($script:FactoryRecordPurgeRecentDays) days, but a session may have outlived its record, and without a repository 'factory stop' cannot run" } else { "its state was written within $($script:FactoryRecordPurgeRecentDays) days ($(@($recent | ForEach-Object { "$($_.projectData) at $($_.stateWrittenAt)" }) -join '; ')), and a repository that is unknown, or reads as missing because its drive is unplugged or unmapped, does not prove the factory is old, so it may still be a live factory" }
         pluginWhy = "$(@($plugin | ForEach-Object { $_.projectData }) -join '; ') $(if ($plugin.Count -gt 1) { 'are' } else { 'is' }) in the runtime folder of a plugin checkout ($(@($plugin | ForEach-Object { $_.runtimeHome } | Select-Object -Unique) -join '; ')), which the plugin's repository protects"
     }
 }
@@ -221,7 +263,7 @@ function Get-FactoryRecordPurgeGuards {
 function Assert-FactoryRecordPurgeGuards {
     param([Parameter(Mandatory = $true)]$Guards, [Parameter(Mandatory = $true)][string]$ProjectId, [switch]$Force, [switch]$IncludePluginRuntime)
 
-    if ($Guards.recent.Count -and -not $Force) { throw "Refusing '$ProjectId': $($Guards.why). Check that no factory uses it, then add -Force." }
+    if ($Guards.needsForce -and -not $Force) { throw "Refusing '$ProjectId': $($Guards.why). Check that no factory or session uses it, then add -Force." }
     if ($Guards.plugin.Count -and -not $IncludePluginRuntime) { throw "Refusing '$ProjectId': $($Guards.pluginWhy). Check that it is an old record, then add -IncludePluginRuntime." }
 }
 
@@ -231,13 +273,15 @@ function Invoke-FactoryRecordPurge {
 
     $choice = @{ PluginRoot = $PluginRoot; ProjectId = $ProjectId; AllCopies = $AllCopies; ExpectedFolder = $ExpectedFolder }
     $leftovers = @(Get-FactoryRecordPurgeLeftovers -PluginRoot $PluginRoot)
+    $leftoverChoice = @{ PluginRoot = $PluginRoot; ProjectId = $ProjectId; OwnOnly = [bool]@($ExpectedFolder).Count; IncludePluginRuntime = $IncludePluginRuntime }
+    $sweepChoice = $leftoverChoice + @{ Actor = $Actor }
     try { $target = Get-FactoryRecordPurgeTarget @choice } catch {
         # The record itself went with an earlier run that stopped halfway: a
         # confirmed run finishes its leftover under the record's lock.
         $failure = $_
         $own = @($leftovers | Where-Object { $_.projectKey -ceq $ProjectId })
         if (-not $Confirm -or -not $own.Count -or $failure.Exception.Message -cnotlike 'No factory record*') { throw }
-        $sweep = Complete-FactoryRecordPurgeLeftovers -PluginRoot $PluginRoot -Actor $Actor
+        $sweep = Complete-FactoryRecordPurgeLeftovers -Leftovers $leftovers @sweepChoice
         if (-not @($sweep.finished | Where-Object { @($own | ForEach-Object { $_.path }) -contains $_ }).Count) {
             throw "$($failure.Exception.Message) Its leftover of an earlier removal was not finished: $(@($sweep.skipped | ForEach-Object { "$($_.path) ($($_.reason))" }) -join '; ')."
         }
@@ -246,14 +290,19 @@ function Invoke-FactoryRecordPurge {
         return @(@($sweep.finished | ForEach-Object { "Finished the removal of an earlier run: $_" }) + @($sweep.skipped | ForEach-Object { "Leftover of an earlier removal not finished: $($_.path) ($($_.reason))" }))
     }
     $guards = Get-FactoryRecordPurgeGuards -Target $target
-    $command = "factory purge record $ProjectId$(if ($AllCopies) { ' -AllCopies' })$(if ($guards.recent.Count) { ' -Force' })$(if ($guards.plugin.Count) { ' -IncludePluginRuntime' }) -Yes"
+    $command = "factory purge record $ProjectId$(if ($AllCopies) { ' -AllCopies' })$(if ($guards.needsForce) { ' -Force' })$(if ($guards.plugin.Count) { ' -IncludePluginRuntime' }) -Yes"
     if ($Confirm) { Assert-FactoryRecordPurgeGuards -Guards $guards -ProjectId $ProjectId -Force:$Force -IncludePluginRuntime:$IncludePluginRuntime }
     $log = Join-Path $target.runtimeHome 'removed-records.jsonl'
     $result = [ordered]@{ schemaVersion = 1 } + $target + [ordered]@{
         removed = $false; removedAt = $null; hiddenPath = $null; log = $log; command = $command
-        needsForce = [bool]$guards.recent.Count; forceReason = $(if ($guards.recent.Count) { $guards.why } else { $null })
+        needsForce = $guards.needsForce; forceReason = $(if ($guards.needsForce) { $guards.why } else { $null })
         needsPluginRuntime = [bool]$guards.plugin.Count; pluginRuntimeFolders = @($guards.plugin | ForEach-Object { $_.projectData }); pluginRuntimeReason = $(if ($guards.plugin.Count) { $guards.pluginWhy } else { $null })
-        leftovers = @($leftovers | Where-Object { -not $Confirm } | ForEach-Object { $_.path }); leftoversRemoved = @(); leftoversSkipped = @()
+        leftovers = @(); leftoversRemoved = @(); leftoversSkipped = @()
+    }
+    if (-not $Confirm) {
+        $shown = @($leftovers | ForEach-Object { [ordered]@{ path = $_.path; reason = Get-FactoryRecordPurgeLeftoverRefusal -Leftover $_ @leftoverChoice } })
+        $result.leftovers = @($shown | Where-Object { -not $_.reason } | ForEach-Object { $_.path })
+        $result.leftoversSkipped = @($shown | Where-Object { $_.reason })
     }
     if ($Confirm) {
         try { $mutex = Enter-FactoryMutex -ProjectKey $ProjectId -TimeoutMilliseconds 10000 } catch { throw "Refusing '$ProjectId': its state lock is held by another factory command ($($_.Exception.Message))." }
@@ -292,28 +341,36 @@ function Invoke-FactoryRecordPurge {
             $result.copies = $copies
             $result.hiddenPath = $copies[0].hiddenPath
             # Every copy moved aside is recorded before any deletion starts.
-            for ($index = 0; $index -lt $copies.Count; $index++) {
-                $lines[$index].removedAt = Get-FactoryUtcTimestamp
-                Add-FactoryRecordPurgeLog -Log (Join-Path $copies[$index].runtimeHome 'removed-records.jsonl') -Line $lines[$index]
+            try {
+                for ($index = 0; $index -lt $copies.Count; $index++) {
+                    $lines[$index].removedAt = Get-FactoryUtcTimestamp
+                    Add-FactoryRecordPurgeLog -Log (Join-Path $copies[$index].runtimeHome 'removed-records.jsonl') -Line $lines[$index]
+                }
+            } catch {
+                throw "The removal of '$ProjectId' could not be recorded in $(Join-Path $copies[$index].runtimeHome 'removed-records.jsonl') ($($_.Exception.Message)), so nothing was deleted. Its folders were already moved aside and stay hidden: $(@($copies | ForEach-Object { $_.hiddenPath }) -join '; '). A later 'factory purge record' run with -Yes removes them, or move them back by hand to keep them."
             }
             for ($index = 0; $index -lt $copies.Count; $index++) {
                 $copyLog = Join-Path $copies[$index].runtimeHome 'removed-records.jsonl'
                 $line = $lines[$index]
                 try { Remove-FactoryRecordTree -Path $copies[$index].hiddenPath } catch {
-                    $line.event = 'failed'; $line.removedAt = Get-FactoryUtcTimestamp; $line.error = $_.Exception.Message
-                    Add-FactoryRecordPurgeLog -Log $copyLog -Line $line
+                    $failure = $_.Exception.Message
+                    $line.event = 'failed'; $line.removedAt = Get-FactoryUtcTimestamp; $line.error = $failure
+                    try { Add-FactoryRecordPurgeLog -Log $copyLog -Line $line } catch { $failure += " (and $copyLog could not be written: $($_.Exception.Message))" }
                     $hiddenLeft = @($copies[$index..($copies.Count - 1)] | ForEach-Object { $_.hiddenPath })
-                    throw "The folder $($copies[$index].projectData) of '$ProjectId' was moved aside to $($copies[$index].hiddenPath) but could not be removed completely: $($_.Exception.Message). Still hidden: $($hiddenLeft -join '; '). A later 'factory purge record' run with -Yes finishes them."
+                    throw "The folder $($copies[$index].projectData) of '$ProjectId' was moved aside to $($copies[$index].hiddenPath) but could not be removed completely: $failure. Still hidden: $($hiddenLeft -join '; '). A later 'factory purge record' run with -Yes finishes them."
                 }
                 $line.event = 'removed'; $line.removedAt = Get-FactoryUtcTimestamp
-                Add-FactoryRecordPurgeLog -Log $copyLog -Line $line
+                try { Add-FactoryRecordPurgeLog -Log $copyLog -Line $line } catch {
+                    $hiddenLeft = @($copies | Select-Object -Skip ($index + 1) | ForEach-Object { $_.hiddenPath })
+                    throw "The folder $($copies[$index].projectData) of '$ProjectId' was removed, but $copyLog could not be written: $($_.Exception.Message).$(if ($hiddenLeft.Count) { " Still hidden: $($hiddenLeft -join '; '). A later 'factory purge record' run with -Yes finishes them." })"
+                }
             }
             $result.removed = $true
             $result.removedAt = Get-FactoryUtcTimestamp
         } finally { Exit-FactoryMutex -Mutex $mutex }
         # Leftovers of earlier runs go only after this record was checked and
         # removed, each under its own record's lock.
-        $sweep = Complete-FactoryRecordPurgeLeftovers -PluginRoot $PluginRoot -Actor $Actor
+        $sweep = Complete-FactoryRecordPurgeLeftovers -Leftovers @(Get-FactoryRecordPurgeLeftovers -PluginRoot $PluginRoot) @sweepChoice
         $result.leftoversRemoved = @($sweep.finished)
         $result.leftoversSkipped = @($sweep.skipped)
     }
@@ -330,12 +387,12 @@ function Invoke-FactoryRecordPurge {
         $lines += "$($tree.Branch)$($tree.Line)   Runtime home: $($copy.runtimeHome)$(if ($copy.pluginRuntime) { ' (a plugin checkout)' }); state last written: $($copy.stateWrittenAt)$(if ($copy.recentlyWritten) { ' (within 7 days)' })"
     }
     if (-not $Confirm) {
-        if ($guards.recent.Count) { $lines += "$($tree.Branch)$($tree.Line) Needs -Force: $($guards.why)." }
+        if ($guards.needsForce) { $lines += "$($tree.Branch)$($tree.Line) Needs -Force: $($guards.why)." }
         if ($guards.plugin.Count) { $lines += "$($tree.Branch)$($tree.Line) Needs -IncludePluginRuntime: $($guards.pluginWhy)." }
     }
     foreach ($path in @($result.leftovers)) { $lines += "$($tree.Branch)$($tree.Line) Leftover of an earlier removal, finished with -Yes: $path" }
     foreach ($path in @($result.leftoversRemoved)) { $lines += "$($tree.Branch)$($tree.Line) Finished the removal of an earlier run: $path" }
-    foreach ($skip in @($result.leftoversSkipped)) { $lines += "$($tree.Branch)$($tree.Line) Leftover of an earlier removal not finished: $($skip.path) ($($skip.reason))" }
+    foreach ($skip in @($result.leftoversSkipped)) { $lines += "$($tree.Branch)$($tree.Line) Leftover of an earlier removal $(if ($Confirm) { 'not finished' } else { 'that stays' }): $($skip.path) ($($skip.reason))" }
     $lines += if ($Confirm) { "$($tree.Bottom)$($tree.Line) Removed; recorded in $log" } else { "$($tree.Bottom)$($tree.Line) Nothing was removed. Confirm: $command" }
     return $lines
 }

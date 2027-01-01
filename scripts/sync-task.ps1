@@ -308,7 +308,7 @@ try {
         }
         # Only a scan of the new HEAD counts. The recorded commit is still the old one.
         $evidence = Get-FactoryCheckEvidence -Task $task -Tests $tests -Commit $head
-        if ($evidence.security.scope -eq 'current' -and $evidence.security.status -eq 'failed') { throw "Sync check failed: the Factory security check failed." }
+        if ($evidence.securityFailed) { throw "Sync check failed: the last Factory security check failed or did not clear an earlier failure. Run it again on the new HEAD in the clean worktree." }
         if ($evidence.passed -eq 0) {
             throw "Sync test report '$resolvedTestsPath' field 'tests' requires at least one passed check."
         }

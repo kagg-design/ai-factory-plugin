@@ -92,8 +92,8 @@ const homeKey = (home) => String(home ?? '').replace(/[\\/]+$/, '').toLowerCase(
 // What the overview lists of an old record so the operator can act on it:
 // what it is, where it lives (every copy of its ID in another runtime home
 // too, machine.shadowedProjects), which copies were written recently or lie in
-// a plugin checkout's runtime folder (machine.pluginRuntimeHomes), and how to
-// remove it in a terminal.
+// a plugin checkout's runtime folder (machine.pluginRuntimeHomes), whether any
+// still records a task or session as active, and how to remove it in a terminal.
 // Keep the copies in sync with recordCopies in console/server/contracts.js.
 export function oldRecord(project, shadowed = [], now = Date.now(), pluginHomes = []) {
     const id = String(project.projectId ?? '').toLowerCase();
@@ -104,13 +104,23 @@ export function oldRecord(project, shadowed = [], now = Date.now(), pluginHomes 
     const recentCopies = entries.filter(({ stateWrittenAt }) => isRecentWrite(stateWrittenAt, now)).map(({ entry, stateWrittenAt }) => ({ folder: runtimeFolder(entry), stateWrittenAt }));
     const pluginRuntimeFolders = entries.filter(({ entry }) => plugin.has(homeKey(entry.runtimeHome))).map(({ entry }) => runtimeFolder(entry));
     const recentlyWritten = recentCopies.length > 0;
-    const flags = `${copies.length > 1 ? ' -AllCopies' : ''}${recentlyWritten ? ' -Force' : ''}${pluginRuntimeFolders.length ? ' -IncludePluginRuntime' : ''}`;
+    const recordedActive = entries.some(({ entry }) => entry.recordedActive === true);
+    const flags = `${copies.length > 1 ? ' -AllCopies' : ''}${recentlyWritten || recordedActive ? ' -Force' : ''}${pluginRuntimeFolders.length ? ' -IncludePluginRuntime' : ''}`;
     return {
         projectId: project.projectId, title: factoryTitle(project), orphanReason: project.orphanReason ?? null,
         repositoryPath: project.repositoryPath ?? null, runtimeHome: project.runtimeHome ?? null, folder: copies[0], copies,
-        configRepo: project.configRepo ?? null, stateWrittenAt: project.freshness?.stateWrittenAt ?? null, recentlyWritten, recentCopies, pluginRuntimeFolders,
+        configRepo: project.configRepo ?? null, stateWrittenAt: project.freshness?.stateWrittenAt ?? null, recentlyWritten, recentCopies, pluginRuntimeFolders, recordedActive,
         preview: `factory purge record ${project.projectId}${copies.length > 1 ? ' -AllCopies' : ''}`, command: `factory purge record ${project.projectId}${flags} -Yes`,
     };
+}
+
+// Why a record goes only from PowerShell, instead of a Remove button. The ledger
+// still records a task or session as active, and the console cannot tell that it
+// ended. factory purge record refuses it even with -Force while a copy is recent.
+export function recordedActiveNote(record) {
+    if (!record.recordedActive) return null;
+    const wait = record.recentlyWritten ? ' Its state was written within 7 days, so the command refuses it until the state is older.' : '';
+    return `Remove from PowerShell only: a task or session of this record is still recorded as active. Check that no session still works on it, then run the command above with -Force.${wait}`;
 }
 
 // The confirmation of a removal: every folder that goes and, for a recent

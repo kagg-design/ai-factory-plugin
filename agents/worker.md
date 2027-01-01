@@ -259,6 +259,9 @@ FACTORY_RESULT
 }
 ```
 
+A test `status` is `passed`, `failed` or `skipped`. Report a deferred check as
+`skipped`: any other value counts as failed.
+
 For blocked or failed work, use `blocked` or `failed`, do not fabricate a
 commit, and state the exact blocking reason. Normal conversational answers do
 not need a marker; emit `FACTORY_RESULT` again only after a new validated final

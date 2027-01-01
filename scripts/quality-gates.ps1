@@ -123,11 +123,16 @@ function Invoke-FactoryTaskSecurityCheck {
     # Tie the outcome to HEAD only when the checkout was clean at that commit
     # both before and after the scan. Anything else is saved as unbound and
     # cannot certify a result. Explicit options keep the repository's own Git
-    # configuration from hiding changes.
+    # configuration from hiding changes, and an assume-unchanged or
+    # skip-worktree entry counts as a change. Files ignored by info/exclude or
+    # core.excludesFile stay allowed, as those in .gitignore do: they are never
+    # part of the commit, and answer-task.ps1 excludes FACTORY-DECISIONS.md there.
     $worktree = [string]$Task.worktree
     $readCleanHead = {
-        $changes = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
+        $changes = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, '-c', 'core.fsmonitor=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
         if ($changes.exitCode -ne 0 -or ([string]$changes.stdout).Trim()) { return }
+        $index = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, '-c', 'core.fsmonitor=false', 'ls-files', '-v')
+        if ($index.exitCode -ne 0 -or [string]$index.stdout -cmatch '(?m)^[a-zS] ') { return }
         $read = Invoke-FactoryNativeProcess -Command git -Arguments @('-C', $worktree, 'rev-parse', '--verify', 'HEAD')
         if ($read.exitCode -eq 0) { ([string]$read.stdout).Trim() }
     }
@@ -205,10 +210,13 @@ function Save-FactoryGateProperty {
             [string](Get-FactoryNestedValue $current 'runId') -ne [string](Get-FactoryNestedValue $Task 'runId')) { throw 'Task changed while checking its quality gate.' }
         # Read the earlier record under the lock: another scan may have saved it
         # since this one started. The commit can still contain a failed finding
-        # that uncommitted changes hid, so an unbound record keeps it open.
-        if ($Name -eq 'security' -and -not (Get-FactoryNestedValue $Value 'commit') -and
-            (Test-FactorySecurityFailureOpen (Get-FactoryNestedValue $current 'security'))) {
-            Set-FactoryProperty $Value 'unresolvedFailure' $true
+        # that uncommitted changes hid, so an unbound record keeps it open. A
+        # bound one clears it only while it covers the delivered commit, so it
+        # remembers the failure until a scan of the current commit was saved.
+        if ($Name -eq 'security' -and (Test-FactorySecurityFailureOpen (Get-FactoryNestedValue $current 'security') `
+            $(if ((Get-FactorySecurityOutcome $current).scope -eq 'current') { 'current' }))) {
+            if (-not (Get-FactoryNestedValue $Value 'commit')) { Set-FactoryProperty $Value 'unresolvedFailure' $true }
+            elseif ([string](Get-FactoryNestedValue $Value 'status') -ne 'failed') { Set-FactoryProperty $Value 'clearedFailure' $true }
         }
         Set-FactoryProperty -Target $current -Name $Name -Value $Value
         Write-FactoryJsonAtomic -Path $Context.statePath -Value $state

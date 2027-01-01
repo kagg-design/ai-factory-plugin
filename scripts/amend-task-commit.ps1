@@ -87,9 +87,13 @@ try {
             [string](Get-FactoryNestedValue $current 'runId') -ne [string](Get-FactoryNestedValue $task 'runId')) { throw 'Task changed while amending; the retained checkout requires inspection.' }
         foreach ($field in @('commit', 'workerResult', 'review', 'approval', 'mergeGate')) { Set-FactoryProperty -Target $current -Name $field -Value $null }
         # Amending proves no fix. Only a new scan may clear a failed one.
-        if (-not (Test-FactorySecurityFailureOpen (Get-FactoryNestedValue $current 'security'))) { Set-FactoryProperty $current 'security' $null }
+        # A failure cleared on the old commit stays recorded for the same reason.
+        $scanNeeded = Test-FactorySecurityFailureOpen (Get-FactoryNestedValue $current 'security')
+        if (-not $scanNeeded) { Set-FactoryProperty $current 'security' $null }
         Set-FactoryProperty -Target $current -Name 'resultInvalidatedAt' -Value (Get-FactoryUtcTimestamp)
         Write-FactoryJsonAtomic -Path $context.statePath -Value $state
     } finally { Exit-FactoryMutex -Mutex $stateMutex }
-    [ordered]@{ oldCommit = $oldCommit; commit = $commit; parent = $parent; next = 'Emit a fresh FACTORY_RESULT using this final HEAD.' } | ConvertTo-Json -EscapeHandling EscapeHtml
+    $next = 'Emit a fresh FACTORY_RESULT using this final HEAD.'
+    if ($scanNeeded) { $next = "An earlier failed Factory security check stays open until a clean scan of the amended commit. Run the security check on this HEAD first. $next" }
+    [ordered]@{ oldCommit = $oldCommit; commit = $commit; parent = $parent; next = $next } | ConvertTo-Json -EscapeHandling EscapeHtml
 } finally { Exit-FactoryMutex -Mutex $operationMutex }

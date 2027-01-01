@@ -34,33 +34,40 @@ function Get-FactoryStatusRuntimeHomes {
 
 # A runtime home inside a plugin checkout: the legacy runtime/ folder of this
 # plugin, or a runtime/ folder next to another checkout's factory.ps1 and
-# MANIFEST.json. The plugin repository protects that folder (CLAUDE.md).
+# MANIFEST.json, and any folder below one of them. The plugin repository protects that folder (CLAUDE.md).
 function Test-FactoryStatusPluginRuntimeHome {
     param([Parameter(Mandatory = $true)][string]$RuntimeHome, [Parameter(Mandatory = $true)][string]$PluginRoot)
 
-    $full = [IO.Path]::GetFullPath($RuntimeHome).TrimEnd('\', '/')
-    if ($full -ieq [IO.Path]::GetFullPath((Join-Path $PluginRoot 'runtime')).TrimEnd('\', '/')) { return $true }
-    $checkout = Split-Path $full -Parent
-    return (Split-Path $full -Leaf) -ieq 'runtime' -and [bool]$checkout -and
-        (Test-Path -LiteralPath (Join-Path $checkout 'factory.ps1') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $checkout 'MANIFEST.json') -PathType Leaf)
+    $own = [IO.Path]::GetFullPath((Join-Path $PluginRoot 'runtime')).TrimEnd('\', '/')
+    $folder = [IO.Path]::GetFullPath($RuntimeHome).TrimEnd('\', '/')
+    while ($folder) {
+        if ($folder -ieq $own) { return $true }
+        $checkout = Split-Path $folder -Parent
+        if ($checkout -and (Split-Path $folder -Leaf) -ieq 'runtime' -and
+            (Test-Path -LiteralPath (Join-Path $checkout 'factory.ps1') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $checkout 'MANIFEST.json') -PathType Leaf)) { return $true }
+        $folder = $checkout
+    }
+    return $false
 }
 
 # A later copy of a project key, with what a removal of the record checks of
-# it: why it would count as old and when its state was written. Both are null
-# when it cannot be read.
+# it: why it would count as old, when its state was written, and whether the
+# ledger still records a task or session as active. Each is null when it cannot
+# be read.
 function Get-FactoryStatusShadowedCopy {
     param([Parameter(Mandatory = $true)]$Copy)
 
     $data = Join-Path (Join-Path ([string]$Copy.runtimeHome) 'projects') ([string]$Copy.projectId)
-    $reason = $null; $written = $null
+    $reason = $null; $written = $null; $recordedActive = $null
     try {
         $statePath = Join-Path $data 'state.json'
         $written = (Get-Item -LiteralPath $statePath -Force).LastWriteTimeUtc.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
         $state = Read-FactoryJson -Path $statePath -RetryCount 1
         $repository = Resolve-FactoryStatusRepository -ProjectKey ([string]$Copy.projectId) -ProjectData $data -State $state
         $reason = if (-not $repository) { 'repository-unknown' } elseif (-not (Test-Path -LiteralPath $repository -PathType Container)) { 'repository-missing' } else { $null }
-    } catch { $reason = $null }
-    return [ordered]@{ projectId = [string]$Copy.projectId; runtimeHome = [string]$Copy.runtimeHome; shadowedBy = [string]$Copy.shadowedBy; orphanReason = $reason; stateWrittenAt = $written }
+        $recordedActive = [bool]@(Get-FactoryRecordPurgeRecordedActivity -State $state).Count
+    } catch { $reason = $null; $recordedActive = $null }
+    return [ordered]@{ projectId = [string]$Copy.projectId; runtimeHome = [string]$Copy.runtimeHome; shadowedBy = [string]$Copy.shadowedBy; orphanReason = $reason; stateWrittenAt = $written; recordedActive = $recordedActive }
 }
 
 function Get-FactoryStatusProjectEntries {
@@ -402,7 +409,7 @@ function Get-FactoryStatusProject {
     $record = [ordered]@{
         projectId = [string]$Entry.projectKey; name = $name; title = Get-FactoryStatusTitle -Config $config -Name $name
         repositoryPath = $null; runtimeHome = [string]$Entry.runtimeHome; configRepo = $(if ($configRepo) { ConvertTo-CliLine -Value $configRepo } else { $null })
-        orphaned = $false; orphanReason = $null
+        orphaned = $false; orphanReason = $null; recordedActive = $null
     }
     $orphanReason = $null
     try {
@@ -445,6 +452,8 @@ function Get-FactoryStatusProject {
         $intakeNotice = Get-FactoryAutopilotNotice -Config $config
         $record.orphaned = [bool]$orphanReason
         $record.orphanReason = $orphanReason
+        # Removing such an old record needs -Force (factory-record-purge.ps1).
+        if ($orphanReason) { $record.recordedActive = [bool]@(Get-FactoryRecordPurgeRecordedActivity -State $state).Count }
         $record.ok = $true
         $record.error = $null
         # A worker holds its slot even while the factory is paused.
@@ -471,6 +480,7 @@ function Get-FactoryStatusProject {
         $record.ok = $false
         $record.orphaned = $false
         $record.orphanReason = $null
+        $record.recordedActive = $null
         $record.error = [ordered]@{ message = ConvertTo-CliLine -Value $_.Exception.Message -Fallback 'Unknown project error.' }
     }
     return $record

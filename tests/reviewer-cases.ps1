@@ -76,6 +76,11 @@ try {
         @($seen.workerTests).Count -eq 1 -and $seen.workerTests[0].command -ceq $unit.command -and
         @($seen.workerSecurityClaims).Count -eq 1 -and $seen.workerSecurityClaims[0].status -ceq 'passed' -and
         $seen.workerSecurityClaims[0].command -ceq 'security-check.ps1' -and -not $payload.Contains('claimed-pass-text')) 'Review evidence presented a skipped security check as passed.'
+    $wrapped = $checked | ConvertTo-Json -Depth 40 | ConvertFrom-Json -DateKind String
+    $wrapped.workerResult.tests = @($unit, [pscustomobject]@{ command = 'pwsh -File scripts/security-check.ps1 | tail -5'; status = 'passed'; summary = 'ok'; passCredit = $true })
+    $seen = (Get-FactoryReviewEvidence $Context $config $wrapped).payload | ConvertFrom-Json -DateKind String
+    Assert-GooglePilot (@($seen.workerTests).Count -eq 2 -and $null -eq $seen.workerTests[0].PSObject.Properties['passCredit'] -and
+        $seen.workerTests[1].passCredit -eq $false -and $seen.workerTests[1].status -ceq 'passed') 'The reviewer saw a wrapped security scan as a plain pass.'
     $good = [ordered]@{
         commit = $commit; verdict = 'approved'; summary = 'Synthetic independent review.'; riskNotes = @()
         humanCall = @{ required = $true; reason = 'A human decision is required.'; categories = @('uncertain')

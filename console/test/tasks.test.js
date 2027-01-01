@@ -63,7 +63,7 @@ test('tasks are grouped into running with stage, waiting for the operator and qu
     assert.deepEqual(ids(groups.parked), ['T-61']);
     assert.deepEqual(ids(groups.failed), ['T-62'], 'a failed task the ledger holds is not finished');
     assert.deepEqual(ids(groups.finished), []);
-    assert.deepEqual(groupTasks(STATUS.projects.find((project) => project.projectId === 'broken-0badf00d')), { running: [], waiting: [], ai: [], failed: [], queued: [], parked: [], finished: [] }, 'an unreadable factory has no tasks');
+    assert.deepEqual(groupTasks(STATUS.projects.find((project) => project.projectId === 'broken-0badf00d')), { running: [], waiting: [], ai: [], closing: [], failed: [], queued: [], parked: [], finished: [] }, 'an unreadable factory has no tasks');
 });
 
 test('a task waiting on the orchestrator or CI is its own group, with its reason', () => {
@@ -139,6 +139,20 @@ test('every AI action has a row, and a failed task says why and what to do', () 
     assert.deepEqual(failureOf(groups.failed[0]), { reason: 'Tests failed: 3 of 120.', command: 'factory retry 9221713007953042' });
     assert.deepEqual(failureOf({ taskId: 'T-9', reason: null, stateText: null, action: { reason: 'Review failed.', command: null }, nextAction: null }), { reason: 'Review failed.', command: 'factory inspect T-9' });
     assert.equal(aiWaiting(STATUS.projects.find((entry) => entry.projectId === 'quiet-11223344')), 0);
+});
+
+test('a done task that waits only for its report or source completion is not in progress', () => {
+    const project = example();
+    const before = aiWaiting(project);
+    project.finishedTasks = [{ taskId: 'P-1', title: 'Shipped', status: 'done', finishedAt: '2026-12-17T14:00:00Z' }];
+    project.orchestratorItems.push(
+        { type: 'production-report', kind: 'production-report', taskId: 'P-1', title: 'Shipped', reason: 'Post the report.', command: 'factory source reports' },
+        { type: 'source-completion', kind: 'source-completion', taskId: 'P-2', title: 'Closed out', reason: 'Complete the source.', command: 'factory source list' },
+        { type: 'source-completion', kind: 'source-completion', taskId: 'T-42', reason: 'still unfinished here' });
+    const groups = groupTasks(project, [], { statusAt: STATUS.generatedAt });
+    assert.deepEqual(groups.closing.map((task) => [task.taskId, task.label, task.action.command]), [['P-1', 'report pending', 'factory source reports'], ['P-2', 'source completion pending', 'factory source list']]);
+    assert.deepEqual(ids(groups.finished), ['P-1'], 'the finished list keeps it too');
+    assert.equal(aiWaiting(project), before + 1, 'only the item of the unfinished task counts as AI work');
 });
 
 test('an event newer than the status read shows a task the status has not caught up with', () => {

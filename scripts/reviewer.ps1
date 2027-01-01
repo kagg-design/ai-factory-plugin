@@ -100,7 +100,13 @@ function Get-FactoryReviewEvidence {
         plan = Get-FactoryNestedValue $Task 'plan'
         workerNotes = Get-FactoryNestedValue $Task.workerResult 'notes'
         workerPrDescription = Get-FactoryNestedValue $Task.workerResult 'prDescription'
-        workerTests = @($evidence.checks)
+        workerTests = @($evidence.checks | ForEach-Object {
+            if (-not (Test-FactorySecurityCheckMention $_)) { return $_ }
+            $row = [ordered]@{}
+            foreach ($property in $_.PSObject.Properties) { $row[$property.Name] = $property.Value }
+            $row['passCredit'] = $false
+            $row
+        })
         factorySecurity = $evidence.security
         workerSecurityClaims = @($evidence.securityClaims | ForEach-Object {
             [ordered]@{ command = [string](Get-FactoryNestedValue $_ 'command'); status = [string](Get-FactoryNestedValue $_ 'status' 'unknown') }
@@ -170,8 +176,9 @@ These items alone never justify changes-required or blocked. Do not reject a cha
 factorySecurity is the Factory's own recorded scan. It covers this commit only with scope current.
 Status skipped means no scan ran: neither a pass nor, by itself, a defect. Require changes for a
 current failed scan. unresolvedFailure true with another status means an earlier failed scan was not
-cleared by a scan of a clean commit. workerSecurityClaims are the worker's own unverified rows for that scan, with the
+cleared by a clean scan of this commit. workerSecurityClaims are the worker's own unverified rows for that scan, with the
 command as reported. They never replace factorySecurity. A failed row in workerTests is a failed check.
+A workerTests row with passCredit false names the Factory scan, so its passed status proves nothing.
 Factory scans again before publication, so a missing, stale or unbound record is only a residual risk.
 publishedPrText, present in a PR delivery, becomes public automatically when you approve.
 workerPrDescription is the worker's raw input for it. Compare every statement with the diff and the

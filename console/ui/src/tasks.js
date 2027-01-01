@@ -11,6 +11,8 @@ const FINISHED = new Set(['done', 'removed']);
 const PARKED = new Set(['held', 'rejected']);
 // Owners that act next without the operator: an AI action, or CI (docs/status-json.md).
 const AI_OWNERS = new Set(['orchestrator', 'ci']);
+// Orchestrator items that only close out a done task (docs/status-json.md).
+const CLOSING = new Map([['production-report', 'report pending'], ['source-completion', 'source completion pending']]);
 
 // The label of an operator item type; a type the console does not know keeps its name.
 export const operatorTypeLabel = (type) => TYPE_LABELS.get(type) ?? String(type ?? 'other');
@@ -110,20 +112,22 @@ function placeEventTask(task) {
 }
 
 // Groups for the factory screen: running (with stage), waiting for the operator,
-// waiting on an AI action or CI (with its reason and command), the failed tasks
+// waiting on an AI action or CI (with its reason and command), done tasks whose
+// production report or source completion is pending, the failed tasks
 // the ledger still holds (with why and what to do), queued, parked and the
 // recent finished ones (done, removed, and failed ones the event log alone names), newest first.
 // A task event newer than the status document wins over it: a task the status read
 // has not caught up with is shown from its events, and a task finished since then
 // moves to the finished group.
 export function groupTasks(project, history = [], { finishedLimit = 10, statusAt = project?.generatedAt ?? null } = {}) {
-    const groups = { running: [], waiting: [], ai: [], failed: [], queued: [], parked: [], finished: [] };
+    const groups = { running: [], waiting: [], ai: [], closing: [], failed: [], queued: [], parked: [], finished: [] };
     if (!project?.ok) return groups;
     const statusTime = time(statusAt);
     const summaries = new Map((history ?? []).filter((entry) => entry?.taskId).map((entry) => [entry.taskId, entry]));
     const newer = (entry) => entry && statusTime !== null && time(entry.lastAt) !== null && time(entry.lastAt) > statusTime;
     const finishedList = new Map((Array.isArray(project.finishedTasks) ? project.finishedTasks : []).filter((entry) => entry?.taskId).map((entry) => [entry.taskId, entry]));
     const listed = new Set();
+    const unfinished = new Set((project.tasks ?? []).map((task) => task?.taskId));
     for (const raw of project.tasks ?? []) {
         if (!raw?.taskId) continue;
         listed.add(raw.taskId);
@@ -159,7 +163,8 @@ export function groupTasks(project, history = [], { finishedLimit = 10, statusAt
         groups.waiting.push(row);
     });
     // Every orchestrator item too: one whose task waits on the operator or is
-    // not an AI task (a failed task, say) gets its own row here as well.
+    // not an AI task (a failed task, say) gets its own row here as well. A done
+    // task that only waits for its report is not in progress: it has its own group.
     const aiIds = new Set(groups.ai.map((task) => task.taskId));
     (project.orchestratorItems ?? []).forEach((item, index) => {
         if (!item || typeof item !== 'object') return;
@@ -170,7 +175,9 @@ export function groupTasks(project, history = [], { finishedLimit = 10, statusAt
             const listedTask = [...groups.failed, ...groups.running, ...groups.queued, ...groups.parked, ...groups.waiting].find((task) => task.taskId === row.taskId);
             if (listedTask) Object.assign(row, { title: listedTask.title ?? row.title, status: listedTask.status, stage: listedTask.stage ?? row.stage, createdAt: listedTask.createdAt });
         }
-        groups.ai.push(row);
+        const closing = row.taskId !== null && !unfinished.has(row.taskId) && CLOSING.get(item.type);
+        if (closing) row.label = closing;
+        groups[closing ? 'closing' : 'ai'].push(row);
     });
     groups.finished.sort((a, b) => (time(b.changedAt) ?? -Infinity) - (time(a.changedAt) ?? -Infinity));
     // The limit cuts the event log's history only: a task the status document still

@@ -468,7 +468,8 @@ $reconcilePass = {
                 if (-not $toolInterruptionAt -and ([DateTime]::UtcNow - $activity.ToUniversalTime()).TotalHours -ge $hours) {
                     $reason = "stalled, no activity since $($activity.ToUniversalTime().ToString('o'))"
                     $promptStall = Get-FactoryNestedValue $task.backgroundSession 'promptStall'
-                    if ($promptStall) { $reason += ". $($promptStall.reason)" }
+                    # Factory stops this session below, so nobody can attach to it.
+                    if ($promptStall) { $reason += ". $($promptStall.reason -replace ' Inspect it with claude attach \S+')" }
                     Set-FactoryProperty -Target $task -Name 'status' -Value 'failed'
                     Set-FactoryProperty -Target $task -Name 'error' -Value $reason
                     Set-FactoryProperty -Target $task -Name 'updatedAt' -Value (Get-FactoryUtcTimestamp)

@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useMemo, useState } from 'react';
+import { StrictMode, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Card, SecondaryButton } from './components/base.jsx';
 import GapBanner from './components/GapBanner.jsx';
@@ -6,7 +6,7 @@ import Header from './components/Header.jsx';
 import { pageTitle } from './factories.js';
 import { inboxWaiting } from './inbox-view.js';
 import { useInbox, useLiveConsole } from './live.js';
-import { buildTable, matchRoute, paths } from './routes.js';
+import { buildTable, matchRoute, paths, screenKey } from './routes.js';
 import './styles/app.css';
 
 // Every screen is a module in ./screens exporting `route`; see routes.js.
@@ -53,6 +53,9 @@ function App() {
     const Screen = match?.route.component ?? Unknown;
     const title = pageTitle(match?.route.name, match?.params, live.status?.document);
     useEffect(() => { document.title = title; }, [title]);
+    // A new screen starts at its top, before it scrolls to an anchor of its own.
+    const screen = screenKey(match);
+    useLayoutEffect(() => { window.scrollTo(0, 0); }, [screen]);
     return (
         <div className="flex min-h-screen flex-col bg-app-background">
             <Header connection={live.connection} onHome={() => navigate(paths.overview())} onMetrics={() => navigate(paths.metrics())} metricsActive={match?.route.name.startsWith('metrics') ?? false}

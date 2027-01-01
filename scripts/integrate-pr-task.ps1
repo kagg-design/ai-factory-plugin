@@ -70,9 +70,10 @@ function Save-PrArtifactArchive {
     $start.WorkingDirectory = [string]$context.repositoryRoot
     $start.UseShellExecute = $false; $start.CreateNoWindow = $true
     $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
-    $process = [Diagnostics.Process]::Start($start)
+    $process = $null
     $file = [IO.File]::Create($Path)
     try {
+        $process = [Diagnostics.Process]::Start($start)
         $process.StandardInput.Close()
         $null = $process.StandardError.ReadToEndAsync()
         $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -87,8 +88,10 @@ function Save-PrArtifactArchive {
         if (-not $process.WaitForExit(5000) -or $process.ExitCode -ne 0) { throw 'The download failed.' }
     } finally {
         $file.Dispose()
-        if (-not $process.HasExited) { try { $process.Kill($true) } catch { } }
-        $process.Dispose()
+        if ($process) {
+            if (-not $process.HasExited) { try { $process.Kill($true) } catch { } }
+            $process.Dispose()
+        }
     }
 }
 
@@ -142,7 +145,13 @@ function Get-PrTestResults {
                 Expand-PrTestReports $archive $directory
                 $results += @(Read-FactoryTestResults $directory ([string]$context.repositoryRoot) $Head $Tests 'ci' $Slug.Split('/')[1])
             } catch { $warnings += "Could not read test result artifact '$name' of run $($run.id): $($_.Exception.Message)" }
-            finally { if ($directory) { Remove-Item -LiteralPath $directory -Recurse -Force } }
+            finally {
+                # A scanner can still hold the archive. That must not lose results.
+                if ($directory) {
+                    try { Remove-Item -LiteralPath $directory -Recurse -Force -ErrorAction Stop }
+                    catch { $warnings += "Could not remove the temporary folder '$directory': $($_.Exception.Message)" }
+                }
+            }
         }
     }
     $missing = @($Artifacts | Where-Object { $found -cnotcontains $_ })
@@ -589,7 +598,7 @@ if ((Get-FactoryPublicationMode $null $task) -eq 'pr-only') {
         Assert-PrPull $after $slug $commit $pr.base $pr.branch
         if ($after.number -ne $pr.number -or $after.state -ne 'open') { throw 'PR changed while reading CI.' }
         $evidence = [pscustomobject]@{
-            commit=$commit;mergeCommit=$testMerge;testResults=@();pendingRuns=@();warning=''
+            commit=$commit;mergeCommit=$testMerge;testResults=@();pendingRuns=@();warning='';observedAt=Get-FactoryUtcTimestamp
             jobs=@(Get-FactoryNestedValue $checks 'jobs' @() | ForEach-Object {
                 [pscustomobject]@{
                     name=ConvertTo-FactoryEvidenceText $_.name 200;status=ConvertTo-FactoryEvidenceText $_.status 40

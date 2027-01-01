@@ -5,7 +5,7 @@
 function ConvertTo-FactoryEvidenceText {
     param([AllowNull()][string]$Value, [int]$MaximumLength = 300)
     # Job names, links and errors come from GitHub or from code under test.
-    $text = ((Remove-FactoryAnsiSequences $Value) -replace '[\p{Cc}\p{Cf}]+', ' ').Trim()
+    $text = ((Remove-FactoryAnsiSequences $Value) -replace '(?:[\p{Cc}\p{Cf}]|\uDB40[\uDC00-\uDC7F])+', ' ').Trim()
     if ($text.Length -gt $MaximumLength) { return $text.Substring(0, $MaximumLength - 3) + '...' }
     return $text
 }
@@ -32,6 +32,8 @@ function Test-FactoryTestFileName {
     # A file under tests/ is a test only by its name. Bootstrap files, base
     # classes and data never appear in a JUnit report.
     $name = $Path.Replace('\', '/').Split('/')[-1]
+    # Jest's setup file. PHPUnit's SetupTest.php is a test, so case matters.
+    if ($name -cmatch '^setupTests\.[cm]?[jt]sx?$') { return $false }
     if ($name -match '^test[-_](helpers?|utils?|bootstrap|setup|case)\.\w+$|\.(md|txt|json|ya?ml|xml|dist|neon|csv|html?|sql|lock)$') { return $false }
     return $name -cmatch '^test[-_].+\.\w+$|(^|[-_.])tests?\.\w+$|Tests?\.\w+$|[.-](spec|cy|e2e)\.\w+$|(Spec|Cest|Cept)\.\w+$|\.phpt$' -or
         ($Path -match '(^|/)__tests__/' -and $name -match '\.[cm]?[jt]sx?$')
@@ -70,9 +72,10 @@ function Resolve-FactoryTestResultPath {
     if ($Root -and $path.StartsWith($base, $(if ($IsWindows) { 'OrdinalIgnoreCase' } else { 'Ordinal' }))) {
         $path = $path.Substring($base.Length)
     } elseif ($RepositoryName) {
-        # GitHub runners check out into work/<repository>/<repository>.
+        # GitHub runners check out into work/<repository>/<repository>, hosted
+        # Windows runners into D:\a\<repository>\<repository>.
         $name = [regex]::Escape($RepositoryName)
-        $path = $path -replace "^(.*?/)?(_?work|__w)/$name/$name/", ''
+        $path = $path -replace "^(?:[A-Za-z]:/a|(?:.*?/)?(?:_?work|__w))/$name/$name/", ''
     }
     $parts = @($path.Split('/') | Where-Object { $_ -and $_ -ne '.' })
     for ($start = 0; $start -lt $parts.Count; $start++) {
@@ -159,9 +162,17 @@ function Get-FactoryTestEvidence {
         support = @(if ($reviewed) { Get-FactoryNestedValue $review 'changedTestSupport' @() })
         ciConfig = @(if ($reviewed) { Get-FactoryNestedValue $review 'changedCiConfig' @() })
         unconfirmed = $unconfirmed
-        # Runs that may still upload a configured report.
+        # Runs that could still upload a configured report when CI was read.
         pendingRuns = @(if ($unconfirmed.Count) { Get-FactoryNestedValue $ci 'pendingRuns' @() })
+        observedAt = [string](Get-FactoryNestedValue $ci 'observedAt' (Get-FactoryNestedValue $checks 'observedAt'))
     }
+}
+
+function Get-FactoryPendingRunText {
+    param($Evidence)
+    # A snapshot: the run may have completed since, and nothing reads it again.
+    $when = if ($Evidence.observedAt) { "at $($Evidence.observedAt)" } else { 'when CI was read' }
+    return "CI test results pending: run $($Evidence.pendingRuns -join ', ') was in progress $when."
 }
 
 function Get-FactoryPathSummary {
@@ -173,7 +184,8 @@ function Get-FactoryPathSummary {
 
 function Get-FactoryTestGap {
     param($Evidence)
-    # A handoff sentence, or nothing when every changed test has a result.
+    # Handoff sentences about changed tests without a result or with failures,
+    # pending CI runs and changed CI configuration. Empty when none applies.
     $parts = @()
     foreach ($group in @(
         [pscustomobject]@{ text = 'Test execution unconfirmed'; paths = @($Evidence.unconfirmed) },
@@ -183,7 +195,7 @@ function Get-FactoryTestGap {
         if (-not $group.paths.Count) { continue }
         $parts += "$($group.text) for changed test files: $(Get-FactoryPathSummary $group.paths)."
     }
-    if ($Evidence.pendingRuns.Count) { $parts += "CI test results pending: run $($Evidence.pendingRuns -join ', ') in progress." }
+    if ($Evidence.pendingRuns.Count) { $parts += Get-FactoryPendingRunText $Evidence }
     if ($Evidence.ciConfig.Count) {
         $parts += "CI configuration changed in this diff: $(Get-FactoryPathSummary $Evidence.ciConfig). Job names and test results come from the changed code."
     }

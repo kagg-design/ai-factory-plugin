@@ -49,6 +49,10 @@ export function matchRoute(table, hash) {
     return null;
 }
 
+// Names the screen a match shows: a query change (an anchor, a selected task)
+// stays on the same screen.
+export const screenKey = (match) => JSON.stringify([match?.route.name ?? null, match?.params ?? {}]);
+
 const id = (value) => encodeURIComponent(String(value));
 
 const FROM_MAX = 2000;

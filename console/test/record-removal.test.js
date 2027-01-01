@@ -92,6 +92,19 @@ test('an old copy needs no -Force, and only a plugin checkout copy needs naming'
     assert.deepEqual(removalArgs(sources), [{ projectId: 'old-55667788', folders: [FOLDER, LEGACY], allCopies: true, force: false, includePluginRuntime: true }]);
 }));
 
+test('a record still recorded as active is never removed from the console', async () => {
+    const status = shadowedStatus({ recentCopy: false });
+    status.machine.shadowedProjects[0].recordedActive = true;
+    await withConsole({ sources: fakeSources({ status }) }, async ({ port, sources }) => {
+        const { headers } = await pairBrowser(port);
+        const refused = await remove(port, 'old-55667788', FOLDER, headers, { copies: [FOLDER, LEGACY], force: true, pluginRuntimeFolders: [LEGACY] });
+        assert.equal(refused.status, 409, refused.text);
+        assert.equal(refused.body.error.kind, 'recorded-active');
+        assert.match(refused.body.error.message, /remove it from PowerShell/);
+        assert.deepEqual(removals(sources), []);
+    });
+});
+
 test("the factory command's refusal, such as a live process, is shown and nothing else runs", async () => {
     const refusal = new CliError('factory purge record', { code: 1, stdout: '', stderr: "Refusing 'old-55667788': it has live processes: the scheduler (PID 42). Stop them first.\n" });
     const sources = fakeSources({ removeRecord: () => { throw refusal; } });

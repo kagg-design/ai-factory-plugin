@@ -146,6 +146,10 @@ export function createActions({ readModel, sources, log = () => {} }) {
             if (!folder || folders.includes(null) || body.folder !== folder || !sameList(body.copies ?? [body.folder], folders)) {
                 return refuse(409, 'changed', 'The runtime folders are not the ones shown; read the record again before removing it.', { folder, copies: folders });
             }
+            // Only a check in PowerShell can tell that such a session ended.
+            if (copies.some((copy) => copy.recordedActive)) {
+                return refuse(409, 'recorded-active', 'A task or session of this record is still recorded as active, so the console does not remove it. Check that no session still works on it, then remove it from PowerShell with the command shown, which includes -Force.');
+            }
             // Recent when any copy is: factory purge record checks every copy.
             const recent = copies.filter((copy) => isRecentWrite(copy.stateWrittenAt));
             if (recent.length && body.force !== true) {

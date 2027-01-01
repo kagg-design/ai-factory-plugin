@@ -58,8 +58,8 @@ try {
         Set-FactoryProperty $Task 'launchStartedAt' $old
         foreach ($name in 'startedAt', 'lastActivityAt') { Set-FactoryProperty $Task.backgroundSession $name $old }
     }
-    Assert-WorkerMcp ($expired.task.status -eq 'failed' -and $expired.task.error -match '^stalled, no activity since \S+Z\. Task \S+ has not reached its worker prompt' -and
-        $expired.task.backgroundSession.state -eq 'stopped') "The stall timeout lost its explanation: $($expired.task.error)"
+    Assert-WorkerMcp ($expired.task.status -eq 'failed' -and $expired.task.error -match '^stalled, no activity since \S+Z\. Task \S+ has not reached its worker prompt\. No first turn' -and
+        $expired.task.error -notmatch 'claude attach' -and $expired.task.backgroundSession.state -eq 'stopped') "The stall timeout lost its explanation: $($expired.task.error)"
     # Return the task and the fake session to the live state for the next case.
     Set-McpFixture -State { param($State) $State.tasks = $snapshot.tasks }
     [IO.File]::AppendAllText($env:CLAUDE_FACTORY_TEST_SESSION_REGISTRY_FILE, "respawn`ttest1234`n")
@@ -92,7 +92,7 @@ try {
     $reason = Get-McpStallReason (New-McpStallTask isolated $env:CLAUDE_CONFIG_DIR)
     Assert-WorkerMcp ($reason -match 'has not reached' -and $reason -notmatch 'mcp') "An isolated stall without servers blames MCP: $reason"
     $reason = Get-McpStallReason (New-McpStallTask -Rework (Get-FactoryUtcTimestamp))
-    Assert-WorkerMcp ($reason -match 'repeat the original instructions with /factory rework advice --text "INSTRUCTIONS"' -and
+    Assert-WorkerMcp ($reason -match 'repeat the original instructions with /factory rework advice "INSTRUCTIONS"' -and
         $reason -notmatch 'factory retry') "A stalled rework would lose its instructions: $reason"
 
     # Claude shortens a long project folder name and appends a hash.

@@ -35,6 +35,12 @@ try {
     $timeout = try { Assert-FactoryWorkerMcpIsolation $env:CLAUDE_FACTORY_CLAUDE_COMMAND '2.1.317' -ProbeTimeoutSeconds 1 } catch { $_.Exception.Message }
     Assert-WorkerMcp ($timeout -match 'did not finish within 1 seconds\. No worker was started') "A hung capability probe has no clear failure: $timeout"
     $env:CLAUDE_FACTORY_TEST_HELP = $null
+    # A descendant can hold the pipes after the command itself exited.
+    $held = & {
+        function Invoke-FactoryNativeProcess { [pscustomobject]@{ timedOut = $false; outputCaptureIncomplete = $true; exitCode = 0; output = '  --strict-mcp-config  --mcp-config' } }
+        try { Assert-FactoryWorkerMcpIsolation 'claude' '2.1.317' } catch { $_.Exception.Message }
+    }
+    Assert-WorkerMcp ($held -match 'exited, but another process kept its output open.*No worker was started' -and $held -notmatch 'did not finish') "An incomplete capability probe was misreported or accepted: $held"
 
     $null = Invoke-McpGit $repository rm --quiet .mcp.json
     $null = Invoke-McpGit $repository commit --quiet -m 'No project servers'

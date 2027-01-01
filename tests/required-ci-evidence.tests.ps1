@@ -68,8 +68,9 @@ try {
     Set-GitHubResponse 'actions_runs_91_artifacts' @{ total_count = 0; artifacts = @() }
     Set-EvidenceTask $required
     $saved = Invoke-Observation 'pr-ready'
-    $pending = 'CI test results pending: run 91 in progress'
-    Assert-PrEvidence ($saved.pr.checks.testGap.Contains($pending) -and (Read-FactoryView @('inspect', 'evidence')).Contains("$pending. Read them again with: factory pr evidence")) 'Pending results were not shown.'
+    $pending = "CI test results pending: run 91 was in progress at $($saved.pr.checks.evidence.observedAt)."
+    Assert-PrEvidence ([bool]$saved.pr.checks.evidence.observedAt) 'The observation has no time.'
+    Assert-PrEvidence ($saved.pr.checks.testGap.Contains($pending) -and (Read-FactoryView @('inspect', 'evidence')).Contains("$pending Read them again with: factory pr evidence")) 'Pending results were not shown.'
     $run.status = 'completed'
     Set-GitHubResponse 'actions_runs' @{ total_count = 1; workflow_runs = @($run) }
     Set-GitHubResponse 'actions_runs_91_artifacts' @{ total_count = 1; artifacts = @($artifact) }

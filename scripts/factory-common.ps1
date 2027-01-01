@@ -775,16 +775,35 @@ function Test-FactorySecurityCheckMention {
     # Wider than the claim rule on purpose. A wrapped, piped or quoted run of
     # the native script proves nothing by its exit code, so any row that names
     # the script earns no pass. This can only cost a pass, never hide a failure.
-    return @('command', 'name' | Where-Object {
-        [string](Get-FactoryNestedValue $Row $_) -match 'security-check\.ps1|securityScript'
-    }).Count -gt 0
+    # Only a plain folder name other than scripts, such as tests/, shows that a
+    # row means the repository's own file of that name. A shell joins quoted
+    # pieces (scr""ipts) and Windows drops a trailing dot (scripts.), so compare
+    # the folder as they resolve it. A backslash before a quote is a separator
+    # (C:\p\"scripts") or an escape (scr\"\"ipts), so no reading may name scripts.
+    # An 8.3 short name (SECURI~1.PS1) hides the script, so it earns no pass.
+    foreach ($field in 'command', 'name') {
+        $text = [string](Get-FactoryNestedValue $Row $field)
+        if ($text -match '\bsecurityScript\b') { return $true }
+        foreach ($quote in '["''`]', '\\"|["''`]', '\\?["''`]') {
+            $joined = $text -replace $quote, ''
+            if ($joined -match 'securi~\d') { return $true }
+            foreach ($match in [regex]::Matches($joined, '(?i)(?:(?<parent>[^\\/\s=&(,;|]+)[\\/]+)?security-check\.ps1')) {
+                $parent = $match.Groups['parent'].Value.TrimEnd('.')
+                if ($parent -notmatch '^\w[\w.-]*$' -or $parent -eq 'scripts') { return $true }
+            }
+        }
+    }
+    return $false
 }
 
 function Test-FactorySecurityFailureOpen {
-    param($Record)
+    param($Record, [string]$Scope = '')
 
+    # A clean scan that followed a failure clears it only for the commit it is
+    # bound to. A scan of the base or of a commit before a sync proves nothing.
     return [string](Get-FactoryNestedValue $Record 'status') -ceq 'failed' -or
-        [bool](Get-FactoryNestedValue $Record 'unresolvedFailure' $false)
+        [bool](Get-FactoryNestedValue $Record 'unresolvedFailure' $false) -or
+        ([bool](Get-FactoryNestedValue $Record 'clearedFailure' $false) -and $Scope -notin @('current', 'pending'))
 }
 
 function Get-FactorySecurityOutcome {
@@ -816,7 +835,7 @@ function Get-FactorySecurityOutcome {
         else { 'stale' }
     return [pscustomobject][ordered]@{
         status = $status; reason = [string]$reason; summary = $summary; scope = $scope; commit = $checkedCommit; attempt = $attempt
-        unresolvedFailure = Test-FactorySecurityFailureOpen $record
+        unresolvedFailure = Test-FactorySecurityFailureOpen $record $scope
     }
 }
 
@@ -825,15 +844,26 @@ function Format-FactorySecurityOutcome {
 
     if ($Outcome.scope -eq 'missing') { return 'not recorded (no Factory security check for this task)' }
     $target = if ($Outcome.commit) { "commit $($Outcome.commit.Substring(0, [Math]::Min(8, $Outcome.commit.Length))), attempt $($Outcome.attempt)" }
+    $open = if ($Outcome.unresolvedFailure -and $Outcome.status -ne 'failed') { '; an earlier failed scan is not cleared' }
     switch ($Outcome.scope) {
         'current' { return "$($Outcome.status) - $($Outcome.summary) ($target)" }
         'pending' { return "$($Outcome.status) - $($Outcome.summary) ($target; worker result not accepted yet)" }
-        'stale' { return "stale - the '$($Outcome.status)' result for $target does not cover the current commit and attempt" }
+        'stale' { return "stale - the '$($Outcome.status)' result for $target does not cover the current commit and attempt$open" }
         default {
-            $open = if ($Outcome.unresolvedFailure -and $Outcome.status -ne 'failed') { '; an earlier failed scan is not cleared' }
             return "$($Outcome.status) - $($Outcome.summary) (unbound record: not tied to an exact commit and attempt$open)"
         }
     }
+}
+
+function Get-FactorySecurityFailureText {
+    param([Parameter(Mandatory = $true)]$Outcome)
+
+    # A clean scan bound to another commit, such as the one before an amend or a
+    # sync, asks for a new scan, not for another fix.
+    if ($Outcome.status -ne 'failed' -and $Outcome.scope -eq 'stale') {
+        return 'an earlier failed Factory security check was cleared only for another commit or attempt; the current commit needs a new scan in the clean worktree'
+    }
+    return 'the last Factory security check failed; commit the fix and run it again in the clean worktree'
 }
 
 function Get-FactoryCheckEvidence {
@@ -859,8 +889,8 @@ function Get-FactoryCheckEvidence {
         security = $security
         checks = $checks
         securityClaims = $claims
-        # A failure stays in force until a newer scan of a clean commit replaces
-        # the record. A later commit or attempt makes it stale, not fixed.
+        # A failure stays in force until a newer scan of the delivered commit
+        # replaces the record. A later commit or attempt makes it stale, not fixed.
         securityFailed = $security.unresolvedFailure
         failed = @($checks | Where-Object { & $isFailed $_ }).Count
         workerPassed = $workerPassed
@@ -4019,7 +4049,7 @@ function Get-FactoryDirectApprovalReadiness {
     }
 
     $evidence = Get-FactoryCheckEvidence -Task $Task -Tests @(Get-FactoryNestedValue -Target $workerResult -Name "tests" -Default @())
-    if ($evidence.securityFailed) { $blockers.Add("the last Factory security check failed; commit the fix and run it again in the clean worktree") }
+    if ($evidence.securityFailed) { $blockers.Add((Get-FactorySecurityFailureText $evidence.security)) }
     if ($evidence.failed -gt 0) {
         $blockers.Add("the worker result contains failed checks")
     } elseif ($evidence.passed -eq 0) {

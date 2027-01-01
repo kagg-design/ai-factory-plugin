@@ -9,15 +9,16 @@ export const STATUS_SCHEMA_VERSION = 1;
 // A task ID the console passes to the factory CLI, in the forms Factory
 // stores: a source ID ('9221713007953041') or an adapter name, a colon and the
 // adapter's ID ('local:20260913-153041-6d37f6b0', 'incident:<id>'):
-// enqueue-task.ps1 stores any <adapter>:<id>. The adapter name is 2 to 32
-// lower-case letters, digits and hyphens starting with a letter, so a drive
-// path such as c:foo is never one. It never starts with '-', so PowerShell can
+// enqueue-task.ps1 stores any <adapter>:<id>. The adapter name is 2 to 50
+// lower-case letters, digits and hyphens starting with a letter (the
+// intake limit; it also takes one letter), so a drive path such as c:foo is
+// never one. It never starts with '-', so PowerShell can
 // never read it as a parameter name.
-const TASK_ID = /^(?:[a-z][a-z0-9-]{1,31}:)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const TASK_ID = /^(?:[a-z][a-z0-9-]{1,49}:)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export function isTaskId(value) {
     return typeof value === 'string' && TASK_ID.test(value);
 }
-export const TASK_ID_RULE = 'A task ID is a source ID, or an adapter name of 2 to 32 lower-case letters, digits and hyphens, a colon and its ID (local:20260913-153041-6d37f6b0): it starts with a letter or digit and has only letters, digits, dots, underscores and hyphens after the prefix.';
+export const TASK_ID_RULE = 'A task ID is a source ID, or an adapter name of 2 to 50 lower-case letters, digits and hyphens, a colon and its ID (local:20260913-153041-6d37f6b0): it starts with a letter or digit and has only letters, digits, dots, underscores and hyphens after the prefix.';
 
 // docs/status-json.md, schema version 1.
 export function checkStatusDocument(document) {
@@ -90,15 +91,16 @@ export function projectDataPath(project) {
 
 // Every runtime copy of a record: its own, then each copy of the same ID in a
 // later runtime home (machine.shadowedProjects, any case), with its folder
-// (null when it cannot be named), when its state was written, and whether it
-// lies in a plugin checkout's runtime folder (machine.pluginRuntimeHomes).
+// (null when it cannot be named), when its state was written, whether it lies
+// in a plugin checkout's runtime folder (machine.pluginRuntimeHomes), and
+// whether its ledger still records a task or session as active.
 // `factory purge record` removes them only together, with -AllCopies.
 // Keep in sync with oldRecord in console/ui/src/factories.js.
 export function recordCopies(document, project) {
     const id = String(project?.projectId ?? '').toLowerCase();
     const pluginHomes = (document?.machine?.pluginRuntimeHomes ?? []).map((home) => String(home).replace(/[\\/]+$/, '').toLowerCase());
     const copy = (entry, stateWrittenAt) => ({
-        folder: projectDataPath(entry), stateWrittenAt: stateWrittenAt ?? null,
+        folder: projectDataPath(entry), stateWrittenAt: stateWrittenAt ?? null, recordedActive: entry?.recordedActive === true,
         pluginRuntime: pluginHomes.includes(String(entry?.runtimeHome ?? '').replace(/[\\/]+$/, '').toLowerCase()),
     });
     const shadowed = (document?.machine?.shadowedProjects ?? []).filter((entry) => String(entry?.projectId ?? '').toLowerCase() === id);

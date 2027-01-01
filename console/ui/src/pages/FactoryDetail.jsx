@@ -14,6 +14,7 @@ const GROUPS = [
     { key: 'waiting', title: 'Waiting for you', empty: 'Nothing waits for you.' },
     { key: 'running', title: 'Running', empty: 'No task is running.' },
     { key: 'ai', title: 'In progress: AI action or CI', empty: null },
+    { key: 'closing', title: 'Done: report or source completion pending', empty: null },
     { key: 'failed', title: 'Failed', empty: null },
     { key: 'queued', title: 'Queued', empty: 'No task is queued.' },
     { key: 'parked', title: 'Parked', empty: null },
@@ -35,9 +36,10 @@ function TaskRow({ projectId, task, group, now, open, onToggle, refreshKey, inbo
     const changed = ageSince(task.changedAt, now);
     const badge = group === 'finished' || group === 'failed'
         ? <StatusBadge status={FINISHED_TONE[task.status] ?? 'idle'} label={task.status} />
-        : <StatusBadge status={group === 'waiting' ? 'paused' : group === 'running' || group === 'ai' ? 'running' : 'idle'} label={task.waitsFor?.label ?? task.label ?? task.stage ?? task.status} />;
-    const aiReason = group === 'ai' ? task.action?.reason ?? task.reason ?? task.stateText : null;
-    const command = task.source === 'item' ? task.command : group === 'ai' ? task.action?.command ?? null : null;
+        : <StatusBadge status={group === 'waiting' ? 'paused' : group === 'running' || group === 'ai' ? 'running' : 'idle'} label={task.waitsFor?.label ?? task.label ?? task.stage ?? task.status ?? task.action?.label} />;
+    const isAction = group === 'ai' || group === 'closing';
+    const aiReason = isAction ? task.action?.reason ?? task.reason ?? task.stateText : null;
+    const command = task.source === 'item' ? task.command : isAction ? task.action?.command ?? null : null;
     const failure = group === 'failed' ? failureOf(task) : null;
     return (
         <li data-testid={`task-${group}`}>

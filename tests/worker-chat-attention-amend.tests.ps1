@@ -283,6 +283,7 @@ try {
     Assert-Chat ($amend.oldCommit -eq $originalCommit -and $amend.commit -ne $originalCommit -and $amend.parent -eq $parent -and -not (& git -C $worktree status --porcelain)) 'Amend broke parent, SHA, or clean-tree postconditions.'
     Assert-Chat ($null -eq (Read-FactoryJson $context.statePath).tasks[0].commit) 'Amend wrote a commit into Factory state.'
     Assert-Chat ((Read-FactoryJson $context.statePath).tasks[0].security.status -eq 'failed') 'Amend cleared a failed security check without a new scan.'
+    Assert-Chat ($amend.next -match 'until a clean scan of the amended commit') "Amend did not ask for a new scan: $($amend.next)"
     $invalidated = (Read-FactoryJson $context.statePath).tasks[0].resultInvalidatedAt
     Assert-Chat ([bool]$invalidated) 'Amend did not invalidate earlier result events.'
     $oldPayload = [pscustomobject]@{ taskId = 'chat-task'; status = 'completed'; branch = 'factory-worker/chat-task'; commit = $originalCommit; worktree = $worktree
@@ -358,6 +359,20 @@ try {
     Set-Content -LiteralPath $messageFile -Value 'Synthetic message-only amendment'
     $messageOnly = Invoke-ChatScript 'amend-task-commit.ps1' @('-Repository',$repository,'-TaskId','chat-task','-MessageFile',$messageFile)
     Assert-Chat ($messageOnly.exitCode -eq 0) "Message-only amend failed: $($messageOnly.output)"
+    Assert-Chat (($messageOnly.stdout | ConvertFrom-Json).next -ceq 'Emit a fresh FACTORY_RESULT using this final HEAD.') 'Amend asked for a scan without an open failure.'
+    # A failure that a clean scan cleared on the old commit is open again on the
+    # amended one: it needs a new scan, not another fix.
+    $task = New-ChatWaitingTask; $task.status = 'running'
+    $scanned = (& git -C $worktree rev-parse HEAD).Trim()
+    Set-FactoryProperty $task 'security' ([pscustomobject]@{ status = 'passed'; summary = 'Summary: clean'; exitCode = 0; commit = $scanned; attempt = 1; clearedFailure = $true })
+    Save-ChatTask $task
+    Set-Content -LiteralPath $messageFile -Value 'Second message-only amendment'
+    $cleared = Invoke-ChatScript 'amend-task-commit.ps1' @('-Repository',$repository,'-TaskId','chat-task','-MessageFile',$messageFile)
+    Assert-Chat ($cleared.exitCode -eq 0 -and ($cleared.stdout | ConvertFrom-Json).next -match 'until a clean scan of the amended commit') "Amend after a cleared failure did not ask for a scan: $($cleared.output)"
+    $kept = (Read-FactoryJson $context.statePath).tasks[0]
+    $kept.commit = (& git -C $worktree rev-parse HEAD).Trim()
+    $outcome = Get-FactorySecurityOutcome $kept
+    Assert-Chat ($outcome.unresolvedFailure -and (Get-FactorySecurityFailureText $outcome) -match 'needs a new scan' -and (Get-FactorySecurityFailureText $outcome) -notmatch 'commit the fix') 'A failure cleared before the amend did not stay open, or asked for a fix.'
     $task = New-ChatWaitingTask; $task.status = 'running'; Save-ChatTask $task
     $completed = [pscustomobject]@{ taskId = $task.id; status = 'completed'; branch = $task.branch; worktree = $worktree; commit = (& git -C $worktree rev-parse HEAD).Trim(); tests = @(); notes = 'Synthetic completion'; blockingReason = '' }
     $null = Publish-FactoryWorkerEvent -Context $context -Task $task -SessionId $sessionId -Worktree $worktree -Message ("FACTORY_RESULT`n" + ($completed | ConvertTo-Json -EscapeHandling EscapeHtml -Depth 10))
@@ -456,7 +471,7 @@ try {
     Assert-Chat ($health.alive -and $health.needsAction -and $health.staleClaim -and $health.reason.Contains('factory restart')) 'A live consumer masked a stale delivered claim.'
     $status = Invoke-FactoryNativeProcess -Command pwsh -Arguments @('-NoProfile','-File',(Join-Path $PluginRoot 'factory.ps1'),'status','-Repository',$repository,'-NoReconcile')
     Assert-Chat ($status.stdout.Contains('ORCHESTRATOR ATTENTION') -and $status.stdout.Contains('factory restart')) 'Status omitted stale-claim recovery with a live consumer.'
-    $doctor = (Invoke-ChatScript 'factory-doctor.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude)).stdout | ConvertFrom-Json -DateKind String
+    $doctor = (Invoke-ChatScript 'factory-doctor.ps1' @('-Repository',$repository,'-ClaudeCommand',$fakeClaude,'-CodexCommand',$fakeCodex)).stdout | ConvertFrom-Json -DateKind String
     $consumerCheck = @($doctor.checks | Where-Object name -eq 'claudeAttentionConsumer')[0]
     Assert-Chat (-not $consumerCheck.passed -and $consumerCheck.detail.Contains('factory restart')) 'Doctor reported a stale delivered claim as healthy.'
     $staleConsumer = (Read-FactoryJson $context.attentionPath).claudeConsumer

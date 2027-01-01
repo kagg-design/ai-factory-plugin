@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { LaunchBar, LaunchControls, useLaunchers } from '../components/LaunchControls.jsx';
 import { Card, NavBadge, SecondaryButton, Stat, StatusBadge } from '../components/base.jsx';
 import GapBanner, { EventReadBanner } from '../components/GapBanner.jsx';
-import { factorySubtitle, factoryTitle, isLocalPage, orphanNotice, orphanReasonText, overview, pluginRuntimeConfirmation, removalConfirmation, taskEntry } from '../factories.js';
+import { factorySubtitle, factoryTitle, isLocalPage, orphanNotice, orphanReasonText, overview, pluginRuntimeConfirmation, recordedActiveNote, removalConfirmation, taskEntry } from '../factories.js';
 import { postJson, useNow, usePairing } from '../live.js';
 import { paths } from '../routes.js';
 import { ageSince, aiWaiting, eventLabel, localDateTime, operatorWaiting, schedulerView } from '../tasks.js';
@@ -57,7 +57,8 @@ export function OrphanedRecord({ project, status }) {
 // One old record: what it is, where it lives, and how to remove it: the
 // PowerShell command, and on this computer's paired page a Remove button whose
 // confirmation names the exact folder, with a second one naming each folder in
-// a plugin checkout's runtime folder. factory purge record checks it again.
+// a plugin checkout's runtime folder. A record with a task or session still
+// recorded as active has no button. factory purge record checks it again.
 function HiddenRecord({ record, canRemove }) {
     const [state, setState] = useState({ sending: false, error: null, done: false });
     async function removeRecord() {
@@ -74,6 +75,7 @@ function HiddenRecord({ record, canRemove }) {
             setState({ sending: false, error: failure.message, done: false });
         }
     }
+    const powershellOnly = recordedActiveNote(record);
     const recent = (folder) => record.recentCopies.some((copy) => copy.folder === folder);
     const written = record.stateWrittenAt && `${localDateTime(record.stateWrittenAt)}${recent(record.folder) ? ' (within 7 days: it may still be a live factory, so removal needs -Force)' : ''}`;
     const marks = (folder) => `${record.pluginRuntimeFolders.includes(folder) ? ' (in a plugin checkout)' : ''}${recent(folder) ? ' (written within 7 days)' : ''}`;
@@ -89,7 +91,8 @@ function HiddenRecord({ record, canRemove }) {
                 ))}
             </dl>
             <p>Remove it in PowerShell (the first command only previews): <code className="block break-all font-mono text-foreground">{record.preview}</code><code className="block break-all font-mono text-foreground">{record.command}</code></p>
-            {canRemove && !state.done && <SecondaryButton onClick={removeRecord} disabled={state.sending || record.copies.includes(null)} data-testid="remove-record">{state.sending ? 'Removing...' : 'Remove'}</SecondaryButton>}
+            {powershellOnly && <p data-testid="remove-record-powershell">{powershellOnly}</p>}
+            {canRemove && !powershellOnly && !state.done && <SecondaryButton onClick={removeRecord} disabled={state.sending || record.copies.includes(null)} data-testid="remove-record">{state.sending ? 'Removing...' : 'Remove'}</SecondaryButton>}
             {state.done && <p className="text-success">Removed; the overview updates with the next status read.</p>}
             {state.error && <p className="text-danger" data-testid="remove-record-error">{state.error}</p>}
         </li>
@@ -108,6 +111,7 @@ function HiddenRecords({ records }) {
             <summary className="cursor-pointer select-none">
                 {count === 1 ? 'One old factory record' : `${count} old factory records`} without a repository {count === 1 ? 'is' : 'are'} not shown.
             </summary>
+            {!canRemove && <p className="mt-1.5" data-testid="hidden-records-powershell">This page has no Remove button: from here, removal runs only in PowerShell. The button is only on this computer's own page, once it is paired.</p>}
             <ul className="mt-1.5 space-y-1.5" data-testid="hidden-record-list">
                 {records.map((record) => <HiddenRecord key={record.projectId} record={record} canRemove={canRemove} />)}
             </ul>

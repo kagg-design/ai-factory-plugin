@@ -1618,8 +1618,16 @@ is first renamed to a hidden `.removing-<id>-<stamp>` folder, which fails while
 a file in it is open; if deleting it then stops halfway, the next confirmed
 `factory purge record` run finishes it, after its own record was checked and
 removed and only under the state lock of the leftover's record (a leftover
-whose lock another command holds is skipped and named). A task that is
-starting, planning or running refuses the removal as well.
+whose lock another command holds is skipped and named). Another record's
+leftover in a plugin checkout's `runtime\` folder needs `-IncludePluginRuntime`,
+and a run with `-ExpectedFolder` finishes only its own record's leftovers; the
+others are named.
+
+A task recorded as active (the statuses that refuse a runtime move, such as
+running or awaiting-input) or with an active recorded session refuses the
+removal as well. Nothing updates an abandoned record, so when no live process
+is found and the state is older than 7 days, `-Force` overrides it: check first
+that no session still works on that task. A more recent state is refused.
 
 When the same project ID has a folder in more than one runtime home, removing
 one would bring the next back as the record, so the command names every copy

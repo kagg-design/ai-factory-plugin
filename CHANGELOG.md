@@ -109,10 +109,10 @@
   evidence, direct approval and Asana DONE comments. A skipped check displays
   `skipped` with its reason even when a worker reports it as passed, and a
   worker's row for that check no longer counts as a passed check. A failed
-  worker row or a failed last scan blocks direct approval; only a scan of a
-  clean commit clears a failed one. Low-risk production
-  reports include the recorded result. Results are
-  tied to the exact commit and attempt; stale and older unbound records are
+  worker row or a failed last scan blocks direct approval, and a failed last
+  scan stops sync finalize; only a clean scan of the delivered commit clears a
+  failed one. Low-risk production reports include the recorded result. Results
+  are tied to the exact commit and attempt; stale and older unbound records are
   labelled. `security-check.ps1 -Json` prints the outcome; the default output
   and exit codes are unchanged. The Google worker now reports both skip cases.
 
@@ -134,9 +134,9 @@
   `publication.testResultArtifacts` confirm individual files. Evidence is bound
   to the reviewed commit, and a required job on a test merge counts only when
   that merge contains the reviewed head. Worker and reviewer instructions
-  describe tests as deferred until the PR exists. The summary also says when the
-  reviewed diff changes the CI configuration itself. Merge gates of managed PRs are
-  unchanged. Setup: `docs/dev/PROJECT-CONFIG.md`.
+  describe tests as deferred until the PR exists. The summary also says when
+  the reviewed diff changes the CI configuration itself. Merge gates of managed
+  PRs are unchanged. Setup: `docs/dev/PROJECT-CONFIG.md`.
 
 - Allow an explicit `factory incident retry ID` after a dirty checkout or a
   different branch blocked installation before integration began. On clean
@@ -156,12 +156,16 @@
   record with copies in several runtime homes needs `-AllCopies`, a copy
   written within 7 days needs `-Force` whatever its orphan reason, a copy in a
   plugin checkout's `runtime/` folder needs `-IncludePluginRuntime`, and a
-  starting, planning or running task refuses it; `-ExpectedFolder` names every
-  folder that goes. The console's overview offers the same removal on this
-  computer's page, with a second confirmation for a plugin checkout copy.
-  `factory status --json` lists `machine.pluginRuntimeHomes` and each shadowed
-  copy's `orphanReason` and `stateWrittenAt`. The console accepts a task ID
-  with any adapter prefix the factory stores. `factory status --json` entries name their configured repo as
+  task recorded as active refuses it unless no live process is found, the
+  state is older than 7 days and `-Force` is given; `-ExpectedFolder` names
+  every folder that goes and limits the run to its own record's leftovers. The
+  console's overview offers the same removal on this computer's page, with a
+  second confirmation for a plugin checkout copy; for a record still recorded
+  as active it shows the PowerShell command with `-Force` instead.
+  `factory status --json` lists `machine.pluginRuntimeHomes`, each shadowed
+  copy's `orphanReason` and `stateWrittenAt`, and `recordedActive` of old
+  records. The console accepts a task ID with any adapter prefix the factory
+  stores. `factory status --json` entries name their configured repo as
   `configRepo`, and list the newest finished tasks (ledger and completed
   archive, read from its tail) as `finishedTasks`, so the console names
   finished tasks the event log mentions.

@@ -406,7 +406,7 @@ All routes answer JSON with `Cache-Control: no-store`. Errors have the form
 | `POST /api/factories/<projectId>/questions/<recordId>/answer` | Answers an open record; see [Inbox](#inbox). Paired page only. |
 | `POST /api/factories/<projectId>/tasks/<taskId>/decision` | GO or reject for a task waiting for GO or MY CALL. Paired page only. |
 | `GET /api/factories/<projectId>/tasks/<taskId>/details` | `{ version, details, error }` with `state`, `reason`, `branch`, `commit`, `worktree`, `review`, `reviewSummary` and `reviewFailed` from `factory inspect -NoReconcile`, read once per status of the task; 404 for a task the factory does not know. |
-| `POST /api/factories/<projectId>/remove-record` | `{ folder, copies?, force?, pluginRuntimeFolders? }`: runs `factory purge record <projectId> -ExpectedFolder <folder>... [-AllCopies] [-Force] [-IncludePluginRuntime] -Yes --json`, one `-ExpectedFolder` per folder, for an old factory record (`orphaned: true`) after reading the status again. `folder` must be its runtime folder and `copies` every folder of its ID (its own, then each copy in `machine.shadowedProjects`) exactly as the overview showed them; with more than one the command runs with `-AllCopies` (409 `changed` otherwise, 409 `not-orphaned` for any other factory). When any copy was written within 7 days (its `stateWrittenAt`, whatever the orphan reason) it needs `force: true`, sent only after the confirmation showed that warning (409 `recent`), and runs with `-Force`. Every copy in a home of `machine.pluginRuntimeHomes` must be named in `pluginRuntimeFolders`, sent only after a second confirmation named those folders (409 `plugin-runtime`), and runs with `-IncludePluginRuntime`. The command itself refuses a record with a live process or a folder set that changed (409 `cli`). Paired page on this computer only: 403 `local-only` for the phone. |
+| `POST /api/factories/<projectId>/remove-record` | `{ folder, copies?, force?, pluginRuntimeFolders? }`: runs `factory purge record <projectId> -ExpectedFolder <folder>... [-AllCopies] [-Force] [-IncludePluginRuntime] -Yes --json`, one `-ExpectedFolder` per folder, for an old factory record (`orphaned: true`) after reading the status again. `folder` must be its runtime folder and `copies` every folder of its ID (its own, then each copy in `machine.shadowedProjects`) exactly as the overview showed them; with more than one the command runs with `-AllCopies` (409 `changed` otherwise, 409 `not-orphaned` for any other factory). When any copy was written within 7 days (its `stateWrittenAt`, whatever the orphan reason) it needs `force: true`, sent only after the confirmation showed that warning (409 `recent`), and runs with `-Force`. Every copy in a home of `machine.pluginRuntimeHomes` must be named in `pluginRuntimeFolders`, sent only after a second confirmation named those folders (409 `plugin-runtime`), and runs with `-IncludePluginRuntime`. A record with a task or session still recorded as active (`recordedActive` of the entry or a copy) is removed only from PowerShell (409 `recorded-active`). The command itself refuses a record with a live process or a folder set that changed (409 `cli`). Paired page on this computer only: 403 `local-only` for the phone. |
 | `POST /api/console/pairing` | Used by `factory console pair`: `{ code, expiresAt, ttlSeconds, url }`. Needs the `X-Console-Token` header from `console.json` and refuses a request with `Origin` or `Sec-Fetch-Site`. |
 | `POST /api/console/pair` | `{ code }` from the console page: sets the paired cookie and returns `{ paired, writeToken, instanceId }`, the only answer that carries the write token; 403 `pairing` for a used, expired, replaced or unknown code. |
 | `POST /api/console/session` | `{ paired, instanceId }` when the paired cookie and its `X-Console-Write-Token` still pair the page; 401 `unpaired` or 403 `token` otherwise. Never returns the token. |
@@ -741,11 +741,16 @@ the header, and is set before the first paint.
   that time and why it may still be a live factory (`-Force`); a copy in a
   plugin checkout's `runtime/` folder gets a second confirmation naming that
   folder (`-IncludePluginRuntime`); the console runs the same command through
-  `POST /api/factories/<projectId>/remove-record`. The phone never gets it.
+  `POST /api/factories/<projectId>/remove-record`. A record with a task or
+  session still recorded as active has no button: it says to remove it from
+  PowerShell, with `-Force` in the command shown. The phone never gets it; a
+  page without the button says that removal runs only in PowerShell from there.
 - **Factory screen** (`#/factory/<projectId>`): status, freshness, the event
   log read state and the tasks in groups: waiting for you (with what each
   waits on), running (with stage), in progress with an AI action or CI (with
-  its reason and command), failed, queued, parked (`held`, `rejected`) and the
+  its reason and command), done tasks whose production report or source
+  completion is pending (not in progress, so neither "AI or CI" nor
+  "Unfinished" counts them), failed, queued, parked (`held`, `rejected`) and the
   recently finished tasks (done, removed, and failed ones only the event log
   names), newest first. A task whose owner is the operator
   waits for you, one whose owner is `orchestrator` or `ci` is an AI action

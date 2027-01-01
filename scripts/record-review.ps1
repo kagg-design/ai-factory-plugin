@@ -109,7 +109,7 @@ try {
         }
         $evidence = Get-FactoryCheckEvidence -Task $task -Tests @(Get-FactoryNestedValue -Target $task.workerResult -Name "tests" -Default @())
         if ($evidence.securityFailed) {
-            throw "Direct approval refuses a failed Factory security check. Commit the fix and run the check again in the clean worktree."
+            throw "Direct approval refuses a failed Factory security check: $(Get-FactorySecurityFailureText $evidence.security)."
         }
         if ($evidence.failed -gt 0) {
             throw "Direct approval refuses a worker result with failed tests."

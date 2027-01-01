@@ -82,7 +82,8 @@ record. To remove one, use `factory purge record <projectId>` (README, "Safe
 cleanup"): it previews first, refuses a record with a live process, needs
 `-AllCopies` when `machine.shadowedProjects` lists a copy of the same ID,
 `-Force` when any copy's state was written within the last 7 days (whatever its
-`orphanReason`: a repository on an unplugged drive reads as missing), and
+`orphanReason`: a repository on an unplugged drive reads as missing) or, once it
+is older, when any copy has `recordedActive: true`, and
 `-IncludePluginRuntime` for a copy in a home that `machine.pluginRuntimeHomes`
 lists.
 
@@ -109,7 +110,7 @@ ignore fields they do not know.
 | `pluginVersion` | string or null | Version from `MANIFEST.json`. |
 | `runtimeHomes` | array of strings | Runtime homes that were searched. |
 | `pluginRuntimeHomes` | array of strings | The runtime homes that lie in a plugin checkout (its `runtime/` folder), which the plugin repository protects. |
-| `shadowedProjects` | array | `projectId`, `runtimeHome` and `shadowedBy` (the home that won) of each duplicate project key, with `orphanReason` (`repository-unknown`, `repository-missing` or `null`, also when it cannot be read) and `stateWrittenAt` (UTC ISO 8601, `null` without a `state.json`) of that copy. |
+| `shadowedProjects` | array | `projectId`, `runtimeHome` and `shadowedBy` (the home that won) of each duplicate project key, with `orphanReason` (`repository-unknown`, `repository-missing` or `null`, also when it cannot be read) and `stateWrittenAt` (UTC ISO 8601, `null` without a `state.json`) of that copy, and its `recordedActive` as in the project entry (`null` when it cannot be read). |
 | `projectCount` | integer | Number of project entries, including errors. |
 | `errorCount` | integer | Entries with `ok: false`. |
 | `orphanedCount` | integer | Entries with `orphaned: true`. They are also counted in the other machine fields. |
@@ -125,8 +126,9 @@ Every entry has `projectId` (the runtime directory name), `name`, `title`
 empty, missing or unreadable),
 `orphaned` (boolean), `orphanReason` (`repository-unknown`,
 `repository-missing` or null; see [Old factory records](#old-factory-records)),
-`ok` and `error`. When `ok` is `false`, `error.message` explains the failure and
-no other fields are present.
+`recordedActive` (for an orphaned entry, whether its ledger still records a task
+or session as active; otherwise null), `ok` and `error`. When `ok` is `false`,
+`error.message` explains the failure and no other fields are present.
 A readable project also has these fields:
 
 | Field | Type | Meaning |

@@ -234,6 +234,15 @@ public static class StatusRuntime {
     # A removal checks every copy: an unreadable one has no orphan reason, but its write time shows.
     Assert-Json ($null -eq $shadow[0].orphanReason -and $shadow[0].stateWrittenAt -and $null -ne $shadow[0].PSObject.Properties['orphanReason']) "shadowed copy details: $($shadow[0] | ConvertTo-Json -Compress)"
     Assert-Json ((@($document.machine.pluginRuntimeHomes) -join '|') -ieq $legacy) "plugin runtime homes $(@($document.machine.pluginRuntimeHomes) -join '|')."
+    # A home nested below a checkout's runtime folder is protected as well.
+    . (Join-Path $PluginRoot 'scripts\factory-status-json.ps1')
+    $otherCheckout = Join-Path $fixtureRoot 'other-checkout'
+    New-Item -ItemType Directory -Path $otherCheckout -Force | Out-Null
+    foreach ($name in @('factory.ps1', 'MANIFEST.json')) { [IO.File]::WriteAllText((Join-Path $otherCheckout $name), '') }
+    foreach ($case in @(@((Join-Path $legacy 'nested\home'), $true), @((Join-Path $otherCheckout 'runtime'), $true), @((Join-Path $otherCheckout 'runtime\a\b\'), $true),
+        @((Join-Path $otherCheckout 'data'), $false), @($runtime, $false), @((Join-Path $runtime 'nested'), $false))) {
+        Assert-Json ((Test-FactoryStatusPluginRuntimeHome -RuntimeHome $case[0] -PluginRoot $plugin) -eq $case[1]) "plugin runtime home $($case[0]) is not $($case[1])."
+    }
     Assert-Json ((Get-Project $document 'legacy-0c0d0e0f').ok -and (Get-Project $document 'legacy-0c0d0e0f').runtimeHome -ieq $legacy) 'legacy home was not scanned.'
     Assert-Json ($document.machine.projectCount -eq 12 -and $document.machine.errorCount -eq 5 -and $document.machine.runningCount -eq 2 -and $document.machine.idleCount -eq 5 -and $document.machine.orphanedCount -eq 3) "wrong machine counts $($document.machine | ConvertTo-Json -Compress)."
     Assert-Json ((Get-Project $document 'broken-0badf00d').error.message -match 'JSON') 'corrupt project was not reported.'
