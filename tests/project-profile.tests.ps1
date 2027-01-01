@@ -51,7 +51,62 @@ try {
     $interactivePlan = & (Join-Path $PluginRoot 'factory.ps1') init --mode pr-only --ci-only --dry-run -Repository $repo
     Assert-Profile ($LASTEXITCODE -eq 0 -and $interactivePlan -match 'Plan: wordpress .*pr-only .*verification: ci') 'In-process setup lost CLI flags.'
     Assert-Profile ($plan -match 'wordpress' -and $plan -match 'composer test' -and $plan -match 'pull_request: True' -and $plan -match 'origin/main' -and $plan -match 'local') $plan
+    # Setup states who reviews, what leaves the project and what opens the PR.
+    Assert-Profile ($plan -match 'Review: in-session review' -and $plan -match 'nothing goes to a separate reviewer' -and
+        $plan -match 'It never selects a reviewer' -and $plan -match '--reviewer claude\|codex\|google') $plan
+    $reviewed = Invoke-ProfileScript factory.ps1 @('init','--dry-run','--mode','pr-only','--ci-only','--reviewer','claude','--reviewer-model','fixture-review')
+    Assert-Profile ($reviewed -match 'Review: independent review by claude/fixture-review' -and $reviewed -match 'full diff go to the provider configured for the Claude CLI' -and
+        $reviewed -match 'opens the PR without a chat instruction\. Only the team merges' -and $reviewed -match 'No model was called') $reviewed
+    $initScript = Join-Path $PluginRoot 'scripts/init-project.ps1'
+    $cloud = & $initScript -Repository $repo -Options @('--dry-run','--reviewer','google','--reviewer-model','gemini-4-carbon','--google-project','fixture-project') | Out-String
+    Assert-Profile ($cloud -match 'google/gemini-4-carbon' -and $cloud -match 'Vertex AI in project fixture-project' -and $cloud -match 'No PR and no push') $cloud
+    foreach ($bad in @(
+        @('--reviewer','claude'), @('--reviewer-model','fixture-review'), @('--reviewer','claude','--reviewer-model','inherit'),
+        @('--reviewer','other','--reviewer-model','fixture-review'), @('--reviewer','none','--reviewer-model','fixture-review'),
+        @('--reviewer','google','--reviewer-model','gemini-4-carbon'), @('--reviewer','codex','--reviewer-model','m','--google-project','fixture-project')
+    )) {
+        foreach ($final in @('--dry-run','--yes')) {
+            $refused = $false
+            try { $null = & $initScript -Repository $repo -Options ($bad + $final) } catch { $refused = $_.Exception.Message -match 'reviewer|googleCloud' }
+            Assert-Profile $refused "Setup accepted $bad $final."
+        }
+    }
     Assert-Profile (-not (Test-Path $env:CLAUDE_FACTORY_HOME)) 'Preview wrote private files.'
+    # Setup asks only in a real console. A hidden one with scripted answers shows both choices.
+    $console = Join-Path $temp 'console.ps1'
+    [IO.File]::WriteAllText($console, @'
+param($Init,$Repo,$Answers,$Log)
+$global:answers = [Collections.Generic.Queue[string]]::new([string[]]$Answers.Split('/'))
+$global:prompts = [Collections.Generic.List[string]]::new()
+function global:Read-Host { param($Prompt) $global:prompts.Add($Prompt); return $global:answers.Dequeue() }
+$text = & { try { & $Init -Repository $Repo -Options @('--mode','pr-only','--ci-only') } catch { "FAILED $_" } } *>&1 | Out-String
+[IO.File]::WriteAllText($Log, ($global:prompts -join "`n") + "`n" + $text)
+'@)
+    $privateHome = $env:CLAUDE_FACTORY_HOME
+    foreach ($case in @(
+        @{ name='declined'; answers='///y'; runtime=''; model=''; text='Review: in-session review' },
+        @{ name='chosen'; answers='//codex/fixture-review/y'; runtime='codex'; model='fixture-review'; text='full diff go to OpenAI' },
+        @{ name='partial'; answers='//codex//y'; runtime=$null; model=$null; text='FAILED Set both reviewer' },
+        @{ name='unknown'; answers='//other'; runtime=$null; model=$null; text="FAILED Unknown reviewer 'other'" }
+    )) {
+        $env:CLAUDE_FACTORY_HOME = Join-Path $temp "private-$($case.name)"
+        $log = Join-Path $temp "$($case.name).log"
+        $setup = Start-Process (Join-Path $PSHOME 'pwsh.exe') -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile','-File',$console,$initScript,$repo,$case.answers,$log)
+        try {
+            if (-not $setup.WaitForExit(60000)) {
+                $setup.Kill($true)
+                throw "Interactive setup '$($case.name)' did not finish within 60 seconds."
+            }
+        } finally { $setup.Dispose() }
+        Assert-Profile (Test-Path -LiteralPath $log) "Interactive setup '$($case.name)' ended without output."
+        $text = [IO.File]::ReadAllText($log)
+        Assert-Profile ($text -match 'Independent reviewer none / claude / codex / google \[none\]' -and $text -match 'full diff of each new task' -and $text.Contains($case.text)) $text
+        $saved = @(Get-ChildItem -LiteralPath $temp -Directory -Filter "private-$($case.name)" | Get-ChildItem -Recurse -Filter config.json)
+        if ($null -eq $case.runtime) { Assert-Profile (-not $saved.Count) 'An invalid reviewer answer saved settings.'; continue }
+        $role = (Read-FactoryJson $saved[0].FullName).reviewer
+        Assert-Profile ($role.runtime -ceq $case.runtime -and $role.model -ceq $case.model) "Setup saved the wrong reviewer after '$($case.name)'."
+    }
+    $env:CLAUDE_FACTORY_HOME = $privateHome
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','direct','--yes') -Refuse
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','direct','--check','composer install','--yes') -Refuse
     $installPlan = Invoke-ProfileScript factory.ps1 @('init','--mode','pr-only','--ci-only','--install','--dry-run')
@@ -63,14 +118,38 @@ try {
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','local','--install','--install-scripts','--yes') -Refuse
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','pr-only','--ci-only','--install','--check','composer test','--yes') -Refuse
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','local','--ci-only','--install','--yes') -Refuse
+    # Every bad flag stops setup before it reads the project.
+    foreach ($bad in @(
+        @('--mode','direct'), @('--check','composer install'), @('--ci-only'), @('--mode','pr-only','--ci-only','--check','composer test'),
+        @('--install-scripts'), @('--mode','pr-merge','--install','--install-scripts'), @('--reviewer','claude')
+    )) {
+        $output = [Collections.Generic.List[string]]::new()
+        $refused = $false
+        try { & $initScript -Repository $repo -Options ($bad + '--dry-run') | ForEach-Object { $output.Add([string]$_) } } catch { $refused = $true }
+        Assert-Profile ($refused -and -not $output.Count) "Setup read the project before it refused ${bad}: $output"
+    }
+    $merge = & $initScript -Repository $repo -Options @('--mode','pr-merge','--ci-only','--install','--install-scripts','--dry-run') | Out-String
+    Assert-Profile ($merge -match '\| pr \| verification: ci' -and $merge -match 'plugins: on' -and $merge -match 'pre-push' -and $merge -match 'Review: in-session review') $merge
     $null = Invoke-ProfileScript factory.ps1 @('init','--mode','pr-only','--ci-only','--yes')
     $context = Invoke-ProfileScript scripts/project-context.ps1 @('-Initialize') | ConvertFrom-Json -DateKind String
     $text = [IO.File]::ReadAllText($context.configPath)
     $config = Read-FactoryJson $context.configPath
     Assert-Profile ($config.projectProfile.verification -eq 'ci' -and $config.projectProfile.dependencies -eq 'none' -and $config.publication.mode -eq 'pr-only' -and $config.developmentBranch -ceq 'main') $text
+    Assert-Profile (-not $config.reviewer.runtime -and -not $config.reviewer.model) 'Unattended setup enrolled a reviewer.'
     Assert-Profile (-not $config.preview.enabled -and -not $config.ide.phpstormWorktreeProject -and -not $config.copyIgnoredFiles.Count) 'Legacy setup leaked into CI.'
-    $null = Invoke-ProfileScript factory.ps1 @('init','--mode','direct','--yes')
+    $repeated = Invoke-ProfileScript factory.ps1 @('init','--mode','direct','--reviewer','claude','--reviewer-model','fixture-review','--yes')
+    Assert-Profile ($repeated -match 'Review: in-session review' -and $repeated -match 'factory config edit and set reviewer\.runtime' -and
+        $repeated -match 'Ignored for an existing project: --reviewer, --reviewer-model\.' -and $repeated -match 'automatic review stops with a review failure') $repeated
+    $ignored = Invoke-ProfileScript factory.ps1 @('init','--reviewer','other','--google-project','fixture-project')
+    Assert-Profile ($ignored -match 'Ignored for an existing project: --reviewer, --google-project\.') $ignored
     Assert-Profile ([IO.File]::ReadAllText($context.configPath) -ceq $text) 'Repeat init overwrote existing config.'
+    # A bad delivery mode is named as such, not as a reviewer problem.
+    $config.publication.mode = 'other'
+    Write-FactoryJsonAtomic $context.configPath $config
+    $broken = Invoke-ProfileScript factory.ps1 @('init')
+    Assert-Profile ($broken -match 'Review: in-session review' -and $broken -match "After review: the delivery mode is invalid\. Unsupported factory publication mode 'other'") $broken
+    [IO.File]::WriteAllText($context.configPath, $text)
+    $config = Read-FactoryJson $context.configPath
     $null = Sync-FactoryWorktreeDependencies $repo -Config $config -Invoker { throw 'CI invoked installer.' }
     Assert-Profile (-not (Invoke-ProfileGit $repo @('status','--porcelain'))) 'Setup changed tracked project.'
 

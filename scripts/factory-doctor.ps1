@@ -263,7 +263,9 @@ if ($workerRuntime -eq 'google') {
     } catch { Add-DoctorCheck -Name 'googleWorker' -Passed $false -Detail $_.Exception.Message }
 }
 try {
-    $reviewer = Get-FactoryReviewerSelection $config
+    $route = Get-FactoryReviewRoute $config
+    $reviewer = $route.reviewer
+    $afterReview = $route.publication.Substring(0,1).ToUpperInvariant() + $route.publication.Substring(1)
     if ($reviewer) {
         $client = switch ($reviewer.runtime) {
             'google' { 'gcloud' }
@@ -272,13 +274,16 @@ try {
         }
         $isClaude = $reviewer.runtime -eq 'claude'
         $available = $isClaude -or $null -ne (Get-Command $client -ErrorAction SilentlyContinue)
-        Add-DoctorCheck -Name 'reviewer' -NeedsClaude:$isClaude -Passed $available -Detail "$($reviewer.runtime)/$($reviewer.model) via $client (local client check only)"
+        Add-DoctorCheck -Name 'reviewer' -NeedsClaude:$isClaude -Passed $available -Detail "$($reviewer.runtime)/$($reviewer.model) via $client. Local client $(if ($available) { 'found' } else { 'missing' }), provider access and model not verified. $afterReview"
+    } else {
+        Add-DoctorCheck -Name 'reviewer' -Passed $true -Severity 'info' -Detail "$($route.who) $afterReview To add a reviewer, set reviewer.runtime and reviewer.model with factory config edit."
     }
 } catch { Add-DoctorCheck -Name 'reviewer' -Passed $false -Detail $_.Exception.Message }
-$publicationReadiness = Get-FactoryPublicationReadiness -Config $config -State $state -RepositoryRoot ([string]$context.repositoryRoot)
+$delivery = try { Get-FactoryPublicationMode $config } catch { '' }
+$publicationReadiness = try { Get-FactoryPublicationReadiness -Config $config -State $state -RepositoryRoot ([string]$context.repositoryRoot) }
+    catch { [pscustomobject]@{ ready = $false; blockers = @($_.Exception.Message) } }
 $publicationDetail = if ([bool]$publicationReadiness.ready) {
     $remoteName = if ([string]$config.remote) { [string]$config.remote } else { "origin" }
-    $delivery = Get-FactoryPublicationMode $config
     if ($delivery -eq 'local') {
         "local review only on $remoteName/$($config.developmentBranch), no push"
     } elseif ($delivery -in @('pr','pr-only')) {
@@ -297,15 +302,18 @@ Add-DoctorCheck `
     -Severity "warning" `
     -Detail $publicationDetail
 
-$profile = Get-FactoryProjectProfile $config
+$profile = try { Get-FactoryProjectProfile $config } catch {
+    Add-DoctorCheck -Name 'projectProfile' -Passed $false -Detail $_.Exception.Message
+    $null
+}
 if ($profile) {
     Add-DoctorCheck -Name 'projectProfile' -Passed $true -Severity 'info' -Detail "$($profile.stack), verification $($profile.verification), dependencies $($profile.dependencies)$(if ($profile.verification -eq 'ci' -and $profile.dependencies -eq 'auto') { " (installed for Git hooks, install scripts $(if (Get-FactoryNestedValue $profile 'installScripts' $false) { 'on' } else { 'off' }), no local project tests)" }), $($profile.checks.Count) project check(s)"
-    if ((Get-FactoryPublicationMode $config) -in @('pr','pr-only')) {
+    if ($delivery -in @('pr','pr-only')) {
         Add-DoctorCheck -Name 'githubCli' -Passed ($null -ne (Get-Command gh -ErrorAction SilentlyContinue)) -Detail 'GitHub PR delivery requires an authenticated gh client.'
     }
 }
 $hookTargets = [ordered]@{}
-if ((Get-FactoryPublicationMode $config) -in @('pr','pr-only')) { $hookTargets['prePushHook'] = [string]$context.repositoryRoot }
+if ($delivery -in @('pr','pr-only')) { $hookTargets['prePushHook'] = [string]$context.repositoryRoot }
 else { Add-DoctorCheck -Name 'prePushHook' -Passed $true -Severity 'info' -Detail 'checked only for PR delivery' }
 foreach ($hookTask in @($state.tasks)) {
     # Only an existing worktree shows what the push will find.

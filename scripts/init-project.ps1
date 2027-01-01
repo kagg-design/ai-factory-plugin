@@ -19,9 +19,25 @@ function Read-SetupFile {
     return Read-SetupGit @('show', "$revision$([char]58)$Path")
 }
 
+function Assert-SetupFlags {
+    if ($ciOnly -and ($mode -notin @('pr-only','pr-merge','pr') -or $checks.Count)) { throw '--ci-only needs PR delivery without local checks.' }
+    if ($installScripts -and -not ($ciOnly -and $install)) { throw '--install-scripts needs --ci-only --install. Other installations already run package scripts.' }
+    if ($mode -eq 'direct' -and -not $checks.Count) { throw 'Direct publication requires --check with a real project check.' }
+    foreach ($check in $checks) { Assert-FactoryProjectCheck $check }
+}
+
+function Set-SetupReviewer {
+    if ($googleProject -and $reviewerRuntime -ne 'google') { throw '--google-project needs --reviewer google.' }
+    if ($reviewerRuntime -eq 'none' -and $reviewerModel) { throw '--reviewer none cannot have a --reviewer-model.' }
+    $settings.reviewer.runtime = if ($reviewerRuntime -eq 'none') { '' } else { $reviewerRuntime }
+    $settings.reviewer.model = $reviewerModel
+    if ($googleProject) { $settings.googleCloud.projectId = $googleProject }
+    $null = Get-FactoryReviewerSelection $settings
+}
+
 $mode = 'local'
 $stack = 'auto'
-$base = ''
+$base = $reviewerRuntime = $reviewerModel = $googleProject = ''
 $checks = [Collections.Generic.List[string]]::new()
 $dryRun = $ciOnly = $install = $installScripts = $history = $false
 for ($i = 0; $i -lt $Options.Count; $i++) {
@@ -33,7 +49,7 @@ for ($i = 0; $i -lt $Options.Count; $i++) {
         '--install' { $install = $true }
         '--install-scripts' { $installScripts = $true }
         '--github' { $history = $true }
-        { $_ -in @('--mode','--profile','--base','--check') } {
+        { $_ -in @('--mode','--profile','--base','--check','--reviewer','--reviewer-model','--google-project') } {
             $i++
             if ($i -ge $Options.Count -or $Options[$i] -match '^--|[\r\n]' -or -not $Options[$i].Trim()) {
                 throw "Missing or invalid value for $option."
@@ -44,6 +60,9 @@ for ($i = 0; $i -lt $Options.Count; $i++) {
                 '--profile' { $stack = $value.ToLowerInvariant() }
                 '--base' { $base = $value }
                 '--check' { $checks.Add($value) }
+                '--reviewer' { $reviewerRuntime = $value.ToLowerInvariant() }
+                '--reviewer-model' { $reviewerModel = $value }
+                '--google-project' { $googleProject = $value }
             }
         }
         default { throw "Unknown setup option '$option'. See factory help init." }
@@ -56,10 +75,23 @@ if (Test-Path -LiteralPath $context.configPath) {
     $label = Get-FactoryNestedValue (Get-FactoryNestedValue $existing 'projectProfile') 'stack' 'legacy'
     Write-Output "Existing Factory unchanged ($label, $($existing.remote)/$($existing.developmentBranch), $($existing.publication.mode))."
     Write-Output "Use factory config edit for intentional changes. $($context.configPath)"
+    $ignored = @($Options | Where-Object { $_ -in @('--reviewer','--reviewer-model','--google-project') } | Select-Object -Unique)
+    if ($ignored.Count) { Write-Output "Ignored for an existing project: $($ignored -join ', ')." }
+    try {
+        $route = Get-FactoryReviewRoute $existing
+        Write-Output "Review: $($route.who)"
+        Write-Output "After review: $($route.publication)"
+    } catch { Write-Output "Review: the route cannot be determined. $($_.Exception.Message)" }
+    Write-Output 'To change the reviewer, run factory config edit and set reviewer.runtime and an explicit reviewer.model, or empty both.'
+    Write-Output 'New tasks use the change. Queued tasks keep the reviewer recorded at intake. If it differs from the current one, automatic review stops with a review failure. factory review TASK_ID then reviews the task with the current settings.'
     return
 }
 if ($stack -notin @('auto','generic','wordpress','laravel')) { throw 'Choose generic, wordpress or laravel.' }
 if ($mode -notin @('local','pr-only','pr-merge','pr','direct')) { throw 'Choose local, pr-only, pr-merge or direct.' }
+$settings = Get-FactoryProjectConfigDefaults
+$interactive = -not ($Yes -or $dryRun -or [Console]::IsInputRedirected)
+# Prompts can still change these values, so interactive setup checks them after the answers.
+if (-not $interactive) { Assert-SetupFlags; Set-SetupReviewer }
 $remoteUrl = Read-SetupGit @('remote','get-url','origin')
 $slug = Get-FactoryGitHubSlug $remoteUrl
 $branches = @((Read-SetupGit @('for-each-ref','--format=%(refname:strip=3)','refs/remotes/origin')) -split '\r?\n' | Where-Object { $_ -and $_ -ne 'HEAD' })
@@ -147,7 +179,6 @@ if ($suggestions.Count) {
     Write-Output 'Suggested checks (never selected automatically)'
     for ($i = 0; $i -lt $suggestions.Count; $i++) { Write-Output "  $($i+1). $($suggestions[$i])" }
 }
-$interactive = -not ($Yes -or $dryRun -or [Console]::IsInputRedirected)
 if ($interactive) {
     $choice = Read-Host "Base branch [$base]"
     if ($choice -and $choice.Trim() -cne $base) {
@@ -170,14 +201,23 @@ if ($interactive) {
             }
         } elseif ($choice) { $checks.Add($choice) }
     }
+    $providers = @('claude','codex','google' | Where-Object { Test-FactoryProviderAllowed $settings $_ })
+    if (-not $reviewerRuntime -and -not $reviewerModel) {
+        Write-Output 'An independent reviewer is optional. The scheduler sends it the requirements, plan, issue discussion, worker notes and full diff of each new task.'
+        Write-Output 'It needs a provider approved for that data and an explicit model ID. Press Enter to keep the in-session review.'
+        $reviewerRuntime = (Read-Host "Independent reviewer none / $($providers -join ' / ') [none]").Trim().ToLowerInvariant()
+    }
+    if ($reviewerRuntime -and $reviewerRuntime -ne 'none') {
+        if ($reviewerRuntime -cnotin $providers) { throw "Unknown reviewer '$reviewerRuntime'. Choose none, $($providers -join ', '). Nothing written." }
+        if (-not $reviewerModel) { $reviewerModel = (Read-Host "Model ID for the $reviewerRuntime reviewer").Trim() }
+        if ($reviewerRuntime -eq 'google' -and -not $googleProject) { $googleProject = (Read-Host 'Google Cloud project ID').Trim() }
+    }
+    Set-SetupReviewer
 }
 if ($mode -notin @('local','pr-only','pr-merge','pr','direct')) { throw 'Invalid delivery mode.' }
 if ($mode -eq 'pr-merge') { $mode = 'pr' }
-if ($ciOnly -and ($mode -notin @('pr-only','pr') -or $checks.Count)) { throw '--ci-only needs PR delivery without local checks.' }
-if ($installScripts -and -not ($ciOnly -and $install)) { throw '--install-scripts needs --ci-only --install. Other installations already run package scripts.' }
+Assert-SetupFlags
 if ($mode -in @('pr-only','pr') -and -not $slug) { throw 'PR delivery requires a github.com origin.' }
-if ($mode -eq 'direct' -and -not $checks.Count) { throw 'Direct publication requires --check with a real project check.' }
-foreach ($check in $checks) { Assert-FactoryProjectCheck $check }
 if ($base -cnotin $branches) {
     Write-Warning "No local tracking ref for origin/$base. Fetch the branch first."
     if (-not $dryRun) { throw 'The worker needs a remote base. No config was written.' }
@@ -190,7 +230,6 @@ $profile = [pscustomobject]@{
     checks = @($checks)
 }
 if ($ciOnly -and $install) { Set-FactoryProperty $profile 'installScripts' $installScripts }
-$settings = Get-FactoryProjectConfigDefaults
 $settings.repo = if ($slug) { ($slug -split '/')[-1] } else { Split-Path $root -Leaf }
 $settings.developmentBranch = $base
 $settings.publication.mode = $mode
@@ -224,6 +263,13 @@ Write-Output $(switch ($mode) {
     'direct' { "GO authorizes a direct push to origin/$base after checks." }
 })
 if ($mode -in @('pr-only','pr')) { Write-Output (Get-FactoryPrePushHook -Checkout $root -RepositoryRoot $root -Config $settings).detail }
+$route = Get-FactoryReviewRoute $settings
+Write-Output "Review: $($route.who)"
+Write-Output "Review evidence: $($route.evidence)"
+Write-Output "After review: $($route.publication)"
+Write-Output 'Automatic start (--auto) only skips the plan discussion. It never selects a reviewer.'
+if ($route.reviewer) { Write-Output 'No model was called. Provider access is unverified until the first review.' }
+else { Write-Output 'To add a reviewer: --reviewer claude|codex|google --reviewer-model MODEL_ID (google also needs --google-project ID).' }
 if ($interactive) { $Yes = (Read-Host 'Save these private project settings? [y/N]') -match '^(yes|y)$' }
 if ($dryRun -or -not $Yes) { Write-Output 'Nothing written. Confirm interactively or supply --yes.'; return }
 

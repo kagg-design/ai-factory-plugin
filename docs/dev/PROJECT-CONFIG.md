@@ -11,12 +11,13 @@ paths, or credentials in an application repository.
 ## Project profiles
 
 Use `factory init` before running other commands in a new clone. A bare
-invocation in a terminal asks for a base, delivery method and checks. Press
-Enter to keep a proposed value. Select trusted checks by number, separated
-by commas, or enter your own command. Redirected input previews the plan unless
-`--yes` is supplied. `--dry-run` never writes settings, even with `--yes`.
-Existing configurations are left alone, including settings created by
-`factory start` or `factory paths`. Use `factory config edit` to change those.
+invocation in a terminal asks for a base, delivery method, checks and an
+optional independent reviewer. Press Enter to keep a proposed value. Select
+trusted checks by number, separated by commas, or enter your own command.
+Redirected input previews the plan unless `--yes` is supplied. `--dry-run`
+never writes settings, even with `--yes`. Existing configurations are left
+alone, including settings created by `factory start` or `factory paths`. Use
+`factory config edit` to change those.
 
 ```powershell
 factory init --profile wordpress --mode pr-only --ci-only --base main --yes
@@ -1027,6 +1028,40 @@ pair. Existing worker attempts keep their originating runtime.
 
 ### Independent review
 
+`factory init` states the review route and offers this choice for a new project.
+Pressing Enter, `--reviewer none` or a plain `--yes` keeps both reviewer fields
+empty. The orchestrator then reviews in its own session.
+
+```powershell
+factory init --mode pr-only --ci-only --reviewer claude --reviewer-model MODEL_ID
+factory init --mode pr-only --ci-only --reviewer codex --reviewer-model MODEL_ID --yes
+factory init --mode local --reviewer google --reviewer-model GEMINI_MODEL_ID --google-project PROJECT_ID
+```
+
+Setup rejects an unknown runtime, a runtime without a model, a model without a
+runtime and `inherit`. It calls no model. A new config allows all three
+providers. If you narrow `allowedProviders` later, `factory doctor`, task intake
+and each review reject a reviewer outside the list. For an existing project
+`factory init` changes nothing and reports ignored reviewer options. Run `factory config edit` and set only
+these fields, or empty both to return to the in-session review. A `google`
+reviewer also needs `googleCloud.projectId`.
+
+```json
+{ "reviewer": { "runtime": "claude", "model": "MODEL_ID" } }
+```
+
+`factory doctor` shows the route in its `reviewer` line. For a configured
+reviewer it checks that the local client exists. It does not verify the account,
+provider access or the model, which the first review does.
+
+Three settings stay separate. `--auto` on `factory add` skips the plan
+discussion. The reviewer decides who reviews. The delivery mode decides what an
+approval starts: `local` keeps the branch, `pr-only` opens the PR for the team
+to merge, `pr-merge` opens the PR and waits for GO, `direct` waits for GO. With
+[automatic GO](#automatic-go) on, an eligible approval without `MY CALL` issues
+that GO itself. `factory doctor` says which applies. In the PR modes an approved independent review opens the PR without a chat
+instruction. A rejection, missing evidence or a provider error opens none.
+
 The following private project settings select three roles for a synthetic
 pilot. Use an authorized project and models available to that project.
 
@@ -1053,10 +1088,12 @@ request with requirements, acceptance criteria, plan, worker notes, reported
 tests, commit metadata, the exact diff and an independent whitespace check.
 These fields can contain confidential material. Choose a provider approved
 for all of them. A different reviewer configuration never redirects queued
-work automatically. No provider fallback occurs.
+work automatically. If the recorded reviewer differs from the current one,
+automatic review stops with a review failure. No provider fallback occurs.
 
 Use `factory review TASK_ID` for a deliberate review with the **current**
-configuration, including retries and tasks that predate reviewer setup.
+configuration, including retries and tasks that predate reviewer setup or
+were queued with another reviewer.
 Review failures surface for operator action. Binary changes, flagged secret
 filenames and evidence larger than 240,000 UTF-8 bytes require manual
 inspection. These checks cannot identify all sensitive data.

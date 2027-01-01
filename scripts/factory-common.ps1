@@ -1760,6 +1760,43 @@ function Get-FactoryReviewerSelection {
     return [pscustomobject]$selection
 }
 
+function Get-FactoryReviewRoute {
+    param($Config)
+    # One wording for setup and doctor: who reviews, what leaves the project
+    # and what an approved review starts.
+    $reviewer = Get-FactoryReviewerSelection $Config
+    $mode = $modeError = ''
+    # An invalid delivery mode is not a reviewer problem. Report it on its own line.
+    try { $mode = Get-FactoryPublicationMode $Config } catch { $modeError = $_.Exception.Message }
+    if ($reviewer) {
+        $provider = switch ($reviewer.runtime) {
+            'claude' { 'the provider configured for the Claude CLI' }
+            'codex' { 'OpenAI through the Codex CLI' }
+            'google' { "Google Vertex AI in project $($reviewer.projectId)" }
+        }
+        $who = "independent review by $($reviewer.runtime)/$($reviewer.model). The scheduler reviews each new task once its worker closes."
+        $evidence = "requirements, acceptance criteria, plan, worker notes, reported tests, commit history and the full diff go to $provider. GitHub tasks include the issue discussion."
+    } else {
+        $who = 'in-session review by the orchestrator. No independent reviewer is configured, so the scheduler starts no review.'
+        $evidence = "nothing goes to a separate reviewer. The orchestrator session reads the evidence through its own provider."
+    }
+    $trigger = if ($reviewer) { 'an approved review opens the PR without a chat instruction.' } else { 'an approved review opens the PR.' }
+    $go = {
+        param($Action)
+        if (Test-FactoryAutoGoEnabled $Config) {
+            "Auto-GO is on: an eligible approval without MY CALL issues GO, so the $Action needs no operator step unless the task has a merge gate. Any other approval waits for GO."
+        } else { "GO still controls the $Action." }
+    }
+    $publication = switch ($mode) {
+        '' { "the delivery mode is invalid. $modeError" }
+        'local' { 'an approved review keeps the local branch. No PR and no push.' }
+        'pr-only' { "$trigger Only the team merges." }
+        'pr' { "$trigger $(& $go 'merge')" }
+        'direct' { "an approved review opens no PR. $(& $go 'push')" }
+    }
+    return [pscustomobject]@{ reviewer = $reviewer; who = $who; evidence = $evidence; publication = $publication }
+}
+
 function Test-FactoryPendingReview {
     param($Task)
     if (-not (Get-FactoryNestedValue $Task 'reviewer') -or $Task.status -ne 'awaiting-review') { return $false }

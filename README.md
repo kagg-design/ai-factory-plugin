@@ -146,9 +146,23 @@ factory init --mode pr-only --ci-only
 factory start
 ```
 
+Setup states who reviews, what evidence leaves the project and what opens the
+PR. The default is an in-session review by the orchestrator. To have a separate
+model review each new task without a chat instruction, choose a runtime and an
+explicit model when setup asks, or pass them as options.
+
+```powershell
+factory init --mode pr-only --ci-only --reviewer claude --reviewer-model MODEL_ID
+factory doctor
+```
+
+The provider receives the requirements, plan, notes and full diff. See
+[independent review](docs/dev/PROJECT-CONFIG.md#independent-review). An existing
+project keeps its settings. Set the same two fields with `factory config edit`.
+
 In a non-interactive terminal, preview the plan with `--dry-run` and add
-`--yes` to save it. Use `--base BRANCH` if the team sends PRs to a different
-branch from the remote default.
+`--yes` to save it. `--yes` alone never selects a reviewer. Use `--base BRANCH`
+if the team sends PRs to a different branch from the remote default.
 
 From another terminal in the same project, or with the `!` prefix in a
 running orchestrator, import an open issue including its discussion.
@@ -158,7 +172,8 @@ factory add https://github.com/example/plugin/issues/42
 factory status
 ```
 
-The worker proposes a plan first. Add `--auto` to begin immediately. CI-only
+The worker proposes a plan first. Add `--auto` to begin immediately. It controls
+planning only and does not select a reviewer. CI-only
 workers can write regression tests and check the Git diff without installing
 Composer, npm, a WordPress site or a test database. If your Git hooks need
 packages, add `--install` to the setup. Package scripts and Composer plugins stay
@@ -167,7 +182,7 @@ Composer plugin sets up nothing. npm packages from Git are refused. Add
 `--install-scripts` to
 [run that code](docs/dev/PROJECT-CONFIG.md#packages-for-git-hooks-in-worker-worktrees)
 with your permissions.
-A successful independent review opens a PR. Factory observes checks for its
+An approved review opens a PR. Factory observes checks for its
 reviewed commit. It never merges a `pr-only` PR, closes the issue or deletes the
 worktree automatically.
 

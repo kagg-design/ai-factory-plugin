@@ -135,7 +135,11 @@ unaffected authorized work and use recoveries already allowed by this protocol.
 
 Handle `init` before any context initialization. Run the native `factory init
 --dry-run` in the intended repository. If it reports existing settings, leave
-them in place. Otherwise explain the proposed base, delivery and checks.
+them in place. Otherwise explain the proposed base, delivery, checks and the
+printed review route. Offer the optional independent reviewer with its evidence
+notice. Pass `--reviewer` and `--reviewer-model` only for a runtime and model
+the operator named. A `google` reviewer also needs `--google-project` with the
+project ID they gave. Never choose any of these yourself.
 Read the project's contribution guide and workflow files to resolve local
 conventions. Ask only about unclear choices. Never execute suggested scripts
 during discovery. After confirmation, pass explicit options and `--yes` to

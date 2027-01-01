@@ -26,6 +26,13 @@
   now delivers each recorded review note on its own line.
   Guide: `docs/dev/BEHAVIOR-REVIEW.md`.
 
+- Make independent review an explicit choice in `factory init`. Setup and
+  `factory doctor` state who reviews, what evidence goes to the provider and
+  what opens the PR. New options: `--reviewer`, `--reviewer-model` and
+  `--google-project`. Declining or `--yes` alone keeps the in-session review.
+  Doctor reports a local client check separately from provider access, which it
+  does not verify. Existing projects are unchanged and use `factory config edit`.
+
 - Keep native incident verification outside the shared queue lock. Retry
   progress writes on lock timeout and record the lock holder. An inspected
   `factory incident retry ID` can resume interrupted installation validation

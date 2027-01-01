@@ -2389,6 +2389,7 @@ function Write-CliHelp {
         "review" {
             Write-Output 'factory review <task-id>'
             Write-Output 'Run the configured independent reviewer for a closed worker and its exact commit. No GO is issued.'
+            Write-Output 'Uses the current reviewer settings, also for tasks queued before they were set or changed. Automatic review needs the reviewer recorded at intake to match the current one. Otherwise it stops with a review failure and this command reviews the task.'
         }
         "inspect" {
             @(
@@ -2471,11 +2472,13 @@ function Write-CliHelp {
                 "factory init [--profile generic|wordpress|laravel] [--base BRANCH]",
                 "             [--mode local|pr-only|pr-merge|direct] [--github]",
                 "             [--ci-only | --check COMMAND ...] [--install [--install-scripts]] [--dry-run|--yes]",
+                "             [--reviewer none|claude|codex|google --reviewer-model MODEL_ID] [--google-project ID]",
                 "Inspect tracked files. Confirm settings once for a fresh project. Existing config stays unchanged.",
                 "--install permits Composer and npm to install from lock files in each worktree, including package lifecycle scripts.",
                 "Combine it with --ci-only when Git hooks need packages. Project tests still run only on GitHub.",
                 "With --ci-only, package scripts and Composer plugins stay off. --install-scripts turns them on.",
-                "Default: local review. Use --mode pr-only --ci-only to leave tests and merge to GitHub and your team."
+                "Default: local review. Use --mode pr-only --ci-only to leave tests and merge to GitHub and your team.",
+                "Default: in-session review. --reviewer sends the evidence of new tasks to a separate model for review. --yes alone never selects one."
             ) | Write-Output
         }
         "add" {
