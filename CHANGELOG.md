@@ -2,6 +2,10 @@
 
 ## Unreleased — 4.0.0
 
+- Update the console build tools to releases without known vulnerabilities:
+  Vite 6.4.6, PostCSS 8.5.35 and terser 5.51.4. They are used only to build the
+  interface. The rebuilt bundle differs only in shortened variable names.
+
 - Show in Factory Console whether a factory is running. Each card has one button,
   **Start** or a red **Stop**, and a dot with **Running**, **Paused** or
   **Stopped**. Running factories come first, and both groups are sorted by
