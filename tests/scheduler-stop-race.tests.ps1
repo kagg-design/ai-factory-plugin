@@ -25,7 +25,21 @@ try {
     Copy-Item -LiteralPath (Join-Path $PluginRoot 'factory.ps1') -Destination $fixturePlugin
     $reconcileScript = Join-Path $fixturePlugin 'scripts/reconcile-worker-sessions.ps1'
     $reconcileSource = [IO.File]::ReadAllText($reconcileScript)
-    $delayCode = "`r`nif (Test-Path -LiteralPath '$($delayFlag.Replace("'", "''"))') { Start-Sleep -Seconds 25 }"
+    # Keep reconciliation in flight across stop and start, even on a slow runner.
+    # The deadline only protects against the test exiting without releasing it.
+    $delayCode = @'
+
+$delayFlag = '__DELAY_FLAG__'
+if (Test-Path -LiteralPath $delayFlag) {
+    $delayTimer = [Diagnostics.Stopwatch]::StartNew()
+    [IO.File]::WriteAllText("$delayFlag.waiting", '')
+    while (Test-Path -LiteralPath $delayFlag) {
+        if ($delayTimer.Elapsed.TotalMinutes -ge 3) { throw 'Timed out waiting for the test to release reconciliation.' }
+        Start-Sleep -Milliseconds 100
+    }
+    Remove-Item -LiteralPath "$delayFlag.waiting"
+}
+'@.Replace('__DELAY_FLAG__', $delayFlag.Replace("'", "''"))
     $anchor = '$ErrorActionPreference = "Stop"'
     Assert-SchedulerStopRace ($reconcileSource.Contains($anchor)) 'Reconciliation fixture anchor changed.'
     [IO.File]::WriteAllText($reconcileScript, $reconcileSource.Replace($anchor, $anchor + $delayCode))
@@ -72,13 +86,14 @@ try {
     $schedulerPid = [int]$started.scheduler.pid
     $schedulerStartTime = [DateTime]((Read-FactoryStateJson -Path $context.statePath -WaitIfBusy).scheduler.processStartTimeUtc)
     Assert-SchedulerStopRace ($schedulerPid -ne [int]$quickStart.scheduler.pid) 'The second start reused the quick-stop PID.'
-    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
     do {
         $status = & pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status @arguments | ConvertFrom-Json -DateKind String
-        if ([string]$status.activity -eq 'reconciling') { break }
+        if ([string]$status.activity -eq 'reconciling' -and (Test-Path -LiteralPath "$delayFlag.waiting")) { break }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     Assert-SchedulerStopRace ([string]$status.activity -eq 'reconciling') 'Fixture did not enter a long idle reconciliation.'
+    Assert-SchedulerStopRace (Test-Path -LiteralPath "$delayFlag.waiting") 'The reconciliation child did not reach the delay flag.'
 
     $priorErrorPreference = $ErrorActionPreference
     try {
@@ -97,11 +112,13 @@ try {
     Assert-SchedulerStopRace ($LASTEXITCODE -eq 0 -and -not [bool]$pendingStart.started -and [bool]$pendingStart.stopping -and -not [bool]$pendingStart.alreadyRunning) 'Start claimed the old stopping process as a restart or an ordinary running scheduler.'
     Assert-SchedulerStopRace ([int]$pendingStart.scheduler.pid -eq $schedulerPid) 'Start replaced the stopping process.'
     Assert-SchedulerStopRace (Test-Path -LiteralPath (Join-Path $context.projectData 'scheduler.stop')) 'The pending stop request was lost.'
+    Assert-SchedulerStopRace (Test-Path -LiteralPath "$delayFlag.waiting") 'Reconciliation ended before the pending start was checked.'
 
     Remove-Item -LiteralPath $delayFlag
     $null = & pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action pause @arguments
     $restartOutput = & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $fixturePlugin 'factory.ps1') scheduler restart -Repository $repository -ClaudeCommand 'unused-fixture-command' | Out-String
     Assert-SchedulerStopRace ($LASTEXITCODE -eq 0) "Scheduler restart failed: $restartOutput"
+    Assert-SchedulerStopRace (-not (Test-Path -LiteralPath "$delayFlag.waiting")) 'The reconciliation child did not observe the release.'
     $replacement = & pwsh -NoProfile -ExecutionPolicy Bypass -File $schedulerScript -Action status @arguments | ConvertFrom-Json -DateKind String
     Assert-SchedulerStopRace ([bool]$replacement.running -and [int]$replacement.pid -ne $schedulerPid) 'Restart did not launch a new process.'
     Assert-SchedulerStopRace ([bool]$replacement.paused -and $restartOutput.Contains("Process: PID $($replacement.pid)") -and $restartOutput.Contains('factory resume')) 'Restart did not preserve and report the explicit pause.'

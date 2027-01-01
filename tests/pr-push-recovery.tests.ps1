@@ -18,6 +18,7 @@ function Update-PushTask([scriptblock]$Change) {
     try {
         $state = Read-FactoryStateJson -Path $context.statePath -WaitIfBusy
         & $Change (Get-FactoryTask $state $taskId) $state
+        $state.updatedAt = Get-FactoryUtcTimestamp
         Write-FactoryJsonAtomic $context.statePath $state
     } finally { Exit-FactoryMutex $mutex }
 }
@@ -346,7 +347,12 @@ try {
         # The resident scheduler stays observable while its child waits for a push.
         $scheduler = @('-NoProfile', '-File', (Join-Path $PluginRoot 'scripts/factory-scheduler.ps1'), '-Repository', $repository, '-Action')
         Set-PushReview $first
+        # Check before startup so a scheduler write cannot mask a stale fixture revision.
+        $beforeActivation = (Read-FactoryJson $context.statePath).updatedAt
         Update-PushTask { param($task, $state) $state.active = $true; $state.paused = $false }
+        $activated = Read-FactoryJson $context.statePath
+        Assert-PushRecovery ($activated.updatedAt -and $activated.updatedAt -cne $beforeActivation) `
+            'Activating the push task did not invalidate the previous scheduler idle snapshot.'
         [IO.File]::WriteAllText($env:FACTORY_TEST_PR_PUSH_SCENARIO, 'wait')
         $config.reviewer.runtime = 'claude'
         $config.reviewer.model = 'fixture-model'
