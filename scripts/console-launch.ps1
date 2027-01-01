@@ -305,7 +305,7 @@ function Stop-ConsoleBackground {
             Invoke-ConsoleScheduler $Project 'stop'
             # Never stop a worker behind its back or orphan an active task.
             if ((Get-FactoryLaunchedWorkerCount -State (Read-FactoryJson $ctx.statePath)) -gt 0) {
-                return @{ error='Scheduler stopped. Active workers were left running. Retry Stop factory after they finish.' }
+                return @{ error='Scheduler stopped. Active workers were left running. After they finish, stop the provider separately if needed.' }
             }
         }
         try { Stop-ConsoleProvider $Project (-not $owner) }

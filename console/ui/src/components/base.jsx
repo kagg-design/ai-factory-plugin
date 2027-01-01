@@ -56,6 +56,24 @@ export function StatusBadge({ status, label, className = '' }) {
     );
 }
 
+// Whether a factory runs (runState in ../factories.js): a dot and always a word.
+const RUN_STATES = {
+    running: { label: 'Running', dot: 'bg-success', text: 'text-success' },
+    paused: { label: 'Paused', dot: 'bg-caution-icon', text: 'text-caution' },
+    stopped: { label: 'Stopped', dot: 'bg-muted-foreground', text: 'text-muted-foreground' },
+    checking: { label: 'Checking...', dot: 'bg-muted-foreground', text: 'text-muted-foreground' },
+};
+
+export function RunIndicator({ state }) {
+    const { label, dot, text } = RUN_STATES[state];
+    return (
+        <span className={`inline-flex flex-shrink-0 items-center gap-1.5 text-xs font-medium ${text}`} data-testid="run-indicator">
+            <span className={`h-2.5 w-2.5 rounded-full ${dot}`} aria-hidden="true" />
+            {label}
+        </span>
+    );
+}
+
 // The count bubble: nothing at zero, "9+" above nine, the exact number for screen readers.
 export function NavBadge({ count, label }) {
     if (!count || count < 1) return null;

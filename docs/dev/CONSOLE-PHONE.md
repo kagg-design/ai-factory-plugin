@@ -71,7 +71,9 @@ Nothing here opens a port to the internet or changes DNS.
 
 ## Open an orchestrator
 
-After pairing, open the factories overview. **Wake and open chat** resumes
+The overview lists running factories first. A dot with **Running**,
+**Paused** or **Stopped** beside each title shows the state, also before
+pairing. After pairing, **Wake and open chat** resumes
 the saved Claude session on the computer and opens its verified session link
 in the browser. The process must be running to open the link, and Remote
 Control still needs a working connection. **Connect Codex** reports the shared

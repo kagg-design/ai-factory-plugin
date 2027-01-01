@@ -2,6 +2,11 @@
 
 ## Unreleased — 4.0.0
 
+- Show in Factory Console whether a factory is running. Each card has one button,
+  **Start** or a red **Stop**, and a dot with **Running**, **Paused** or
+  **Stopped**. Running factories come first, and both groups are sorted by
+  title. A started factory without work no longer reads `idle`.
+
 - Start factories in the background from Factory Console or its tray icon.
   Control Claude, Codex or Gemini, open a terminal separately, restart the
   scheduler or stop a factory. Opt in to Windows sign-in per project. A paired phone can wake

@@ -36,10 +36,33 @@ The cards appear while the console checks sessions. You can already add
 a favorite during the check. Startup and chat availability depend on the
 session results.
 
+A card has one button for the whole factory: a blue **Start** while the
+factory is not running, a red **Stop** while it is. A dot with a word beside
+the title says the same on every device: green **Running**, grey **Stopped**,
+or amber **Paused** for a running factory whose queue is paused. A stopped
+factory with a paused queue also shows **queue paused**. Running factories
+come first, then the others, each group by title.
+
+A factory is running while its native scheduler is alive, also with no work.
+When the project settings disable the scheduler, it is running while its
+provider is ready. Claude's background process stops by itself when idle; the
+factory keeps running, and **Start Claude** stays available. With the
+scheduler stopped and Claude still connected, the factory is not running, and
+**Stop Claude** stays available.
+
 On the paired computer, **Start** prepares the selected provider in the
 background and starts the scheduler when the project enables it with
-`nativeScheduler.startWithOrchestrator`. **Start favorites**, the tray and
-sign-in use the same path. An explicit queue pause stays in effect.
+`nativeScheduler.startWithOrchestrator`. Without that setting, use **Start
+scheduler**. **Start favorites** does the same for each favorite that is not
+running. Without that setting it leaves out a favorite whose provider is
+already ready, as another **Start** would change nothing. The tray item and
+sign-in also start favorites this way, but do not skip the ones that already
+run. An explicit queue pause stays in
+effect. During an action the button is disabled and reads **Starting...** or
+**Stopping...** until the status shows the result, for at most 45 seconds
+after the action finished. That covers a status read already under way, the
+20-second gap before the next one and that read itself
+([What changes are polled](#what-changes-are-polled)).
 
 The overview shows the provider, terminal and scheduler independently.
 The worker count can be zero while the conversation is available.
@@ -57,11 +80,14 @@ The worker count can be zero while the conversation is available.
   and leaves the scheduler unchanged. An attached terminal is never duplicated.
 - **Start scheduler**, **Stop scheduler** and **Restart scheduler** operate
   only on this project's native scheduler. They preserve the queue pause.
-- **Stop factory** asks for confirmation, stops the scheduler first and
+- **Stop** asks for confirmation, stops the scheduler first and
   stops the project's provider activity. It leaves tasks and history in
   place. Active workers are allowed to finish. If any remain, the page
-  reports a partial stop and asks you to retry after they finish.
-  Close an attached Codex or Gemini terminal first.
+  reports a partial stop: the scheduler is stopped and the provider stays
+  connected. Stop the provider separately after they finish.
+  Close an attached Codex or Gemini terminal first. With the scheduler
+  disabled and no active provider work there is nothing to stop, and the
+  button is disabled.
 
 Like `factory start`, a new background session or terminal checks the repository and worktree
 container when `ide.phpstormWorktreeProject` is enabled. If PhpStorm is running,
@@ -710,11 +736,20 @@ the header, and is set before the first paint.
   two differ, such as "Payments · billing-service". Inbox groups and problems
   carry it as `factoryName`, metrics factories as `name`. The conversation's
   back link names the title alone. URLs keep the `projectId`.
-- **Overview** (`#/`): one card per factory, the ones that need a look first:
-  factories waiting on the operator or with a problem (unreadable, a failing
-  or stale scheduler, a dead one with runnable work), then those with work in
-  progress or AI actions, then idle ones, by title within each group
-  (`byNeed` in `console/ui/src/factories.js`). Each card has `running` or `idle`, paused,
+- **Overview** (`#/`): one card per factory in two groups with their counts,
+  **Running (N)** and **Not running (N)**, each by title, then folder name,
+  ignoring case, then ID (`byTitle` in `console/ui/src/factories.js`). One
+  rule, `factoryRunning` in the same file, decides the group, the indicator,
+  the Start/Stop button, the **Factories running** figure and **Start
+  favorites**: see [Starting factories](#starting-factories-and-opening-chats).
+  It reads `scheduler.alive` of the status document and, for
+  `schedulerEnabled: false`, the provider state of `/api/launchers`. Without
+  a launcher row the scheduler decides; until the first session check ends, a
+  factory whose scheduler is not alive reads "Checking...". The overview
+  reads that route every 30 seconds while it is visible. A factory screen
+  reads it once, and keeps reading only while the scheduler is disabled,
+  because each read starts a PowerShell process. An unreadable
+  factory is not running. Each card has the running indicator,
   the scheduler health and phrase, active workers and capacity, how much waits
   for the operator: the number of rows its factory screen's "Waiting for you"
   section shows, with the items by type (`operatorItems[].type` of the status
@@ -935,7 +970,9 @@ The build fails while the lock file holds any host but the npm registry.
   intervals while the status read is held back; event reads that do not wait
   for a slow status read; task summaries from the event log; the task groups
   and the waiting-for-operator counts against `test/fixtures/status-v1.json`;
-  factory titles and folder names, the old record left out of the overview
+  factory titles and folder names, the running rule for every scheduler and
+  provider state, the Start/Stop button, the two groups and their order, the
+  old record left out of the overview
   (and listed on demand), the machine figures, the inbox, the probes, event
   and question reads and the metrics, every task route and write of it
   refused, its direct link and its notice, the server and interface rules in

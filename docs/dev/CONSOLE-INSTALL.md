@@ -64,10 +64,13 @@ opens the pairing page in your default browser. From the inbox, click
 **My factories**. If another browser profile shows **Read-only**, run
 `factory console pair` in your own PowerShell window and paste the new link
 into that profile's address bar within two minutes. Each link works once.
-Pair again after a console restart. **Start** runs in the background.
+Pair again after a console restart. **Start** runs in the background
+and becomes a red **Stop** while the factory runs; a green dot and **Running**
+beside its title say the same.
 Only **Open terminal** needs Windows Terminal with `wt.exe` on PATH.
 
-Star the projects you want and choose **Start favorites**. To have one of
+Star the projects you want and choose **Start favorites**, which starts the
+ones that are not running. To have one of
 them open automatically, also select **Start at sign-in** on its card.
 Updating the checkout alone does not register a logon task. See
 [Starting factories and opening chats](CONSOLE.md#starting-factories-and-opening-chats).

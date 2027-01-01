@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { factoryTitle, isLocalPage } from '../factories.js';
+import { changesRunning, factoryRunning, factoryTitle, isLocalPage, launchConfirmation, mustCloseTerminal, PROVIDER_NAMES, providerActive, providerReady, SETTLE_MS, settlingAfter, startableFavorites, startStopControl } from '../factories.js';
 import { getJson, postJson, usePairing } from '../live.js';
 
 const control = 'inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-border px-2 py-1.5 text-xs font-medium transition hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary sm:px-3 sm:text-sm';
-const provider = { claude: 'Claude', codex: 'Codex', google: 'Gemini' };
 const actionLabel = {
     start: 'Starting in the background...', stop: 'Stopping the factory...', terminal: 'Opening Windows Terminal...',
     'provider-start': 'Preparing the conversation...', 'provider-stop': 'Stopping the session...',
@@ -11,30 +10,15 @@ const actionLabel = {
     'scheduler-stop': 'Stopping the scheduler...', chat: 'Checking the saved conversation...',
 };
 
-function providerReady(row) {
-    if (row.attached) return true;
-    if (row.runtime === 'codex') return ['idle', 'working'].includes(row.process);
-    if (row.runtime === 'google') return row.process === 'on demand';
-    return row.process === 'running';
-}
+const startStop = 'scroll-my-20 inline-flex min-h-9 items-center justify-center rounded-lg border px-3 py-1.5 text-xs font-semibold transition focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 aria-disabled:cursor-default aria-disabled:opacity-50 sm:text-sm';
+const startStopStyle = {
+    start: 'border-transparent bg-primary text-primary-foreground hover:bg-primary-strong',
+    stop: 'border-danger/40 bg-danger-surface text-danger hover:border-danger',
+};
 
-function needsStart(project, row) {
-    return !providerReady(row) || (row.schedulerEnabled !== false && row.schedulerAuto !== false && !project.scheduler?.alive);
-}
-
-function confirmation(project, row, action) {
-    if (action !== 'stop' && action !== 'provider-stop') return true;
-    const name = provider[row.runtime];
-    const whole = action === 'stop';
-    const lines = [whole ? 'Stop factory ' + factoryTitle(project) + '?' : 'Stop ' + name + ' for ' + factoryTitle(project) + '?'];
-    if (whole) lines.push('The scheduler will stop. If workers are still running, let them finish and try again.');
-    if (row.runtime === 'claude') lines.push('Claude will disconnect. An active response may be interrupted.');
-    if (row.runtime === 'codex') lines.push('Only this thread will be interrupted. The shared Codex server stays available.');
-    lines.push('Conversation history and the queue will be kept.');
-    return window.confirm(lines.join('\n\n'));
-}
-
-export function useLaunchers() {
+// The launcher rows, read on mount and every 30 s while the page is visible
+// and needed(rows, checked) holds; the overview always needs them.
+export function useLaunchers(needed = () => true) {
     const pairing = usePairing();
     const paired = pairing === 'paired';
     const local = isLocalPage(window.location);
@@ -45,6 +29,8 @@ export function useLaunchers() {
     const [error, setError] = useState('');
     const [batch, setBatch] = useState(false);
     const [loading, setLoading] = useState(true);
+    const [checked, setChecked] = useState(false);
+    const [settling, setSettling] = useState({});
     // Session discovery can be slow. Preserve any settings saved after the
     // current snapshot was requested, even if its response arrives last.
     const reading = useRef(null);
@@ -65,25 +51,31 @@ export function useLaunchers() {
             if (reading.current === changes) {
                 reading.current = null;
                 setLoading(false);
+                setChecked(true);
             }
         }
     }, []);
+    const reads = needed(rows, checked);
     useEffect(() => {
+        if (!reads) return undefined;
         const update = () => { if (!document.hidden) refresh(); };
         update();
         const timer = setInterval(update, 30000);
         document.addEventListener('visibilitychange', update);
         return () => { reading.current = null; clearInterval(timer); document.removeEventListener('visibilitychange', update); };
-    }, [refresh]);
+    }, [refresh, reads]);
 
     async function run(project, action, bulk = false) {
         if (!paired) return explain();
         const id = project.projectId;
         const row = rows.get(id);
-        if (!confirmation(project, row, action)) return;
+        const question = launchConfirmation(project, row, action);
+        if (question && !window.confirm(question)) return;
         const session = Object.hasOwn(actionLabel, action);
         const show = (message, extra) => setNotice((old) => ({ ...old, [id]: { message, ...extra } }));
-        show(actionLabel[action] ?? 'Saving...', { busy: true });
+        const settle = (value) => setSettling((old) => ({ ...old, [id]: value }));
+        show(actionLabel[action] ?? 'Saving...', { busy: true, action });
+        if (changesRunning(action)) settle(null);
         let message = '';
         try {
             const result = await postJson('/api/factories/' + encodeURIComponent(id) + '/launch', { action });
@@ -101,7 +93,7 @@ export function useLaunchers() {
                 window.location.assign(url.href);
                 return;
             }
-            const name = provider[row.runtime];
+            const name = PROVIDER_NAMES[row.runtime];
             const messages = {
                 codex: result.remote === 'connected' ? 'Connected. Open the saved conversation in Codex.' : 'Codex Remote is ' + result.remote + '.',
                 started: name + ' ready. Scheduler running.',
@@ -112,6 +104,11 @@ export function useLaunchers() {
                 'scheduler-start': 'Scheduler started.', 'scheduler-stop': 'Scheduler stopped.', 'scheduler-restart': 'Scheduler restarted.',
             };
             message = messages[result.state] ?? 'Refresh sessions to check the result.';
+            const value = settlingAfter(result.state, row);
+            if (value) {
+                settle(value);
+                setTimeout(() => setSettling((old) => (old[id] === value ? { ...old, [id]: null } : old)), SETTLE_MS);
+            }
             if (row.runtime === 'codex' && ['stopped', 'provider-stopped'].includes(result.state)) message += ' The shared Codex server stays available.';
             if (project.paused && ['start', 'scheduler-restart', 'scheduler-start'].includes(action)) message += ' Queue stays paused.';
         } catch (failure) {
@@ -130,7 +127,7 @@ export function useLaunchers() {
             for (const project of projects) await run(project, 'start', true);
         } finally { setBatch(false); refresh(); }
     }
-    return { rows, notice, pairing, paired, local, batch, error, loading, refresh, run, startFavorites, help, explain };
+    return { rows, notice, pairing, paired, local, batch, error, loading, checked, settling, refresh, run, startFavorites, help, explain };
 }
 
 function PairingHelp({ launch }) {
@@ -164,11 +161,7 @@ function PairingHelp({ launch }) {
 }
 
 export function LaunchBar({ projects, launch }) {
-    const favorites = projects.filter((p) => p.ok && launch.rows.get(p.projectId)?.favorite);
-    const ready = favorites.filter((p) => {
-        const row = launch.rows.get(p.projectId);
-        return row.runtime && needsStart(p, row) && !row.pending && !row.busy && !launch.notice[p.projectId]?.busy;
-    });
+    const ready = startableFavorites(projects, launch.rows, launch);
     return (
         <div className="space-y-2" data-testid="launch-bar">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -206,12 +199,21 @@ export function LaunchControls({ project, launch, scheduler }) {
     const notice = launch.notice[project.projectId];
     const disabled = launch.paired && (row.busy || notice?.busy || launch.batch);
     const run = (action) => launch.run(project, action);
-    const name = provider[row.runtime];
+    const name = PROVIDER_NAMES[row.runtime];
     const alive = project.scheduler?.alive;
     const available = !!name && !launch.error;
     const ready = providerReady(row);
-    const active = row.runtime === 'codex' ? row.process === 'working' : row.process === 'running';
-    const closeFirst = row.attached && row.runtime !== 'claude';
+    const active = providerActive(row);
+    const closeFirst = mustCloseTerminal(row);
+    const main = startStopControl(project, launch.rows.get(project.projectId), { ...launch, notice, settling: launch.settling[project.projectId] });
+    const button = useRef(null);
+    const running = factoryRunning(project, launch.rows.get(project.projectId));
+    // React keeps the focus and the scroll position when the card changes its
+    // group. A keyboard user follows the button there.
+    useEffect(() => {
+        const focused = button.current && document.activeElement === button.current && button.current.matches(':focus-visible');
+        if (focused) button.current.scrollIntoView({ block: 'nearest' });
+    }, [running]);
     const line = 'flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5';
     const actions = 'flex flex-wrap items-center gap-1.5';
     function actionButton(action, label, blocked = false, style = '') {
@@ -239,8 +241,11 @@ export function LaunchControls({ project, launch, scheduler }) {
                     </label>}
                 </div>
                 <div className={actions}>
-                    {actionButton('start', 'Start', !needsStart(project, row), 'bg-primary text-primary-foreground hover:bg-primary-strong')}
-                    {actionButton('stop', 'Stop factory', closeFirst || (!alive && !active && !row.attached && row.process !== 'unknown'), 'text-danger')}
+                    {/* aria-disabled keeps the keyboard focus here while the action runs. */}
+                    <button ref={button} type="button" className={startStop + ' ' + (startStopStyle[main.action] ?? 'border-border bg-muted text-muted-foreground')} data-testid="start-stop"
+                        aria-label={main.label + ' ' + factoryTitle(project)} aria-disabled={main.blocked} onClick={() => { if (main.send) run(main.send); }}>
+                        {main.label}
+                    </button>
                 </div>
             </div>}
             {row.pending && <p className="text-xs text-warning">Pending launch or rotation. Check PowerShell.</p>}
@@ -274,6 +279,8 @@ export function LaunchControls({ project, launch, scheduler }) {
                 </div>}
             </div>
             {row.schedulerEnabled === false && <p className="text-xs text-muted-foreground">Scheduler disabled in project settings.</p>}
+            {launch.local && launch.paired && available && main.nothingToStop && <p className="text-xs text-muted-foreground">Nothing to stop: the scheduler is disabled and {name} has no active work.</p>}
+            {launch.local && name && row.schedulerEnabled !== false && row.schedulerAuto === false && !alive && <p className="text-xs text-muted-foreground">Start leaves the scheduler stopped in this project. Use Start scheduler to run the queue.</p>}
             {launch.local && closeFirst && <p className="text-xs text-muted-foreground">Close the {name} terminal before stopping this factory.</p>}
             {notice?.message && <p role="status" className={'text-xs ' + (notice.error ? 'text-danger' : 'text-muted-foreground')}>{notice.message}</p>}
         </div>

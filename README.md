@@ -942,8 +942,9 @@ access through your own Tailscale account.
 On Windows, double-click the Factory tray icon or use **Pair and open browser**.
 On the overview, star your projects and choose **Start favorites** to run
 them in the background. Use **Open terminal** for a tab in Windows Terminal,
-**Restart scheduler** to restart just the queue processor, or **Stop factory**
-to stop one project and keep its conversation. **Start at sign-in** is optional
+**Restart scheduler** to restart just the queue processor, or the red **Stop**
+to stop one project and keep its conversation. Running factories come first,
+with a green dot and **Running** beside the title. **Start at sign-in** is optional
 for each favorite. A paired phone can wake a saved chat without starting the
 queue. See [Starting factories and opening chats](docs/dev/CONSOLE.md#starting-factories-and-opening-chats).
 

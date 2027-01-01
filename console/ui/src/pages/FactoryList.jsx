@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { LaunchBar, LaunchControls, useLaunchers } from '../components/LaunchControls.jsx';
-import { Card, NavBadge, SecondaryButton, Stat, StatusBadge } from '../components/base.jsx';
+import { Card, NavBadge, RunIndicator, SecondaryButton, Stat, StatusBadge } from '../components/base.jsx';
 import GapBanner, { EventReadBanner } from '../components/GapBanner.jsx';
-import { factorySubtitle, factoryTitle, isLocalPage, orphanNotice, orphanReasonText, overview, pluginRuntimeConfirmation, recordedActiveNote, removalConfirmation, taskEntry } from '../factories.js';
+import { factorySubtitle, factoryTitle, isLocalPage, orphanNotice, orphanReasonText, overview, pluginRuntimeConfirmation, recordedActiveNote, removalConfirmation, runState, taskEntry } from '../factories.js';
 import { postJson, useNow, usePairing } from '../live.js';
 import { paths } from '../routes.js';
 import { ageSince, aiWaiting, eventLabel, localDateTime, operatorWaiting, schedulerView } from '../tasks.js';
@@ -35,6 +35,18 @@ export function FactoryName({ project }) {
         <>
             {factoryTitle(project)}
             {subtitle && <span className="ms-1.5 text-xs font-normal text-muted-foreground" data-testid="factory-folder">&middot; {subtitle}</span>}
+        </>
+    );
+}
+
+// The running indicator of a card and of the factory screen. It says Paused
+// for a running factory; a stopped one keeps the pause as a badge, because
+// Start leaves the queue paused.
+export function FactoryState({ project, state }) {
+    return (
+        <>
+            {project.paused && state !== 'paused' && <StatusBadge status="paused" label="queue paused" />}
+            <RunIndicator state={state} />
         </>
     );
 }
@@ -151,7 +163,7 @@ function FactoryCard({ project, readState, lastEvent, now, onOpen, launch }) {
         return (
             <Card className="border border-danger/30 p-4" data-testid="factory-error">
                 <div className="flex items-center justify-between gap-2">
-                    <h2 className="truncate font-semibold text-foreground"><FactoryName project={project} /></h2>
+                    <h4 className="truncate font-semibold text-foreground"><FactoryName project={project} /></h4>
                     <StatusBadge status="error" label="unreadable" />
                 </div>
                 <p className="mt-1 break-words text-sm text-danger">{project.error?.message ?? 'The factory could not be read.'}</p>
@@ -163,12 +175,11 @@ function FactoryCard({ project, readState, lastEvent, now, onOpen, launch }) {
         <Card data-testid="factory-card">
             <button type="button" onClick={onOpen} className="block w-full rounded-lg p-4 text-left transition hover:ring-2 hover:ring-primary/30 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary">
             <div className="flex items-center gap-2">
-                <h2 className="min-w-0 flex-1 truncate font-semibold text-foreground">
+                <h4 className="min-w-0 flex-1 truncate font-semibold text-foreground">
                     <FactoryName project={project} />
                     <NavBadge count={waiting.total} label={`${waiting.total} waiting on you`} />
-                </h2>
-                {project.paused && <StatusBadge status="paused" />}
-                <StatusBadge status={project.state} />
+                </h4>
+                <FactoryState project={project} state={runState(project, launch.rows.get(project.projectId), launch.checked)} />
             </div>
             <div className="mt-3 grid grid-cols-3 gap-3">
                 <Stat label="Active workers" value={`${project.capacity?.activeWorkers ?? 0}/${project.capacity?.limit ?? 0}`} />
@@ -185,18 +196,24 @@ function FactoryCard({ project, readState, lastEvent, now, onOpen, launch }) {
 }
 
 // Every factory of the status document but old records without a repository,
-// the ones that need a look first; the old records are listed at the bottom.
+// the running ones first; the old records are listed at the bottom.
 export default function FactoryList({ status, loadError, readStates, lastEvents = {}, onOpen }) {
     const launch = useLaunchers();
     const now = useNow();
     const document = status?.document;
-    const { projects, hiddenRecords, machine } = overview(document);
+    const { projects, running, notRunning, hiddenRecords, machine } = overview(document, launch.rows);
+    const group = (key, title, list) => (list.length === 0 ? [] : [
+        <h3 key={key} className="text-sm font-semibold text-muted-foreground" data-testid={key}>{title} ({list.length})</h3>,
+        ...list.map((project) => (
+            <FactoryCard key={project.projectId} project={project} launch={launch} readState={readStates[project.projectId]} lastEvent={lastEvents[project.projectId]} now={now} onOpen={() => onOpen(project.projectId)} />
+        )),
+    ]);
     return (
         <div className="space-y-4">
             <StatusBanner status={status} loadError={loadError} />
             {machine && (
                 <Card className="grid grid-cols-3 gap-3 p-4" data-testid="machine-summary">
-                    <Stat label="Factories with workers" value={`${machine.runningCount}/${machine.projectCount}`} />
+                    <Stat label="Factories running" value={`${machine.runningCount}/${machine.projectCount}`} />
                     <Stat label="Active workers" value={machine.activeWorkers} />
                     <Stat label="Waiting on you" value={machine.operatorItems} tone={machine.operatorItems ? 'text-danger' : 'text-foreground'} />
                 </Card>
@@ -204,9 +221,8 @@ export default function FactoryList({ status, loadError, readStates, lastEvents 
             {!status && !loadError && <p className="text-sm text-muted-foreground">Reading factory status...</p>}
             {document && projects.length === 0 && <p className="text-sm text-muted-foreground">No factories on this machine.</p>}
             {projects.length > 0 && <LaunchBar projects={projects} launch={launch} />}
-            {projects.map((project) => (
-                <FactoryCard key={project.projectId} project={project} launch={launch} readState={readStates[project.projectId]} lastEvent={lastEvents[project.projectId]} now={now} onOpen={() => onOpen(project.projectId)} />
-            ))}
+            {/* One keyed list: a card that changes its group moves, so it keeps its state and the keyboard focus. */}
+            {[...group('group-running', 'Running', running), ...group('group-not-running', 'Not running', notRunning)]}
             <HiddenRecords records={hiddenRecords} />
         </div>
     );

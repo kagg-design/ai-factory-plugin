@@ -1,13 +1,14 @@
 import { useState } from 'react';
+import { useLaunchers } from '../components/LaunchControls.jsx';
 import { Card, SecondaryButton, Stat, StatusBadge } from '../components/base.jsx';
 import GapBanner, { EventReadBanner } from '../components/GapBanner.jsx';
 import SearchPanel from '../components/SearchPanel.jsx';
-import { orphanNotice } from '../factories.js';
+import { factoryNeedsLaunchers, orphanNotice, runState } from '../factories.js';
 import { taskInbox } from '../inbox-view.js';
 import { useNow, useRefetched } from '../live.js';
 import { paths } from '../routes.js';
 import { ageSince, failureOf, groupTasks, operatorWaiting } from '../tasks.js';
-import { FactoryName, OrphanedRecord, SchedulerLine, StatusBanner, WaitingTypes } from './FactoryList.jsx';
+import { FactoryName, FactoryState, OrphanedRecord, SchedulerLine, StatusBanner, WaitingTypes } from './FactoryList.jsx';
 import TaskPanel from './TaskPanel.jsx';
 
 const GROUPS = [
@@ -82,6 +83,7 @@ export default function FactoryDetail({ projectId, status, readState, inbox = nu
     const now = useNow();
     const live = status?.document?.projects?.find((entry) => entry.projectId === projectId) ?? null;
     const project = live ?? detail?.project ?? null;
+    const launch = useLaunchers((rows, checked) => factoryNeedsLaunchers(project, rows.get(projectId), checked));
     const statusAt = live ? status.document.generatedAt : null;
     const groups = groupTasks(project, detail?.history ?? [], { statusAt });
     const waiting = project?.ok ? operatorWaiting(project) : null;
@@ -101,8 +103,7 @@ export default function FactoryDetail({ projectId, status, readState, inbox = nu
                 <Card className="space-y-3 p-4">
                     <div className="flex items-center gap-2">
                         <h1 className="min-w-0 flex-1 truncate text-lg font-semibold"><FactoryName project={project} /></h1>
-                        {project.paused && <StatusBadge status="paused" />}
-                        <StatusBadge status={project.state} />
+                        <FactoryState project={project} state={runState(project, launch.rows.get(projectId), launch.checked)} />
                     </div>
                     <SchedulerLine project={project} className="text-sm" />
                     {!project.freshness?.keptCurrent && <GapBanner tone="info" title="Saved state, not kept current">No healthy scheduler reconciles this factory; the state is {project.freshness?.stateAgeSeconds ?? '?'} s old.</GapBanner>}
